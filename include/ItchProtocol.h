@@ -32,6 +32,7 @@
 #include "Types.h"
 
 #include <cstddef>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 
@@ -305,6 +306,13 @@ inline size_t encodeCrossTrade(uint8_t* out, uint16_t stockLocate,
 
 // Map engine TradingState → ITCH trading-state character. Centralized
 // here so callers don't have to memorize the mapping.
+// ITCH's timestamp: nanoseconds since UTC midnight (MD-16).
+inline uint64_t itchTimeOfDayNs() {
+    constexpr uint64_t kDayNs = 86'400'000'000'000ULL;
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::system_clock::now().time_since_epoch()).count()) % kDayNs;
+}
+
 inline char tradingStateToItch(TradingState s) {
     switch (s) {
     case TradingState::Continuous:    return ITCH_TRADING_STATE_TRADING;

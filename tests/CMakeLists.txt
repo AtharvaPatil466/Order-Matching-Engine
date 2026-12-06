@@ -1254,6 +1254,14 @@ add_test(NAME ItchMarketDataFeedTest COMMAND ItchMarketDataFeedTest)
 set_tests_properties(ItchMarketDataFeedTest PROPERTIES TIMEOUT 30
                      LABELS "project;protocol;integration;recovery")
 
+# The venue-wide ITCH feed: one MoldUDP64 session, sequence, journal and
+# retransmission service for every book; the sequence survives a restart.
+add_executable(ItchVenueFeedTest ItchVenueFeedTest.cpp)
+target_link_libraries(ItchVenueFeedTest PRIVATE OrderMatcher)
+enable_assertions(ItchVenueFeedTest)
+add_test(NAME ItchVenueFeedTest COMMAND ItchVenueFeedTest)
+set_tests_properties(ItchVenueFeedTest PROPERTIES TIMEOUT 60
+                     LABELS "project;protocol;integration;recovery")
 # P3-1: ITCH publication decoupled from the matching thread (async ring +
 # dedicated publisher thread; matching thread only does a non-blocking push)
 add_executable(ItchPublisherAsyncTest ItchPublisherAsyncTest.cpp)

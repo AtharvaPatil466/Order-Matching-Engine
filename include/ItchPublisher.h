@@ -685,10 +685,7 @@ private:
     }
 
     uint64_t now() const {
-        if (clock_) return clock_();
-        constexpr uint64_t kDayNs = 86'400'000'000'000ULL;
-        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                   std::chrono::system_clock::now().time_since_epoch()).count()) % kDayNs;
+        return clock_ ? clock_() : itchTimeOfDayNs();
     }
 
     static constexpr std::chrono::microseconds kIdleSleep{50};

@@ -1827,3 +1827,16 @@ gtest_discover_tests(ItchFeedClientTest
     DISCOVERY_TIMEOUT 60
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
     PROPERTIES LABELS "project\;protocol\;recovery" TIMEOUT 30)
+
+# OrderEngine's --itch-* flags fail closed: validateItchFeed rule by rule, then
+# the binary refusing bad values from flags and the environment, naming the flag.
+add_executable(OrderEngineItchFlagsTest OrderEngineItchFlagsTest.cpp)
+target_link_libraries(OrderEngineItchFlagsTest PRIVATE OrderMatcher gtest_main)
+target_compile_definitions(OrderEngineItchFlagsTest PRIVATE
+    ORDER_ENGINE_BIN="$<TARGET_FILE:OrderEngine>")
+add_dependencies(OrderEngineItchFlagsTest OrderEngine)
+enable_assertions(OrderEngineItchFlagsTest)
+gtest_discover_tests(OrderEngineItchFlagsTest
+    DISCOVERY_TIMEOUT 60
+    XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
+    PROPERTIES LABELS "project\;security" TIMEOUT 60)

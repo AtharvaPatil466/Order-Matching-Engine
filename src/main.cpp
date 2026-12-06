@@ -149,6 +149,17 @@ int main(int argc, char* argv[]) {
          "replay a journal from a build that seeded orders [OB_REPLAY_LEGACY_JOURNAL=1]"},
         {"--session-schedule", "PRE,OPEN,CLOSE_AUCTION,CLOSE",
          "session timetable, HH:MM UTC; the close cancels DAY orders [OB_SESSION_SCHEDULE]"},
+        {"--itch-dest", "IPV4:PORT",
+         "publish ITCH 5.0 over MoldUDP64 to this address; off unless set [OB_ITCH_DEST]"},
+        {"--itch-session", "S", "MoldUDP64 session, at most 10 characters (default OBENGINE) "
+                                "[OB_ITCH_SESSION]"},
+        {"--itch-seq-file", "PATH",
+         "where the feed keeps its sequence; required unless --no-journal [OB_ITCH_SEQ_FILE]"},
+        {"--itch-retransmit-port", "P",
+         "SoupBinTCP retransmission port; 0 runs none (default 0) [OB_ITCH_RETRANSMIT_PORT]"},
+        {"--itch-retransmit-bind", "ADDR",
+         "retransmission listen address (default 127.0.0.1) [OB_ITCH_RETRANSMIT_BIND]"},
+        {"--itch-ttl", "N", "multicast TTL, 0 to 255 (default 1) [OB_ITCH_TTL]"},
         {"--role", "ROLE", "removed with replication; any value refuses to boot [OB_NODE_ROLE]"},
         {"--help", nullptr, "this message"},
     };
@@ -296,6 +307,33 @@ int main(int argc, char* argv[]) {
         std::cerr << "[Config] FATAL: gateway port '" << gatewayPortText
                   << "' is not a number from 0 to 65535\n";
         return 1;
+    }
+    // ITCH market data: off unless --itch-dest. Every value is checked here,
+    // before replay, and a bad one refuses to boot naming its flag.
+    {
+        ConfigValidationResult vr;
+        const ItchFeedSettings itch = validateItchFeed(
+            {setting("--itch-dest", "itch_dest", ""), setting("--itch-session", "itch_session", ""),
+             setting("--itch-seq-file", "itch_seq_file", ""),
+             setting("--itch-retransmit-port", "itch_retransmit_port", ""),
+             setting("--itch-retransmit-bind", "itch_retransmit_bind", ""),
+             setting("--itch-ttl", "itch_ttl", "")},
+            journalWaived, vr);
+        if (!vr.ok) {
+            std::cerr << "[ITCH] FATAL: refusing to start:\n";
+            for (const auto& e : vr.errors) std::cerr << "  - " << e << "\n";
+            return 1;
+        }
+        // ponytail: the feed is validated but not yet constructed (market-data
+        // round, phase 2). Refuse rather than start without the feed the
+        // operator asked for.
+        if (itch.enabled) {
+            std::cerr << "[ITCH] FATAL: --itch-dest " << itch.destIp << ":" << itch.destPort
+                      << ": this build checks the ITCH flags but does not run the feed yet;\n"
+                         "        refusing to start rather than run without it. Remove the\n"
+                         "        --itch-* flags (OB_ITCH_*, itch_* keys) to run without ITCH.\n";
+            return 1;
+        }
     }
     ParticipantAuth participantAuth;
     if (!loadParticipantAuth(setting("--participant-credentials", "participant_credentials", ""),

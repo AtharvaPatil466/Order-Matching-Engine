@@ -17,18 +17,25 @@
 //     meet one dedup rule.
 //
 // Book rules, which are the subscriber rules docs/Runbook.md gives:
-//   * one displayed book per stock locate (symbol id), rebuilt with
-//     ItchBookReplay: 'A' 'E' 'C' 'X' 'D';
-//   * 'S' with ITCH_SE_RESYNC: clear that locate's book and rebuild it from
-//     what follows (the publisher sends a 'D' per announced order, then an 'A'
-//     per displayed order);
+//   * one displayed book per symbol, rebuilt with ItchBookReplay: 'A' 'E' 'C'
+//     'X' 'D'. A message's stock locate is its symbol id + 1; locate 0 carries
+//     only the venue's own 'S' events;
+//   * 'S' with ITCH_SE_RESYNC at a symbol's locate: clear that symbol's book
+//     and rebuild it from what follows (a 'D' per announced order, 'H', then
+//     an 'A' per displayed order);
 //   * 'S' with ITCH_SE_START_OF_MESSAGES: a new engine life. Clear every book;
-//     the start-of-day snapshot that follows rebuilds them;
-//   * 'H': the locate's trading state, kept as a history.
+//     the start-of-day messages that follow rebuild them;
+//   * 'H': the symbol's trading state, kept as a history.
 //
-// A message the book cannot apply (an 'E' for an order never added, a
+// A range the service no longer holds (MatchingRules Rule 13.7: the part it
+// holds, then End of Session 'Z') is lost for good. The client steps over it
+// and every symbol's book goes stale: their messages are not applied until
+// that symbol's next resync marker, or a start of messages, supersedes the
+// loss. error() names any symbol still stale, so a test checking then fails.
+//
+// A message a live book cannot apply (an 'E' for an order never added, a
 // reduction past the displayed shares) is feed drift. It is recorded in
-// error(), never guessed around, so a test can fail on it.
+// error(), never guessed around.
 //
 // Threading: one receive thread does everything above under one mutex,
 // including the blocking recovery; the accessors take the same mutex.
@@ -124,7 +131,7 @@ public:
     uint16_t port() const { return port_; }
     const std::string& session() const { return session_; }
 
-    // ── What the client has rebuilt. Every accessor locks. ──────────────
+    // ── What the client has rebuilt, by symbol id. Every accessor locks. ──
     template <typename F>
     auto locked(F f) const {
         const std::lock_guard<std::mutex> lock(mu_);
@@ -133,24 +140,24 @@ public:
 
     // The next sequence it will apply: everything below has been applied.
     uint64_t nextExpected() const { return locked([&] { return mold_.nextExpectedSequence(); }); }
-    // The displayed book of `locate`, as price -> shares per side.
-    std::map<Price, Quantity> depth(uint16_t locate, Side side) const {
+    // The displayed book of `symbol`, as price -> shares per side.
+    std::map<Price, Quantity> depth(SymbolId symbol, Side side) const {
         return locked([&] {
-            const auto it = books_.find(locate);
+            const auto it = books_.find(symbol);
             return it == books_.end() ? std::map<Price, Quantity>{} : it->second.depth(side);
         });
     }
-    // Orders the book of `locate` holds (an 'E' to zero still counts until its 'D').
-    size_t liveOrders(uint16_t locate) const {
+    // Orders the book of `symbol` holds (an 'E' to zero still counts until its 'D').
+    size_t liveOrders(SymbolId symbol) const {
         return locked([&] {
-            const auto it = books_.find(locate);
+            const auto it = books_.find(symbol);
             return it == books_.end() ? size_t{0} : it->second.liveCount();
         });
     }
-    // Every 'H' state for `locate`, oldest first.
-    std::vector<char> tradingStates(uint16_t locate) const {
+    // Every 'H' state for `symbol`, oldest first.
+    std::vector<char> tradingStates(SymbolId symbol) const {
         return locked([&] {
-            const auto it = states_.find(locate);
+            const auto it = states_.find(symbol);
             return it == states_.end() ? std::vector<char>{} : it->second;
         });
     }
@@ -162,8 +169,24 @@ public:
     uint64_t dropped() const { return locked([&] { return dropped_; }); }
     uint64_t recoveredMessages() const { return locked([&] { return recovered_; }); }
     uint64_t resyncs() const { return locked([&] { return resyncs_; }); }
-    // The first thing that went wrong (feed drift, a failed recovery), or "".
-    std::string error() const { return locked([&] { return error_; }); }
+    // Sequences the service no longer held (stepped over, never applied).
+    uint64_t lostMessages() const { return locked([&] { return lost_; }); }
+    // The first thing that went wrong (feed drift, a failed connection), or
+    // the symbols a loss left stale, or "".
+    std::string error() const {
+        return locked([&] {
+            if (!error_.empty() || !lossOpen_) return error_;
+            std::string stale;
+            std::set<SymbolId> symbols;
+            for (const auto& [sym, book] : books_) symbols.insert(sym);
+            for (const auto& [sym, history] : states_) symbols.insert(sym);
+            for (const SymbolId sym : symbols)
+                if (!resynced_.count(sym)) stale += " " + std::to_string(sym);
+            return stale.empty() ? stale
+                                 : std::to_string(lost_) + " lost message(s) and no resync since "
+                                   "for symbol(s)" + stale;
+        });
+    }
 
     // Poll `done` (called under no lock) until it holds or `timeoutMs` passes.
     template <typename F>
@@ -219,31 +242,45 @@ private:
     }
 
     void apply(const std::vector<uint8_t>& m) {
-        if (m.empty() || itchMessageSize(m[0]) != m.size()) {
+        if (m.empty()) {  // a sequence the service no longer held: every book is in doubt
+            ++lost_;
+            lossOpen_ = true;
+            resynced_.clear();
+            return;
+        }
+        if (itchMessageSize(m[0]) != m.size()) {
             fail("a message of " + std::to_string(m.size()) + " bytes is not one ITCH message");
             return;
         }
         const uint8_t* p = m.data();
         const uint16_t locate = readU16BE(p + 1);
-        switch (p[0]) {
-        case ITCH_MT_SYSTEM_EVENT:
+        if (p[0] == ITCH_MT_SYSTEM_EVENT) {
             events_.push_back(static_cast<char>(p[11]));
-            if (p[11] == static_cast<uint8_t>(ITCH_SE_RESYNC)) {
-                books_.erase(locate);
-                ++resyncs_;
-            } else if (p[11] == static_cast<uint8_t>(ITCH_SE_START_OF_MESSAGES)) {
+            if (p[11] == static_cast<uint8_t>(ITCH_SE_START_OF_MESSAGES)) {
                 books_.clear();
+                lossOpen_ = false;
+                resynced_.clear();
+            } else if (p[11] == static_cast<uint8_t>(ITCH_SE_RESYNC) && locate > 0) {
+                books_.erase(locate - 1);
+                resynced_.insert(locate - 1);
+                ++resyncs_;
             }
             return;
-        case ITCH_MT_TRADING_ACTION:
-            states_[locate].push_back(static_cast<char>(p[19]));
+        }
+        if (locate == 0) {
+            fail("an '" + std::string(1, static_cast<char>(p[0])) + "' at stock locate 0");
             return;
-        default:
-            try {
-                books_[locate].applyMessage(p);
-            } catch (const std::exception& e) {
-                fail("locate " + std::to_string(locate) + ": " + e.what());
-            }
+        }
+        const SymbolId symbol = locate - 1;
+        if (p[0] == ITCH_MT_TRADING_ACTION) {
+            states_[symbol].push_back(static_cast<char>(p[19]));
+            return;
+        }
+        if (lossOpen_ && !resynced_.count(symbol)) return;  // stale until its resync
+        try {
+            books_[symbol].applyMessage(p);
+        } catch (const std::exception& e) {
+            fail("symbol " + std::to_string(symbol) + ": " + e.what());
         }
     }
 
@@ -259,8 +296,11 @@ private:
     }
 
     // One SoupBinTCP connection: log in, ask for [from, from + count), and feed
-    // each SequencedData packet back as a one-message MoldUDP64 packet. False
-    // when nothing new arrived.
+    // each SequencedData packet back as a one-message MoldUDP64 packet. A held
+    // range comes back whole and the connection stays open. A range the service
+    // no longer holds comes back as the part it holds, the top of the range,
+    // then End of Session: the numbers below that part are lost, and are fed as
+    // empty placeholders so the front can pass them. False when nothing moved.
     bool recover(uint64_t from, uint16_t count) {
         const int fd = connectLoopback(retransmitPort_);
         if (fd < 0) return fail("retransmission: cannot connect to port " +
@@ -272,7 +312,8 @@ private:
         n += soupWriteEnvelope(out + n, SOUP_PT_UNSEQUENCED_DATA, req, sizeof(req));
         const bool sent = ::send(fd, out, n, MSG_NOSIGNAL) == static_cast<ssize_t>(n);
 
-        uint64_t got = 0;
+        std::vector<std::vector<uint8_t>> got;
+        bool ended = false;
         bool done = !sent;
         SoupBinTcpFramer framer;
         framer.setOnPacket([&](const SoupPacket& pkt) {
@@ -280,11 +321,10 @@ private:
                 done = true;
                 fail("retransmission: login rejected");
             } else if (pkt.type == SOUP_PT_END_OF_SESSION) {
-                done = true;  // the service's answer to a range it no longer holds
-                fail("retransmission: sequence " + std::to_string(from) + " has aged out");
+                done = ended = true;
             } else if (pkt.type == SOUP_PT_SEQUENCED_DATA) {
-                feedRecovered(from + got, pkt.payload, pkt.payloadLen);
-                if (++got == count) done = true;
+                got.emplace_back(pkt.payload, pkt.payload + pkt.payloadLen);
+                if (got.size() == count) done = true;
             }
         });
         char buf[4096];
@@ -293,17 +333,23 @@ private:
             if (r <= 0 || !framer.feed(buf, static_cast<size_t>(r))) break;  // timeout or close
         }
         ::close(fd);
-        return got > 0;
+        const uint64_t held = ended ? from + count - got.size() : from;
+        for (uint64_t seq = from; seq < held; ++seq) feedRecovered(seq, nullptr, 0);
+        for (size_t k = 0; k < got.size(); ++k) {
+            if (feedRecovered(held + k, got[k].data(), got[k].size())) ++recovered_;
+        }
+        return held > from || !got.empty();
     }
 
-    void feedRecovered(uint64_t seq, const uint8_t* payload, size_t len) {
+    // True when the message was new to the subscriber.
+    bool feedRecovered(uint64_t seq, const uint8_t* payload, size_t len) {
         std::vector<uint8_t> pkt(MOLD_HEADER_BYTES + 2 + len);
         moldWriteHeader(pkt.data(), session_, seq, 1);
         writeU16BE(pkt.data() + MOLD_HEADER_BYTES, static_cast<uint16_t>(len));
         if (len > 0) std::memcpy(pkt.data() + MOLD_HEADER_BYTES + 2, payload, len);
         const size_t before = pending_.size();
         mold_.feedPacket(pkt.data(), pkt.size());
-        recovered_ += pending_.size() - before;
+        return pending_.size() > before;
     }
 
     static int connectLoopback(uint16_t port) {
@@ -341,8 +387,10 @@ private:
     mutable std::mutex mu_;  // everything below
     MoldUDP64Subscriber mold_;
     std::map<uint64_t, std::vector<uint8_t>> pending_;  // delivered, not yet applied
-    std::map<uint16_t, ItchBookReplay> books_;
-    std::map<uint16_t, std::vector<char>> states_;
+    std::map<SymbolId, ItchBookReplay> books_;
+    std::map<SymbolId, std::vector<char>> states_;
+    std::set<SymbolId> resynced_;  // since the last loss
+    bool lossOpen_{false};         // a sequence was lost and no start of messages since
     std::vector<char> events_;
     std::vector<uint64_t> arrivals_;
     std::set<uint64_t> drop_;
@@ -351,6 +399,7 @@ private:
     uint64_t dropped_{0};
     uint64_t recovered_{0};
     uint64_t resyncs_{0};
+    uint64_t lost_{0};
     std::string error_;
 };
 

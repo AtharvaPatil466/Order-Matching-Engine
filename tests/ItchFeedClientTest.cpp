@@ -59,7 +59,8 @@ void trade(MatchingEngine& engine, SymbolId sym) {
 }
 
 // A MoldUDP64 publisher of hand-built ITCH frames, journaled like
-// ItchMarketDataFeed journals, one message per datagram.
+// ItchMarketDataFeed journals, one message per datagram. A symbol's stock
+// locate is its id + 1; the venue's own 'S' events carry locate 0.
 class HandFeed {
 public:
     HandFeed(const std::string& session, uint16_t port) : udp_(session) {
@@ -67,26 +68,31 @@ public:
     }
     bool started() const { return started_; }
 
-    void add(uint16_t locate, OrderId id, Side side, Quantity qty, Price px) {
+    void add(SymbolId sym, OrderId id, Side side, Quantity qty, Price px) {
         uint8_t b[ITCH_SIZE_ADD_ORDER];
-        send(b, encodeAddOrder(b, locate, 0, 0, id, side, qty, locate, px));
+        send(b, encodeAddOrder(b, loc(sym), 0, 0, id, side, qty, sym, px));
     }
-    void executed(uint16_t locate, OrderId id, Quantity qty) {
+    void executed(SymbolId sym, OrderId id, Quantity qty) {
         uint8_t b[ITCH_SIZE_ORDER_EXECUTED];
-        send(b, encodeOrderExecuted(b, locate, 0, 0, id, qty, 1));
+        send(b, encodeOrderExecuted(b, loc(sym), 0, 0, id, qty, 1));
     }
-    void del(uint16_t locate, OrderId id) {
+    void del(SymbolId sym, OrderId id) {
         uint8_t b[ITCH_SIZE_ORDER_DELETE];
-        send(b, encodeOrderDelete(b, locate, 0, 0, id));
+        send(b, encodeOrderDelete(b, loc(sym), 0, 0, id));
     }
-    void system(uint16_t locate, char code) {
+    void venue(char code) {
         uint8_t b[ITCH_SIZE_SYSTEM_EVENT];
-        send(b, encodeSystemEvent(b, locate, 0, 0, code));
+        send(b, encodeSystemEvent(b, 0, 0, 0, code));
     }
-    void tradingAction(uint16_t locate, char state) {
+    void resync(SymbolId sym) {
+        uint8_t b[ITCH_SIZE_SYSTEM_EVENT];
+        send(b, encodeSystemEvent(b, loc(sym), 0, 0, ITCH_SE_RESYNC));
+    }
+    void tradingAction(SymbolId sym, char state) {
         uint8_t b[ITCH_SIZE_TRADING_ACTION];
-        send(b, encodeTradingAction(b, locate, 0, 0, locate, state));
+        send(b, encodeTradingAction(b, loc(sym), 0, 0, sym, state));
     }
+    static uint16_t loc(SymbolId sym) { return static_cast<uint16_t>(sym + 1); }
     uint64_t next() const { return udp_.nextSequence(); }
     MoldPacketJournal& journal() { return journal_; }
 
@@ -180,7 +186,7 @@ TEST(ItchFeedClientTest, ResyncMarkerClearsOnlyThatSymbolsBook) {
     feed.add(1, 10, Side::Buy, 5, 100);
     feed.add(1, 11, Side::Sell, 7, 105);
     feed.add(2, 20, Side::Buy, 9, 200);
-    feed.system(1, ITCH_SE_RESYNC);
+    feed.resync(1);
     feed.del(1, 10);                      // the publisher's 'D' per announced order
     feed.add(1, 12, Side::Buy, 3, 99);    // then the displayed book
 
@@ -200,7 +206,7 @@ TEST(ItchFeedClientTest, StartOfMessagesClearsEveryBook) {
 
     feed.add(1, 10, Side::Buy, 5, 100);
     feed.add(2, 20, Side::Buy, 9, 200);
-    feed.system(0, ITCH_SE_START_OF_MESSAGES);
+    feed.venue(ITCH_SE_START_OF_MESSAGES);
     feed.add(2, 21, Side::Sell, 4, 210);
 
     ASSERT_TRUE(caughtUp(client, feed.next()));
@@ -255,24 +261,56 @@ TEST(ItchFeedClientTest, AnotherSessionIsNotApplied) {
     EXPECT_EQ(client.datagramSequences(), (std::vector<uint64_t>{1}));
 }
 
-TEST(ItchFeedClientTest, AnAgedOutRangeIsAnErrorNotASilentHole) {
+TEST(ItchFeedClientTest, ALostRangeLeavesEveryBookStaleUntilItsResync) {
     ItchFeedClient client("HAND");
-    client.dropSequences({1});
+    client.dropSequences({3});
     ASSERT_TRUE(client.start());
     HandFeed feed("HAND", client.port());
     ASSERT_TRUE(feed.started());
-    // The service holds only what the journal still has: from sequence 2.
+    // The service holds the journal from sequence 4 on: 3 is gone (Rule 13.7:
+    // the held part of a range, then End of Session).
     MoldPacketJournal later(16);
     ItchRetransmissionService svc(later, "HAND");
-    uint8_t b[ITCH_SIZE_ADD_ORDER];
-    later.record(2, b, static_cast<uint16_t>(encodeAddOrder(b, 1, 0, 0, 11, Side::Buy, 1, 1, 1)));
     ASSERT_TRUE(svc.start(0));
     client.setRetransmitPort(svc.boundPort());
 
-    feed.add(1, 10, Side::Buy, 5, 100);   // dropped, and gone from the service
-    feed.add(1, 11, Side::Buy, 1, 1);
+    feed.add(1, 10, Side::Buy, 5, 100);    // 1
+    feed.add(2, 20, Side::Buy, 9, 200);    // 2
+    feed.add(1, 11, Side::Buy, 4, 101);    // 3: lost for good
+    uint8_t b[ITCH_SIZE_ORDER_EXECUTED];
+    later.record(4, b, static_cast<uint16_t>(encodeOrderExecuted(b, 2, 0, 0, 11, 1, 1)));
+    feed.executed(1, 11, 1);               // 4: about an order this client never saw
+
+    // The client steps over 3 and applies nothing to a book until its resync.
+    ASSERT_TRUE(caughtUp(client, feed.next()));
+    EXPECT_EQ(client.lostMessages(), 1u);
+    EXPECT_NE(client.error().find("no resync since for symbol(s) 1 2"), std::string::npos)
+        << client.error();
+
+    feed.resync(1);                        // symbol 1's book, as it now stands
+    feed.add(1, 10, Side::Buy, 5, 100);
+    feed.add(1, 11, Side::Buy, 3, 101);
+    ASSERT_TRUE(caughtUp(client, feed.next()));
+    EXPECT_EQ(client.depth(1, Side::Buy), (std::map<Price, Quantity>{{100, 5}, {101, 3}}));
+    EXPECT_NE(client.error().find("symbol(s) 2"), std::string::npos) << client.error();
+
+    feed.venue(ITCH_SE_START_OF_MESSAGES); // a new engine life supersedes every loss
+    ASSERT_TRUE(caughtUp(client, feed.next()));
+    EXPECT_EQ(client.error(), "");
+}
+
+TEST(ItchFeedClientTest, ABookMessageAtTheVenueLocateIsAnError) {
+    ItchFeedClient client("HAND");
+    ASSERT_TRUE(client.start());
+    HandFeed feed("HAND", client.port());
+    ASSERT_TRUE(feed.started());
+    uint8_t b[ITCH_SIZE_ADD_ORDER];
+    // Bypass HandFeed's locate mapping: an 'A' at locate 0.
+    ItchUdpPublisher raw("HAND");
+    ASSERT_TRUE(raw.start("127.0.0.1", client.port()));
+    raw.publish(b, static_cast<uint16_t>(encodeAddOrder(b, 0, 0, 0, 1, Side::Buy, 1, 0, 1)));
+    raw.flush();
 
     ASSERT_TRUE(ItchFeedClient::waitUntil([&] { return !client.error().empty(); }, kWaitMs));
-    EXPECT_NE(client.error().find("aged out"), std::string::npos) << client.error();
-    EXPECT_EQ(client.nextExpected(), 1u);
+    EXPECT_NE(client.error().find("stock locate 0"), std::string::npos) << client.error();
 }

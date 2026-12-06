@@ -253,7 +253,10 @@ void lossIsRepairedBySnapshot() {
 
     int snapshots = 0;
     for (SymbolId s = 0; s < kSymbols; ++s) {
-        snapshots += feeds[s]->snapshots;
+        {
+            std::lock_guard<std::mutex> lock(feeds[s]->mu);
+            snapshots += feeds[s]->snapshots;
+        }
         if (!feeds[s]->matches(*engine.getOrderBook(s))) {
             std::printf("  symbol %u: the rebuilt book is not the engine's displayed book\n",
                         static_cast<unsigned>(s));

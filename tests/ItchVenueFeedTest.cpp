@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -67,6 +68,10 @@ static int tests_failed = 0;
     } while (0)
 
 namespace {
+
+// Where a feed whose datagrams nobody reads sends them: inside this lane's
+// test-port range (32100-32199), never bound by any test.
+constexpr uint16_t kNoListenerPort = 32100;
 
 template <typename F>
 bool waitFor(F predicate, int deadlineMs = 2000) {
@@ -284,7 +289,7 @@ void test_AddBookRefusesLocateCollisions() {
         engine.addSymbol(65536 + 4);   // the same 16-bit stock locate
         engine.start();
 
-        ItchVenueFeed feed(configFor(9));
+        ItchVenueFeed feed(configFor(kNoListenerPort));
         feed.addBook(*engine.getOrderBook(4));
         bool threw = false;
         try { feed.addBook(*engine.getOrderBook(4)); } catch (const std::invalid_argument&) { threw = true; }
@@ -344,7 +349,7 @@ void test_SequenceSurvivesRestart() {
 
 void test_BadSeqFileRefusesStart() {
     TEST(BadSeqFileRefusesStart) {
-        ItchVenueFeedConfig cfg = configFor(9);
+        ItchVenueFeedConfig cfg = configFor(kNoListenerPort);
         cfg.seqFile = uniqueTempPath("venue_seq_bad");
         auto startWith = [&](const std::string& content, std::string& err) {
             std::ofstream(cfg.seqFile, std::ios::binary | std::ios::trunc) << content;
@@ -479,7 +484,7 @@ void test_MissedRangeComesBackOverSoupBin() {
 
 void test_BadRetransmitBindRefusesStart() {
     TEST(BadRetransmitBindRefusesStart) {
-        ItchVenueFeedConfig cfg = configFor(9);
+        ItchVenueFeedConfig cfg = configFor(kNoListenerPort);
         cfg.retransmit = true;
         cfg.retransmitBind = "256.0.0.1";
         ItchVenueFeed feed(cfg);
@@ -495,7 +500,7 @@ void test_StartOfDayRefusesFieldsITCHCannotCarry() {
         engine.addSymbol(1);
         engine.addSymbol(2);
         engine.start();
-        ItchVenueFeed feed(configFor(9));
+        ItchVenueFeed feed(configFor(kNoListenerPort));
         feed.addBook(*engine.getOrderBook(1));
         feed.addBook(*engine.getOrderBook(2));
         std::string err;

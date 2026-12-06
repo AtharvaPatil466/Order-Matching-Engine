@@ -8,7 +8,9 @@
 > Started with `--journal`, it syncs each order to disk before acknowledging it. <!-- claim:gw-durable-ack -->
 > An ack says the order is durable, not that the book took it: a reject decided
 > while matching (post-only, FOK, a cancel of an unknown id) still answers Ack.
-> ITCH and MoldUDP64 are library code it does not serve, and most risk and
+> With `--itch-dest` it also publishes ITCH 5.0 over MoldUDP64, with
+> SoupBinTCP retransmission, from the same durable events as its execution
+> reports. <!-- claim:itch-feed-binary --> Most risk and
 > compliance controls below are library code it does not enable — see
 > [docs/Compliance.md](./docs/Compliance.md).
 
@@ -18,7 +20,7 @@
 [![TLA+](https://img.shields.io/badge/TLA%2B-7_specs-blueviolet.svg)](#formal-verification)
 [![Order entry](https://img.shields.io/badge/Order_entry-native_binary_over_TCP-blueviolet.svg)](#order-entry)
 
-A C++20 low-latency matching engine drawing on exchange design principles: O(1) price-level lookup via `FlatPriceMap`, lock-free MPSC queues, thread-per-symbol horizontal scaling, CRC-32 journaling with deterministic replay, one binary (`OrderEngine`) speaking one order-entry protocol (the native binary protocol over TCP), an ITCH 5.0 / MoldUDP64 market-data codec with gap recovery that is library code with tests, TLA+ model checking (`MatchingEngine.tla`: price-time matching with STP and modify/replace, 2.7M distinct states at small bounds <!-- claim:tla-matching-engine -->), a token-authenticated order injection endpoint for tests, and an operational stack (config management, Prometheus metrics, `/version` build-metadata endpoint, Docker deployment; `AlertDispatcher` is implemented but has no TLS client, so it cannot deliver to any `https://` webhook — see Project_Overview §7). **7 TLA+ specifications** (5 of them model code `OrderEngine` runs).
+A C++20 low-latency matching engine drawing on exchange design principles: O(1) price-level lookup via `FlatPriceMap`, lock-free MPSC queues, thread-per-symbol horizontal scaling, CRC-32 journaling with deterministic replay, one binary (`OrderEngine`) speaking one order-entry protocol (the native binary protocol over TCP), an ITCH 5.0 / MoldUDP64 market-data feed with SoupBinTCP gap recovery (served with `--itch-dest`), TLA+ model checking (`MatchingEngine.tla`: price-time matching with STP and modify/replace, 2.7M distinct states at small bounds <!-- claim:tla-matching-engine -->), a token-authenticated order injection endpoint for tests, and an operational stack (config management, Prometheus metrics, `/version` build-metadata endpoint, Docker deployment; `AlertDispatcher` is implemented but has no TLS client, so it cannot deliver to any `https://` webhook — see Project_Overview §7). **7 TLA+ specifications** (5 of them model code `OrderEngine` runs).
 
 ## 🔬 Research
 
@@ -44,7 +46,7 @@ The experiment code lives in [`bcs_research/`](./bcs_research/). The matching co
 One protocol: the native binary protocol above, on `OrderEngine`'s order port. `MatchingEngine::submitOrder` range-checks side, order type, time in force and peg type for every ingress, the gateway and the admin port alike (`InvalidFieldValue`). <!-- claim:submit-field-validation --> FIX, OUCH, SBE, the DPDK path and the separate `GatewayServer` binary were deleted (roadmap 1.2): no binary served the protocols, and they carried open findings.
 
 ### Market Data Stack
-**Library code.** `OrderEngine` does not publish ITCH or MoldUDP64 or run the retransmission service; it publishes to shared memory (`MarketDataPublisher`).
+**Served with `--itch-dest`.** `OrderEngine` publishes every book on one MoldUDP64 session through `ItchVenueFeed` (stock locate = symbol id + 1), from the order port's thread once each event's journal entry is synced, starting each engine life with the replayed books, and runs the retransmission service with `--itch-retransmit-port` ([docs/Runbook.md](./docs/Runbook.md) §8, MatchingRules §13). It also publishes to shared memory (`MarketDataPublisher`). The pieces below are also usable as a library.
 - **ITCH 5.0 publisher** (`ItchPublisher.h`): 10 message types — `S` SystemEvent, `R` Stock Directory, `H` Trading Action (engine `TradingState` → wire halt/resume), `A` AddOrder, `E`/`C` Executed, `X` Cancel, `D` Delete, `P` Trade, `Q` Cross Trade. An auction uncross goes out as non-printable `C` executions at the cross price plus one `Q` with the cross's price and volume, so its volume is counted once. A book with a publisher attached rejects at admission any price outside [0, 2^32) or quantity of 2^32 or more (`InvalidPrice` / `InvalidQuantity`), since ITCH carries both in 32 bits. <!-- claim:itch-32bit-admission --> In async mode an event that finds the publisher's ring full is dropped, and the feed then says so: an `S` with the non-standard code `R` (resync), a `D` for every order it had announced, and an `A` for every displayed order in priority order. <!-- claim:itch-ring-drop-resync --> Per-`OrderBook` `EventListener` that looks up resting orders via `book.getOrder()` to populate side/price fields the listener path doesn't carry.
 - **MoldUDP64 multicast** (`MoldUDP64.h`): batched publisher with MTU auto-flush (default bound 1472 bytes, so a full packet fits one Ethernet frame unfragmented) + gap-detecting subscriber. The subscriber delivers messages in arrival order: after a gap, later messages arrive before the retransmitted ones, so a consumer that needs sequence order (an order book) buffers by sequence number and applies up to `nextExpectedSequence()`. Heartbeat with `nextExpectedSeq` lets subscribers detect silent gaps even during quiet markets. Session-ID mismatch reported separately from gap. <!-- claim:mold-gap-detection -->
 - **Real UDP transport** (`ItchUdpTransport.h`): `ItchUdpPublisher` writes via `sendto`, `ItchUdpSubscriber` joins multicast group via `IP_ADD_MEMBERSHIP` and runs a recv thread feeding `MoldUDP64Subscriber`. Tested over real 127.0.0.1 sockets (`ItchUdpTransportTest`).
@@ -127,13 +129,13 @@ throughput have not been measured.
                                                         │
                                 OrderBook ─ Journal (replayed at boot, synced per ack)
                                     │
-                                    └─▶ market data: /orderbook_md (shared memory)
-
-   Library only, not served: ItchPublisher ─▶ MoldUDP64 multicast,
-                             MoldPacketJournal ◀─ ItchRetransmissionService (SoupBinTCP)
+                                    └─▶ market data (order port's thread, after sync):
+                                          /orderbook_md (shared memory)
+                                          --itch-dest: ItchVenueFeed ─▶ MoldUDP64 (UDP),
+                                            MoldPacketJournal ◀─ ItchRetransmissionService (SoupBinTCP)
 ```
 
-**One binary, one protocol.** `OrderEngine` takes orders on its TCP port, matches them on per-symbol workers and journals them; nothing else takes orders. The ITCH side is library code: frames can flow out via MoldUDP64 over UDP multicast, with a SoupBinTCP-based retransmission service backing gap recovery from a bounded packet journal, but `OrderEngine` wires none of it.
+**One binary, one protocol.** `OrderEngine` takes orders on its TCP port, matches them on per-symbol workers and journals them; nothing else takes orders. With `--itch-dest`, ITCH frames flow out via MoldUDP64 over UDP, with a SoupBinTCP-based retransmission service backing gap recovery from a bounded in-memory packet journal.
 
 See [Architecture.md](./Architecture.md) for the full technical deep-dive.
 See [docs/ProductionReadiness.md](./docs/ProductionReadiness.md) for the remaining work required before treating this as a production exchange component.
@@ -172,7 +174,8 @@ OB_ADMIN_TOKEN=... ./bin/OrderEngine --threads 4 --port 8080 --symbols 4 \
 ./bin/GTDReplayTest           # Deterministic expiry replay
 ./bin/MdFeedSchemaCompatTest  # Market data feed compatibility
 
-# Market data (library)
+# Market data
+./bin/OrderEngineItchFeedTest # OrderEngine --itch-dest → subscriber book == /book, restart, recovery
 ./bin/SoupBinTcpTest          # SoupBinTCP envelope, framer, session
 ./bin/ItchPublisherTest       # ITCH 5.0 codec + publisher (17 cases)
 ./bin/MoldUDP64Test           # MoldUDP64 multicast wrapper + gap detection

@@ -21,7 +21,7 @@ ran, and passed, on that round's pull request.
 
 | Binary | Takes client orders | Admin HTTP port | Journal | Market data |
 |---|---|---|---|---|
-| `OrderEngine` | Yes: a TCP port (default 9001) speaking the native binary protocol in `include/TcpGateway.h` (§8). Also the admin port's `/chaos/order`, off unless `OB_CHAOS_INJECT=1` and `OB_CHAOS_TOKEN` are set | Yes (default 8080) | Required (`--journal`) unless `--no-journal`, each entry synced; the order port acks once its entry is on disk | Shared memory `orderbook_md`, read by `MdSubscriber orderbook_md`. ITCH 5.0 over MoldUDP64 with `--itch-dest` (§8, "ITCH market-data feed"): the flags are checked, the feed is not run yet |
+| `OrderEngine` | Yes: a TCP port (default 9001) speaking the native binary protocol in `include/TcpGateway.h` (§8). Also the admin port's `/chaos/order`, off unless `OB_CHAOS_INJECT=1` and `OB_CHAOS_TOKEN` are set | Yes (default 8080) | Required (`--journal`) unless `--no-journal`, each entry synced; the order port acks once its entry is on disk | Shared memory `orderbook_md`, read by `MdSubscriber orderbook_md`. ITCH 5.0 over MoldUDP64 with `--itch-dest` (§8, "ITCH market-data feed") |
 
 `OrderEngine` runs a multi-threaded engine (`--threads`) over `--symbols`
 symbols numbered from 0. FIX, OUCH, SBE, the DPDK path and the separate
@@ -243,9 +243,13 @@ Other environment variables `OrderEngine` reads: `OB_CHAOS_INJECT` and
    a local TLS terminator on `http://127.0.0.1`. The session schedule, if one
    is given, is parsed; a malformed one is fatal.
 7. The market-data segment `/orderbook_md` opens (a failure is a
-   `[MarketData] WARNING` and no feed). Execution reports are switched on; the
-   feed is published from the order port's thread, behind them, once the
-   journal entry behind each update is synced. Then the worker threads, the
+   `[MarketData] WARNING` and no feed). With `--itch-dest`, the ITCH feed
+   starts and publishes the replayed books as its start of day
+   (`[ITCH] Publishing ITCH 5.0 over MoldUDP64 to ...`); a sequence file it
+   cannot read, a port it cannot bind or a book it cannot encode prints
+   `[ITCH] FATAL: ... refusing to start` and exits 1. Execution reports are
+   switched on; both feeds are published from the order port's thread, behind
+   them, once the journal entry behind each update is synced. Then the worker threads, the
    GTD/DAY expiry timer and, with `--session-schedule`, the session scheduler
    start.
 8. The admin port binds. No token and no `--admin-no-auth` is fatal, and so
@@ -267,7 +271,7 @@ for your replay time.
 |---|---|---|
 | `GET /health` | none | `{"status":"ok"}` |
 | `GET /readyz` | none | 200 `{"status":"ready"}`, or 503 before the engine is ready |
-| `GET /metrics` | token | JSON: `submitted`, `processed`, `rateLimited`, `backpressureRejected`, `queueDropped`, `pendingOrders`, `e2eLatency` percentiles in ns |
+| `GET /metrics` | token | JSON: `submitted`, `processed`, `rateLimited`, `backpressureRejected`, `queueDropped`, `pendingOrders`, the order port's `gatewayReportsDropped`, `gatewaySnapshotsQueued`, `gatewayBooksAwaitingResync`, with `--itch-dest` the ITCH feed's counters (§8), and `e2eLatency` percentiles in ns |
 | `GET /prometheus` | token | Text exposition of the metrics registry |
 | `GET /book?symbolId=N` | token | 10 levels per side and the last trade; 503 `journal_halted` while the journal is halted (§7) |
 | `GET /auction?symbolId=N` | token | Trading state and indicative auction price, paired and imbalance quantity; 503 while halted |
@@ -592,11 +596,10 @@ restarts.
 
 ### ITCH market-data feed
 
-**Status.** This build checks the flags below and refuses to start with a
-valid feed configuration rather than run without the feed it was asked for:
-the feed itself is not built into `OrderEngine` yet. What follows is the feed
-those flags configure and the rules a subscriber follows; `tests/ItchFeedClient.h`
-is a subscriber that follows them.
+Order-level market data, off unless `--itch-dest` is set. The rules the feed
+keeps are MatchingRules §13; what follows is how to run it and what a
+subscriber does. `tests/ItchFeedClient.h` is a subscriber that follows them,
+and `OrderEngineItchFeedTest` runs it against the binary.
 
 | Flag | Environment | Default | Meaning |
 |---|---|---|---|
@@ -619,7 +622,8 @@ flag and the environment. Any bad value refuses to boot, and so does an
 ```
 
 **What is on the wire.** One MoldUDP64 session carries every symbol; a
-message's stock locate is its symbol id. One ITCH message per datagram. The
+message's stock locate is its symbol id + 1, and locate 0 carries only the
+venue's own `S` events. One ITCH message per datagram. The
 feed is published from the order port's thread, behind the execution reports:
 an update leaves only once the journal entry behind it is synced, so the feed
 never shows a trade the journal could still refuse. An engine life starts with
@@ -627,7 +631,19 @@ never shows a trade the journal could still refuse. An engine life starts with
 (Trading Action, its state) and an `A` for every displayed order (bids then
 asks, best price first, in time priority). Each trading-state change is an `H`:
 `T` continuous, `Q` pre-open and the auctions, `H` halted and after the close.
-A clean shutdown ends with `S` code `C`.
+There are no venue-wide `S` `Q`/`M`/`E` for the session's phases. An orderly
+shutdown ends with `S` code `C`; events the order port had not yet sent when it
+stopped are not sent, and the next start of day resyncs every symbol.
+
+**Watching it.** `/metrics` (§4) carries `itchMessagesSent`,
+`itchDatagramsSent`, `itchResyncs`, `itchSeqPersists` and `itchHalted`, and
+the order port's `gatewayReportsDropped`, `gatewaySnapshotsQueued` and
+`gatewayBooksAwaitingResync`: a dropped report is an event the feeds missed,
+and the ITCH feed resyncs that symbol at its next durable step. If the
+sequence file cannot be written when the feed needs its next block of
+numbers, the feed halts: stderr gets one `[ITCH] HALTED:` line, `itchHalted`
+turns 1, and nothing more is sent until a restart. Orders still trade. Fix the
+file's directory and restart; subscribers recover from the new start of day.
 
 **On a gap.** Track the next expected sequence. A datagram whose first
 sequence is above it means messages were lost: apply nothing past the hole
@@ -638,10 +654,13 @@ sequence (8 bytes, big-endian) and a count (2 bytes, big-endian; at most 1024
 are served per request, 0 asks for 1024). The service sends each message back
 as SequencedData, in order: the k-th is the first sequence plus k. Apply them,
 then what you held. A heartbeat (message count 0) carries the next sequence,
-so it reveals a loss at the tail. The service holds this engine life's
-messages in memory only: a range it no longer holds is answered with End of
-Session (`Z`), and that gap cannot be filled. Rebuild from the next resync or
-start of day; there is no snapshot service to ask.
+so it reveals a loss at the tail. The service holds the last 65536 messages
+of this engine life, in memory only. A range that starts below what it holds
+is answered with the part it does hold, then End of Session (`Z`), and the
+connection closes (MatchingRules Rule 13.7): every number below the first one
+received is gone for good. Step over it, and treat every symbol's book as
+unreliable until that symbol's next resync marker, or until the next `S` `O`;
+there is no snapshot service to ask.
 
 **On a resync marker.** `S` with event code `R` (a venue extension, not in ITCH
 5.0) and a symbol's stock locate means the feed lost that symbol's events
@@ -651,11 +670,14 @@ displayed order in the start-of-day order. A subscriber that ignores the code
 still ends with the right book.
 
 **After an engine restart.** With `--itch-seq-file` the sequence continues
-under the same session; nothing restarts at 1. The new life's `S` `O` means
-clear every book: the start-of-day messages that follow are the book the
-journal replayed. A subscriber that kept running applies them in sequence like
-anything else. Messages from before the restart are gone from the
-retransmission service, which starts empty. Under `--no-journal` without a
+under the same session; nothing restarts at 1. After an orderly stop the new
+life starts at the next number; after a crash it may skip up to 65535 numbers,
+which the retransmission service answers as unavailable. The new life's `S`
+`O` means clear every book, and each symbol's `R` is followed by its resync
+marker: the messages that follow are the book the journal replayed. A
+subscriber that kept running applies them in sequence like anything else.
+Messages from before the restart are gone from the retransmission service,
+which starts empty. Under `--no-journal` without a
 sequence file every boot starts at 1 again under the same session, and a
 running subscriber drops the new messages as duplicates: give each boot a new
 `--itch-session`, or restart the subscribers with the engine.
@@ -673,7 +695,8 @@ running subscriber drops the new messages as duplicates: give each boot a new
 | `[Journal] REFUSING TO APPEND` | The repair line in the message | §7; keep a copy of the file before truncating |
 | Webhook alerts never arrive | Startup `[Alert]` line | Only `http://` is delivered; check the sidecar |
 | A client keeps trading after a kill message | Nothing is wrong | The kill is a one-shot cancel, not a halt (§8) |
-| An ITCH subscriber stays behind a gap | Its retransmission requests | No `--itch-retransmit-port` means no recovery; an End of Session (`Z`) answer means the range has aged out (§8, "ITCH market-data feed") |
+| An ITCH subscriber stays behind a gap | Its retransmission requests | No `--itch-retransmit-port` means no recovery; an End of Session (`Z`) answer means the rest of the range is gone, and the books wait for their resync markers (§8, "ITCH market-data feed") |
+| `[ITCH] HALTED:` on stderr, `itchHalted` 1 on `/metrics` | The `--itch-seq-file` directory | Fix it and restart; the feed sends nothing until then (§8) |
 
 Trading behaviour (STP, the circuit breaker, auctions, order types) is in
 [MatchingRules.md](./MatchingRules.md).

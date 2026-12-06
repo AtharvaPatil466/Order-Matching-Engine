@@ -10,7 +10,7 @@
 
 ## 1. Summary
 
-The engine's core is an O(1) price-level array (`FlatPriceMap`), intrusive order lists, lock-free MPSC queues feeding thread-per-symbol workers, a CRC-32 journal replayed on boot, a session and auction state machine, self-trade prevention, a volatility breaker that checks every continuous print, and per-participant authentication on the order port. Around it sit library components that the binary does not switch on: pro-rata matching and market-maker roles, OCO links, hierarchical risk, fees, a CAT trail, and an ITCH 5.0 / MoldUDP64 / SoupBinTCP market-data stack. Those are tested as libraries and labelled as such below.
+The engine's core is an O(1) price-level array (`FlatPriceMap`), intrusive order lists, lock-free MPSC queues feeding thread-per-symbol workers, a CRC-32 journal replayed on boot, a session and auction state machine, self-trade prevention, a volatility breaker that checks every continuous print, and per-participant authentication on the order port. With `--itch-dest` it publishes an ITCH 5.0 / MoldUDP64 feed with SoupBinTCP retransmission. Around it sit library components that the binary does not switch on: pro-rata matching and market-maker roles, OCO links, hierarchical risk, fees, and a CAT trail. Those are tested as libraries and labelled as such below.
 
 Compared with `main` before this round (`adc7b5b`), this branch **deleted** the second binary (`GatewayServer`), the FIX, OUCH and SBE codecs, the DPDK path, primary/backup replication, `JournalFollower`, `EpochStore`, LULD and wash-trade detection. Of the protocols, only the native binary protocol remains served. Replication was deleted rather than finished: it split the brain when a backup was merely slow, and a promoted backup kept applying the old primary's stream. Asking for a role (`--role`, `OB_NODE_ROLE`) now refuses to boot. <!-- claim:repl-refuses-role -->
 
@@ -46,7 +46,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 | Pro-rata matching, LMM/DMM roles | Library | `ProRataLevelTest`, `LmmDmmTest` · `src/OrderBook.cpp` |
 | OCO links | Library: no gateway message or admin route registers one | `OcoScopeTest` · `include/ContingencyManager.h` |
 | Hierarchical risk, fees, CAT trail, queue backpressure | Library; their admin endpoints were deleted because they always answered zero | `include/HierarchicalRiskManager.h`, `include/FeeEngine.h`, `include/CatReporter.h` |
-| ITCH 5.0, MoldUDP64, SoupBinTCP retransmission | Library | `ItchPublisherTest`, `MoldUDP64Test`, `ItchRetransmissionTest` · `include/Itch*.h`, `include/MoldUDP64.h` |
+| ITCH 5.0 over MoldUDP64, SoupBinTCP retransmission | Yes, with `--itch-dest` (retransmission with `--itch-retransmit-port`); published from the order port's event thread after durability, counters on `/metrics` <!-- claim:itch-feed-binary --> | `OrderEngineItchFeedTest`, `OrderEngineItchFlagsTest`, `ItchVenueFeedTest` · `include/ItchVenueFeed.h`, `src/main.cpp` |
 | Replication, FIX, OUCH, SBE, DPDK, `GatewayServer` | Deleted | `EngineRefusesReplicationRoleTest` (a role refuses to boot) |
 
 ### Codebase
@@ -301,6 +301,16 @@ Open on this commit.
 - Concurrent synchronous submitters can journal out of apply order (`JOURNAL-8`, library sync mode).
 - `CheckpointEquivalenceTest` does not drive the async cut or the expiry clock.
 - Kill-switch throttle credit is not persisted.
+
+**Market data (ITCH)**
+- No snapshot request channel: a subscriber that joins late, or loses a range the retransmission service no longer holds, waits for a symbol's next resync marker or the next start of day (MatchingRules Rule 13.7).
+- The retransmission window is the last 65536 messages, in memory only, and is lost on restart.
+- One ITCH message per datagram: no batching, so a burst costs one `sendto` per message.
+- The re-request is a custom 11-byte SoupBinTCP UnsequencedData payload (`R`, start, count), not a standard MoldUDP64 request packet over UDP.
+- `/orderbook_md` still loses events silently when the gateway drops a report: it has no `onBookSnapshot` handling, so only the ITCH feed resyncs.
+- No venue-wide `S` `Q`/`M`/`E` for the session's phases; each symbol gets an `H`.
+- The scheduled-transition case of `OrderEngineItchFeedTest` skips on a UTC weekend and in 00:00–00:05 (the binary has no clock seam); on this branch it has only been seen skipped.
+- A halted feed (sequence file not writable) is not covered by a binary-level test: its `[ITCH] HALTED` line and `itchHalted` gauge are read from code.
 
 **Configuration and deployment**
 - Per-instrument tick and lot sizes are not supported (fixed 0.0001 tick).

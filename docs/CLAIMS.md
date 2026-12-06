@@ -81,6 +81,7 @@ should be narrowed.
 | `itch-ring-drop-resync` | README | A dropped async ITCH event is signalled and followed by a full resync in priority order | `ItchReconstructionTest` | No resync marker, or the re-adds are out of priority order (library code, roadmap J3) |
 | `mold-gap-detection` | README | The MoldUDP64 subscriber detects gaps, including silent ones via heartbeat, and reports a session mismatch | `MoldUDP64Test` | A gap or mismatched session is delivered as if in order (library code, roadmap J3) |
 | `itch-gap-recovery` | README | A subscriber gap is recovered by SoupBinTCP re-request from the packet journal, byte for byte | `ItchRetransmissionTest` | Replayed messages differ from the journaled ones (library code, roadmap J3) |
+| `itch-feed-binary` | README, Overview | `OrderEngine` with `--itch-dest` publishes every book over ITCH/MoldUDP64 from durable events: a subscriber rebuilds each symbol's book equal to `/book`, a restart continues the sequence and resyncs every symbol, and lost datagrams are recovered from the retransmission port | `OrderEngineItchFeed.TheRebuiltBookEqualsTheAdminViewForEverySymbol`, `OrderEngineItchFeed.ARestartContinuesTheSequenceAndRebuildsTheBook`, `OrderEngineItchFeed.LostDatagramsAreRecoveredFromTheRetransmissionService`, `OrderEngineItchFlags.AValidFeedBootsAndPublishes` | A rebuilt book differs from `/book`, a restart reuses or restarts the sequence or adds orders twice, a dropped datagram is not recovered, or a valid feed does not boot · scheduled `H` transitions (skipped on a UTC weekend), a halted feed, and a reconnected subscriber's late join are not covered |
 | `journal-halt-freeze` | Overview | Once the journal halts, no book changes: cancels, modifies, replaces, the kill switch, expiry and session transitions are refused or suspended until a restart, and the admin book views refuse | `JournalHaltFreezeTest` | After the halt, a kill, expiry sweep, session transition or session end changes a book (sync or async), the sync gateway answers a kill with Ack, an admin book view is served, or a restart restores other than the orders on disk · the request whose own record failed stays applied in memory (MatchingRules Rule 2.7) |
 
 ## Evidence
@@ -118,6 +119,7 @@ the assertion a row depends on, so editing it out of the test fails the check.
 | `ingress-reject-reasons` | `SubmitResult` |
 | `itch-32bit-admission` | `InvalidPrice`, `InvalidQuantity` |
 | `itch-gap-recovery` | `ItchRetransmissionService` |
+| `itch-feed-binary` | `--itch-dest`, `OrderEngineItchFeed.TheRebuiltBookEqualsTheAdminViewForEverySymbol=converge(client`, `OrderEngineItchFeed.LostDatagramsAreRecoveredFromTheRetransmissionService=recoveredMessages()` |
 | `itch-ring-drop-resync` | `esync` |
 | `journal-crc` | `crc`, `CRC`, `orrupt`, `could not be opened safely` |
 | `journal-halt-freeze` | `halted()`, `JournalHalted` |

@@ -830,7 +830,8 @@ void TcpGateway::capture(const BookTap& tap, Report::Kind kind, const E& e) {
         else if constexpr (std::is_same_v<E, OrderUpdate>) tap.downstream->onOrderUpdate(e);
         else if constexpr (std::is_same_v<E, MarketDataUpdate>) tap.downstream->onMarketData(e);
         else if constexpr (std::is_same_v<E, BookVisibleUpdate>) tap.downstream->onBookVisible(e);
-        else tap.downstream->onUncross(e);
+        else if constexpr (std::is_same_v<E, UncrossReport>) tap.downstream->onUncross(e);
+        else tap.downstream->onTradingState(e);
         return;
     }
     Report r;
@@ -898,6 +899,9 @@ void TcpGateway::deliver(const Report& r) {
         break;
     case Report::Kind::Uncross:
         if (down) down->onUncross(std::get<UncrossReport>(r.event));
+        break;
+    case Report::Kind::TradingState:
+        if (down) down->onTradingState(std::get<TradingStateUpdate>(r.event));
         break;
     case Report::Kind::StepEnd:
         break;

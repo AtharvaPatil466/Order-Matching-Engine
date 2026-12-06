@@ -1732,6 +1732,15 @@ enable_assertions(GatewayExecutionReportTest)
 add_test(NAME GatewayExecutionReportTest COMMAND GatewayExecutionReportTest)
 set_tests_properties(GatewayExecutionReportTest PROPERTIES TIMEOUT 120 LABELS "project;integration;recovery")
 
+# Market-data round: a feed behind the gateway's durable report path hears
+# trading-state changes, and events the report queue drops are repaired by a
+# snapshot delivered in order, built only at a durable step end.
+add_executable(GatewayFeedResyncTest GatewayFeedResyncTest.cpp)
+target_link_libraries(GatewayFeedResyncTest PRIVATE OrderMatcher)
+enable_assertions(GatewayFeedResyncTest)
+add_test(NAME GatewayFeedResyncTest COMMAND GatewayFeedResyncTest)
+set_tests_properties(GatewayFeedResyncTest PROPERTIES TIMEOUT 120 LABELS "project;integration;recovery")
+
 # The uncross keeps arrival order among parked orders, resolves only self-crossing
 # pairs that can meet at the clearing price, and a halted close cancels
 # on-close and parked orders (MIDS-4, MIDS-5).

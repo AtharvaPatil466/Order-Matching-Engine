@@ -264,12 +264,14 @@ private:
 
     // One event a worker produced, or the end of one request (StepEnd).
     struct Report {
-        enum class Kind : uint8_t { Trade, Update, MarketData, BookVisible, Uncross, StepEnd };
+        enum class Kind : uint8_t { Trade, Update, MarketData, BookVisible, Uncross,
+                                    TradingState, StepEnd };
         Kind kind{Kind::StepEnd};
         bool durable{false};           // StepEnd: may this request's events be shown?
         uint32_t worker{0};
         EventListener* downstream{nullptr};
-        std::variant<Trade, OrderUpdate, MarketDataUpdate, BookVisibleUpdate, UncrossReport> event;
+        std::variant<Trade, OrderUpdate, MarketDataUpdate, BookVisibleUpdate, UncrossReport,
+                     TradingStateUpdate> event;
     };
 
     // Installed on each book: hands its events to the gateway's queue.
@@ -289,6 +291,9 @@ private:
         }
         void onUncross(const UncrossReport& r) override {
             gw->capture(*this, Report::Kind::Uncross, r);
+        }
+        void onTradingState(const TradingStateUpdate& u) override {
+            gw->capture(*this, Report::Kind::TradingState, u);
         }
     };
 

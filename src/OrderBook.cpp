@@ -3781,6 +3781,17 @@ bool OrderBook::resumeVolatilityAuction() {
     return true;
 }
 
+BookSnapshotEvent OrderBook::displayedSnapshotLocked() const {
+    BookSnapshotEvent snap;
+    snap.symbolId = symbolId_;
+    snap.state = tradingState_;
+    snap.timestamp = nowNs();
+    forEachDisplayedOrder([&](const Order& o) {
+        snap.orders.push_back({o.id, o.side, o.price, displayQuantity(o)});
+    });
+    return snap;
+}
+
 // ─── Market Data Snapshot ────────────────────────────────────────────────────
 
 MarketDataSnapshot OrderBook::getSnapshot(size_t depth) const {

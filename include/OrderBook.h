@@ -766,6 +766,16 @@ public:
         asks_.forEachLevel(walk);
     }
 
+    // The displayed book as a BookSnapshotEvent: forEachDisplayedOrder's walk,
+    // each order at its displayed quantity, with this book's trading state.
+    // The Locked form: caller holds bookLock_ (withBookLock), so the cut can be
+    // ordered against the book's events. The other takes the lock itself.
+    BookSnapshotEvent displayedSnapshotLocked() const;
+    BookSnapshotEvent displayedSnapshot() const {
+        std::lock_guard<std::mutex> lock(bookLock_);
+        return displayedSnapshotLocked();
+    }
+
     // Getters
     // H1: getOrder() takes NO lock and hands out a raw pointer into orderPool_.
     // Callers that dereferenced it — every releasePosition(book->getOrder(id))

@@ -838,6 +838,14 @@ enable_assertions(TradingStateEventTest)
 add_test(NAME TradingStateEventTest COMMAND TradingStateEventTest)
 set_tests_properties(TradingStateEventTest PROPERTIES TIMEOUT 60 LABELS "project;unit")
 
+# Market-data round: OrderBook::displayedSnapshot() is the displayed book as a
+# BookSnapshotEvent, in the order forEachDisplayedOrder walks it.
+add_executable(DisplayedSnapshotTest DisplayedSnapshotTest.cpp)
+target_link_libraries(DisplayedSnapshotTest PRIVATE OrderMatcher)
+enable_assertions(DisplayedSnapshotTest)
+add_test(NAME DisplayedSnapshotTest COMMAND DisplayedSnapshotTest)
+set_tests_properties(DisplayedSnapshotTest PROPERTIES TIMEOUT 60 LABELS "project;unit")
+
 # Roadmap 1.6-F4 (STP-13): a peg never rests at or through the opposite touch
 # and does not count pegs, itself included, in its reference.
 add_executable(PegOrderTest PegOrderTest.cpp)

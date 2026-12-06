@@ -5,21 +5,26 @@
 // to boot with a message naming its flag; so does a feed option given without a
 // feed, which would otherwise change nothing while looking as if it had taken
 // effect. validateItchFeed (ConfigValidator.h) is checked rule by rule, then the
-// binary is run to show it applies them from flags and the environment.
+// binary is run to show it applies them from flags and the environment, and
+// that a valid feed boots and publishes.
 
 #include "ConfigValidator.h"
 #include "TempPath.h"
 
 #include <gtest/gtest.h>
 
+#include <arpa/inet.h>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
+#include <netinet/in.h>
 #include <sstream>
 #include <string>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -160,9 +165,10 @@ struct EngineRun {
 };
 
 // OrderEngine with `args`, waived controls and no ITCH environment except `env`;
-// stdout and stderr together.
+// stdout and stderr together. Once `stopWhen` holds, it gets SIGTERM.
 EngineRun runEngine(const std::vector<std::string>& args,
-              const std::vector<std::pair<std::string, std::string>>& env = {}) {
+              const std::vector<std::pair<std::string, std::string>>& env = {},
+              const std::function<bool()>& stopWhen = {}) {
     const std::string log = uniqueTempPath("itch_flags_run.log");
     const pid_t pid = fork();
     if (pid == 0) {
@@ -187,7 +193,12 @@ EngineRun runEngine(const std::vector<std::string>& args,
     EngineRun run;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     int status = 0;
+    bool stopping = false;
     while (waitpid(pid, &status, WNOHANG) != pid) {
+        if (!stopping && stopWhen && stopWhen()) {
+            stopping = true;
+            kill(pid, SIGTERM);
+        }
         if (std::chrono::steady_clock::now() > deadline) {
             kill(pid, SIGKILL);
             waitpid(pid, &status, 0);
@@ -242,11 +253,28 @@ TEST(OrderEngineItchFlags, TheEnvironmentIsReadLikeTheFlag) {
     EXPECT_TRUE(mentions(r.output, "--itch-dest 'not-an-address'")) << r.output;
 }
 
-// Phase 1 of the market-data round: the flags are checked, the feed is not
-// built yet, so a valid feed configuration refuses rather than running
-// without the feed it asked for. Phase 2 replaces this with a boot.
-TEST(OrderEngineItchFlags, AValidFeedIsRefusedUntilTheFeedIsWired) {
-    const EngineRun r = runEngine({"--no-journal", "--itch-dest", "127.0.0.1:26400"});
-    EXPECT_EQ(r.exitCode, 1) << r.output;
-    EXPECT_TRUE(mentions(r.output, "does not run the feed yet")) << r.output;
+// A valid feed boots, publishes its start of day to --itch-dest, and stops
+// cleanly on SIGTERM. (OrderEngineItchFeedTest checks what it publishes.)
+TEST(OrderEngineItchFlags, AValidFeedBootsAndPublishes) {
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    ASSERT_GE(fd, 0);
+    sockaddr_in at{};
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(at);
+    ASSERT_EQ(::bind(fd, reinterpret_cast<sockaddr*>(&at), sizeof(at)), 0);
+    ASSERT_EQ(::getsockname(fd, reinterpret_cast<sockaddr*>(&at), &len), 0);
+    const std::string dest = "127.0.0.1:" + std::to_string(ntohs(at.sin_port));
+
+    bool heard = false;
+    const EngineRun r = runEngine({"--no-journal", "--itch-dest", dest}, {}, [&] {
+        uint8_t buf[2048];
+        heard = heard || ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT) > 0;
+        return heard;
+    });
+    ::close(fd);
+    EXPECT_TRUE(heard) << "no datagram reached " << dest << "\n" << r.output;
+    EXPECT_EQ(r.exitCode, 0) << r.output;
+    EXPECT_TRUE(mentions(r.output, "[ITCH] Publishing ITCH 5.0 over MoldUDP64 to " + dest))
+        << r.output;
 }

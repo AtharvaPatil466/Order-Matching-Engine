@@ -252,6 +252,14 @@ std::string converge(const ItchFeedClient& client, uint16_t admin) {
     return diff;
 }
 
+// A counter from the admin /metrics JSON, or -1 when it is not there.
+long long metric(uint16_t admin, const std::string& name) {
+    const std::string body = gwtest::httpGet(admin, "/metrics");
+    const size_t at = body.find("\"" + name + "\":");
+    return at == std::string::npos ? -1
+                                   : std::strtoll(body.c_str() + at + name.size() + 3, nullptr, 10);
+}
+
 bool sawEvent(const ItchFeedClient& client, char code, size_t times = 1) {
     return ItchFeedClient::waitUntil([&] {
         const std::vector<char> ev = client.systemEvents();
@@ -277,6 +285,21 @@ TEST(OrderEngineItchFeed, TheRebuiltBookEqualsTheAdminViewForEverySymbol) {
     EXPECT_EQ(converge(client, e.ports.admin), "");
     EXPECT_FALSE(client.depth(0, Side::Sell).empty()) << "the feed carried no book";
     EXPECT_EQ(client.error(), "");
+
+    // /metrics carries the feed's counters and what the order port lost on
+    // the way to it. A first boot numbers from 1, one message per datagram.
+    const uint16_t admin = e.ports.admin;
+    EXPECT_TRUE(ItchFeedClient::waitUntil([&] {
+        return metric(admin, "itchMessagesSent") ==
+               static_cast<long long>(client.nextExpected() - 1);
+    }, kWaitMs)) << gwtest::httpGet(admin, "/metrics");
+    EXPECT_EQ(metric(admin, "itchDatagramsSent"), metric(admin, "itchMessagesSent"));
+    EXPECT_EQ(metric(admin, "itchHalted"), 0);
+    EXPECT_EQ(metric(admin, "itchResyncs"), 0);
+    EXPECT_GE(metric(admin, "itchSeqPersists"), 1);
+    EXPECT_EQ(metric(admin, "gatewayReportsDropped"), 0);
+    EXPECT_EQ(metric(admin, "gatewaySnapshotsQueued"), 0);
+    EXPECT_EQ(metric(admin, "gatewayBooksAwaitingResync"), 0);
     EXPECT_TRUE(e.stop()) << "OrderEngine did not exit cleanly on SIGTERM";
 }
 
@@ -316,6 +339,7 @@ TEST(OrderEngineItchFeed, ARestartContinuesTheSequenceAndRebuildsTheBook) {
     EXPECT_EQ(seqs[arrivedBefore], lastBefore + 1) << "the sequence did not continue";
     EXPECT_EQ(converge(client, e.ports.admin), "");
     EXPECT_FALSE(client.depth(0, Side::Buy).empty()) << "the snapshot carried no book";
+    EXPECT_EQ(client.resyncs(), kSymbols) << "a resumed start of day opens each symbol with a resync";
 
     // And the live feed carries on from the snapshot.
     Trader t(e.ports.gateway);
@@ -351,17 +375,19 @@ TEST(OrderEngineItchFeed, LostDatagramsAreRecoveredFromTheRetransmissionService)
 TEST(OrderEngineItchFeed, ScheduledSessionTransitionsReachTheFeedAsH) {
     // A late start fires every boundary already past, in order, in the
     // scheduler's first tick: pre-open (quotation only), open (trading),
-    // closing auction (quotation only), close (halted). Monday to Friday UTC
-    // only, so what is due depends on when this runs.
+    // closing auction (quotation only), close (halted). The scheduler reads
+    // the real UTC clock and runs Monday to Friday only, and OrderEngine has
+    // no clock seam, so there is nothing to assert on a UTC weekend, and in
+    // the first minutes of a day the boundaries are not all past yet.
     const std::time_t now = std::time(nullptr);
     std::tm utc{};
     gmtime_r(&now, &utc);
-    const bool weekend = utc.tm_wday == 0 || utc.tm_wday == 6;
-    const int minute = utc.tm_hour * 60 + utc.tm_min;
-    const std::vector<char> phases{ITCH_TRADING_STATE_QUOTATION_ONLY, ITCH_TRADING_STATE_TRADING,
-                                   ITCH_TRADING_STATE_QUOTATION_ONLY, ITCH_TRADING_STATE_HALTED};
-    const size_t due = weekend ? 0 : static_cast<size_t>(std::min(minute + 1, 4));
-    const std::vector<char> expected(phases.begin(), phases.begin() + static_cast<long>(due));
+    if (utc.tm_wday == 0 || utc.tm_wday == 6 || (utc.tm_hour == 0 && utc.tm_min < 5)) {
+        GTEST_SKIP() << "UTC weekend or 00:00-00:05";  // skip-ok: the scheduler fires nothing on a UTC weekend and OrderEngine has no clock seam; TestSessionScheduler covers the timetable with a manual clock
+    }
+    const std::vector<char> expected{ITCH_TRADING_STATE_QUOTATION_ONLY, ITCH_TRADING_STATE_TRADING,
+                                     ITCH_TRADING_STATE_QUOTATION_ONLY, ITCH_TRADING_STATE_HALTED};
+    const size_t due = expected.size();
 
     Files files("session");
     ItchFeedClient client(kSession);

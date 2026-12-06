@@ -4,10 +4,12 @@
 #include "CliFlags.h"
 #include "Config.h"
 #include "ConfigValidator.h"
+#include "ItchVenueFeed.h"
 #include "Journal.h"
 #include "JournalBoot.h"
 #include "MarketDataPublisher.h"
 #include "Metrics.h"
+#include "MultiplexListener.h"
 #include "ParticipantAuth.h"
 #include "SessionScheduler.h"
 #include "TcpGateway.h"
@@ -21,9 +23,11 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace OrderMatcher;
 
@@ -310,9 +314,10 @@ int main(int argc, char* argv[]) {
     }
     // ITCH market data: off unless --itch-dest. Every value is checked here,
     // before replay, and a bad one refuses to boot naming its flag.
+    ItchFeedSettings itch;
     {
         ConfigValidationResult vr;
-        const ItchFeedSettings itch = validateItchFeed(
+        itch = validateItchFeed(
             {setting("--itch-dest", "itch_dest", ""), setting("--itch-session", "itch_session", ""),
              setting("--itch-seq-file", "itch_seq_file", ""),
              setting("--itch-retransmit-port", "itch_retransmit_port", ""),
@@ -322,16 +327,6 @@ int main(int argc, char* argv[]) {
         if (!vr.ok) {
             std::cerr << "[ITCH] FATAL: refusing to start:\n";
             for (const auto& e : vr.errors) std::cerr << "  - " << e << "\n";
-            return 1;
-        }
-        // ponytail: the feed is validated but not yet constructed (market-data
-        // round, phase 2). Refuse rather than start without the feed the
-        // operator asked for.
-        if (itch.enabled) {
-            std::cerr << "[ITCH] FATAL: --itch-dest " << itch.destIp << ":" << itch.destPort
-                      << ": this build checks the ITCH flags but does not run the feed yet;\n"
-                         "        refusing to start rather than run without it. Remove the\n"
-                         "        --itch-* flags (OB_ITCH_*, itch_* keys) to run without ITCH.\n";
             return 1;
         }
     }
@@ -365,9 +360,12 @@ int main(int argc, char* argv[]) {
     };
 
     // ── Engine ────────────────────────────────────────────────────────
-    // The publisher outlives the engine, whose workers call its listener.
+    // The feeds outlive the engine and the gateway, whose event thread calls
+    // them through each book's multiplexer.
     MarketDataPublisher mdPub("orderbook_md");
     MarketDataListener mdListener(mdPub);
+    std::unique_ptr<ItchVenueFeed> itchFeed;
+    std::vector<MultiplexListener> bookFeeds(numSymbols);
     MatchingEngine engine;
     for (size_t s = 0; s < numSymbols; ++s) {
         engine.addSymbol(static_cast<SymbolId>(s));
@@ -515,13 +513,52 @@ int main(int argc, char* argv[]) {
 
     // After replay, so replayed orders are not republished, and before the workers
     // start, because they read the listener slot unlocked.
-    if (mdPub.start()) {
-        for (size_t s = 0; s < numSymbols; ++s) {
-            engine.getOrderBook(static_cast<SymbolId>(s))->setEventListener(&mdListener);
-        }
+    const bool shmFeed = mdPub.start();
+    if (shmFeed) {
         std::cout << "[MarketData] Publishing to shared memory /orderbook_md\n";
     } else {
         std::cerr << "[MarketData] WARNING: could not open /orderbook_md; no feed\n";
+    }
+
+    // ITCH: the replayed books go out as the start of day, cut here while no
+    // worker runs, so every later event follows them. From now on every feed
+    // call is on the gateway's event thread (pumpReports, TcpGateway.cpp);
+    // main hands the publisher over before that thread starts.
+    if (itch.enabled) {
+        itchFeed = std::make_unique<ItchVenueFeed>(ItchVenueFeedConfig{
+            itch.session, itch.destIp, itch.destPort, itch.ttl, itch.seqFile,
+            /*seqReserveBlock=*/65536, /*retransmitCapacity=*/size_t{1} << 16,
+            /*retransmit=*/itch.retransmitPort != 0, itch.retransmitBind, itch.retransmitPort});
+        std::string err;
+        std::vector<BookSnapshotEvent> startOfDay;
+        try {
+            for (size_t s = 0; s < numSymbols; ++s) {
+                OrderBook& book = *engine.getOrderBook(static_cast<SymbolId>(s));
+                itchFeed->addBook(book);
+                startOfDay.push_back(book.displayedSnapshot());
+            }
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+        if (!err.empty() || !itchFeed->start(err) || !itchFeed->publishStartOfDay(startOfDay, err)) {
+            std::cerr << "[ITCH] FATAL: " << err << " — refusing to start.\n";
+            return 1;
+        }
+        std::cout << "[ITCH] Publishing ITCH 5.0 over MoldUDP64 to " << itch.destIp << ":"
+                  << itch.destPort << ", session " << itch.session << ", start of day sent ("
+                  << itchFeed->messagesSent() << " messages, next sequence "
+                  << itchFeed->nextSequence() << ")";
+        if (itchFeed->retransmitPort() != 0)
+            std::cout << "; retransmission on " << itch.retransmitBind << ":"
+                      << itchFeed->retransmitPort();
+        std::cout << "\n";
+        itchFeed->releasePublishThread();
+    }
+    for (size_t s = 0; s < numSymbols; ++s) {
+        if (shmFeed) bookFeeds[s].add(&mdListener);
+        if (itchFeed) bookFeeds[s].add(&itchFeed->listener(static_cast<SymbolId>(s)));
+        if (shmFeed || itchFeed)
+            engine.getOrderBook(static_cast<SymbolId>(s))->setEventListener(&bookFeeds[s]);
     }
 
     // Execution reports, and the market-data feed behind them, go out only
@@ -551,6 +588,19 @@ int main(int argc, char* argv[]) {
 
     // ── Admin HTTP server ────────────────────────────────────────────
     AdminServer admin(engine, adminPort);
+    // What the order port lost on the way to the feeds, and the ITCH feed's
+    // own state: a halted feed sends nothing until a restart.
+    admin.addMetric("gatewayReportsDropped", [&gateway] { return gateway.reportsDropped(); });
+    admin.addMetric("gatewaySnapshotsQueued", [&gateway] { return gateway.snapshotsQueued(); });
+    admin.addMetric("gatewayBooksAwaitingResync",
+                    [&gateway] { return gateway.booksAwaitingResync(); });
+    if (ItchVenueFeed* f = itchFeed.get()) {
+        admin.addMetric("itchMessagesSent", [f] { return f->messagesSent(); });
+        admin.addMetric("itchDatagramsSent", [f] { return f->datagramsSent(); });
+        admin.addMetric("itchResyncs", [f] { return f->resyncs(); });
+        admin.addMetric("itchSeqPersists", [f] { return f->seqPersists(); });
+        admin.addMetric("itchHalted", [f] { return uint64_t{f->halted()}; });
+    }
     // Loopback unless widened. The Docker image sets OB_ADMIN_BIND=0.0.0.0: a
     // published port or a k8s probe arrives on the container's interface, not
     // its loopback. A bad address makes admin.start() below refuse.
@@ -631,7 +681,17 @@ int main(int argc, char* argv[]) {
     std::cout << "Press Ctrl-C to shut down.\n\n";
 
     // Block until SIGINT/SIGTERM
+    bool itchHaltReported = false;
     while (g_running.load(std::memory_order_acquire)) {
+        // A feed whose sequence reservation could not be made durable sends
+        // nothing more until a restart. Say so where an operator looks.
+        if (itchFeed && !itchHaltReported && itchFeed->halted()) {
+            itchHaltReported = true;
+            std::cerr << "[ITCH] HALTED: the sequence file " << itch.seqFile
+                      << " could not be written. The ITCH feed sends nothing until\n"
+                         "        OrderEngine restarts; orders still trade. Fix the file's\n"
+                         "        directory and restart (docs/Runbook.md §8).\n";
+        }
         if (g_reload_config.exchange(false, std::memory_order_acq_rel) && !configPath.empty()) {
             std::cout << "[Config] SIGHUP received — reloading " << configPath << "\n";
             // A file that fails to load, or a bad rate, leaves the running limit.
@@ -666,6 +726,13 @@ int main(int argc, char* argv[]) {
     // here cancels them.
     std::cout << "\n[Engine] Shutting down — draining queues...\n";
     gateway.stop();
+    // The gateway's event thread is joined: main publishes the end of messages.
+    // Events still queued in the gateway are not sent; the next start of day
+    // resyncs every symbol.
+    if (itchFeed) {
+        itchFeed->releasePublishThread();
+        itchFeed->publishSystemEvent(ITCH_SE_END_OF_MESSAGES);
+    }
     admin.stop();
     if (scheduler) scheduler->stop();  // no session transition during the drain
     const auto shutdownReport = engine.gracefulShutdown();
@@ -677,6 +744,7 @@ int main(int argc, char* argv[]) {
               << (shutdownReport.journalEnabled ? "" : " [no journal — not durable]")
               << "\n";
     engine.stopAsync();
+    if (itchFeed) itchFeed->stop();  // records the exact next sequence
     mdPub.stop();
     std::cout << "[Engine] Shutdown complete.\n";
 

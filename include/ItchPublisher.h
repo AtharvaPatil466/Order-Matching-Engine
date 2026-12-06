@@ -48,17 +48,32 @@
 // keeps them out of the ring while it is drained and freed (LF-5). Destruction
 // still needs every event source quiesced first; the worker drains on stop.
 //
-// Loss (MD-9): an event that finds the ring full is dropped and marks a resync.
-// The worker then takes the book's lock (the book dispatches under it, so the
-// matching thread can add nothing meanwhile), drains what was queued before
-// the cut, and encodes an 'S' ITCH_SE_RESYNC marker, a 'D' for every order the
-// feed announced and an 'A' for every displayed order in priority order; it
-// sends them once the lock is released, so the sink never runs under it.
-// ponytail: with MatchingEngine's durable client acks on, the gate releases
-// an order's events after the book lock is dropped, so a resync cut can land
-// before them and double-apply that order's fills on the wire; tag events
-// with the book sequence number and skip those inside the cut if both are
-// ever enabled together.
+// Loss (MD-9). Two ways back, one per mode:
+//  - Behind the gateway (the binary) the publisher is a book's downstream
+//    listener on the gateway's event thread, in SYNC mode. The gateway's queue
+//    drops an event when full, so the live book can be ahead of what has been
+//    delivered; the publisher therefore never reads the book to resync. It
+//    resyncs only from a BookSnapshotEvent delivered in order
+//    (onBookSnapshot): an 'S' ITCH_SE_RESYNC marker, a 'D' for every order the
+//    feed announced, an 'H' with the snapshot's state, then an 'A' for every
+//    snapshot entry in the snapshot's (priority) order.
+//  - In ASYNC mode (a library user that attaches the publisher to the book
+//    itself) an event that finds the ring full is dropped and marks a resync.
+//    The worker then takes the book's lock (the book dispatches under it, so
+//    the matching thread can add nothing meanwhile), drains what was queued
+//    before the cut, and encodes the 'S' marker, a 'D' for every order the
+//    feed announced and an 'A' for every displayed order in priority order;
+//    it sends them once the lock is released, so the sink never runs under
+//    it. A snapshot delivered in async mode only marks this resync: the ring
+//    carries PODs, not books.
+// ponytail: the self-resync cuts the live book under its lock, which is right
+// only when every event reaches this publisher under that lock. A source that
+// releases events later (the gateway's durable report path, MatchingEngine's
+// durable client acks) can land events on either side of that cut and
+// double-apply them on the wire, so such a source drives the publisher in
+// sync mode and supplies the cut itself as a BookSnapshotEvent. If async mode
+// is ever needed behind one, carry the snapshot through the ring (a pointer to
+// a heap copy) instead of reading the book.
 //
 // In SYNC mode that MPSC framing is a statement about the ring only, not a
 // licence: serializeAndSend() — and therefore the sink — runs on the calling
@@ -217,30 +232,22 @@ public:
         dispatch(e);
     }
 
-    // Emit a 'H' (Trading Action) reflecting the book's current
-    // TradingState. Real venues send one each time a halt is
-    // declared or lifted; the engine's TradingState transitions
-    // drive these. Public API so the gateway / regulator-side
-    // controller can fire it at the right time — the publisher
-    // doesn't subscribe to TradingState changes (no listener
-    // surface for that yet), so this remains a caller-driven event.
-    //
-    // Pass `reason` as a 4-char ASCII code (e.g. "MWC1" for
-    // market-wide circuit breaker level 1, "T1" for volatility
-    // halt, "    " for none). The wire trading-state is resolved from
-    // the book on the CALLER thread (the book is only safely readable
-    // there) and carried in the RawEvent.
-    void publishTradingAction(const char reason4[4] = "    ") {
+    // Emit a 'H' (Trading Action) for `state`. onTradingState() calls this
+    // with the state the event names, so behind the gateway the wire says the
+    // state the book changed to, not whatever state it is in when the event is
+    // delivered. Pass `reason` as a 4-char ASCII code (e.g. "MWC1" for
+    // market-wide circuit breaker level 1, "T1" for volatility halt, "    "
+    // for none).
+    void publishTradingAction(TradingState state, const char reason4[4] = "    ") {
         if (!send_) return;
-        RawEvent e;
-        e.kind      = RawEvent::Kind::TradingAction;
-        e.c0        = tradingStateToItch(book_.getTradingState());
-        e.reason4[0] = reason4[0];
-        e.reason4[1] = reason4[1];
-        e.reason4[2] = reason4[2];
-        e.reason4[3] = reason4[3];
-        e.ts        = now();
-        dispatch(e);
+        dispatch(tradingAction(state, reason4, now()));
+    }
+
+    // The same, with the book's current state. Read on the CALLER thread (the
+    // book is only safely readable there), so call it only where the book is:
+    // a library user's control thread, never a listener behind the gateway.
+    void publishTradingAction(const char reason4[4] = "    ") {
+        publishTradingAction(book_.getTradingState(), reason4);
     }
 
     // Emit a 'Q' (Cross Trade) for an auction-uncross print.
@@ -368,6 +375,24 @@ public:
         publishCrossTrade(r.volume, r.price, r.firstTradeId, type);
     }
 
+    void onTradingState(const TradingStateUpdate& u) override {
+        publishTradingAction(u.state);
+    }
+
+    // MD-9 resync from a delivered cut (see the header comment). Never reads
+    // the book.
+    void onBookSnapshot(const BookSnapshotEvent& s) override {
+        if (!send_) return;
+        if (async_.load(std::memory_order_acquire)) {
+            resyncPending_.store(true, std::memory_order_release);
+            return;
+        }
+        const uint64_t ts = now();
+        emitResyncHead(ts);
+        serializeAndSend(tradingAction(s.state, "    ", ts));
+        for (const auto& o : s.orders) emitAdd(o.orderId, o.side, o.displayed, o.price, ts);
+    }
+
     void onMarketData(const MarketDataUpdate&) override {
         // ITCH operates at the order level. Price-level aggregates
         // are redundant with the per-order A/E/X/D stream.
@@ -474,15 +499,30 @@ private:
         RawEvent e;
         for (size_t n = ring_->approxSize(); n > 0 && ring_->pop(e); --n) serializeAndSend(e);
         const uint64_t ts = now();
+        emitResyncHead(ts);
+        book_.forEachDisplayedOrder([&](const Order& o) {
+            emitAdd(o.id, o.side, displayQuantity(o), o.price, ts);
+        });
+    }
+
+    // The start of every resync: the 'S' marker, then a 'D' for every order
+    // the feed announced.
+    void emitResyncHead(uint64_t ts) {
         uint8_t buf[ITCH_SIZE_SYSTEM_EVENT];
         emit(buf, encodeSystemEvent(buf, locateOf(), nextTracking(), ts, ITCH_SE_RESYNC));
         messagesEmitted_.fetch_add(1, std::memory_order_relaxed);
         resyncsEmitted_.fetch_add(1, std::memory_order_relaxed);
         for (const auto& live : liveOrders_) emitOrderDelete(live.first, ts);
         liveOrders_.clear();
-        book_.forEachDisplayedOrder([&](const Order& o) {
-            emitAdd(o.id, o.side, displayQuantity(o), o.price, ts);
-        });
+    }
+
+    static RawEvent tradingAction(TradingState state, const char reason4[4], uint64_t ts) {
+        RawEvent e;
+        e.kind = RawEvent::Kind::TradingAction;
+        e.c0   = tradingStateToItch(state);
+        for (int i = 0; i < 4; ++i) e.reason4[i] = reason4[i];
+        e.ts   = ts;
+        return e;
     }
 
     // The only place the live-order map / tracking counter / sink are

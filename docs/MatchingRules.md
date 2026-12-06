@@ -1843,16 +1843,20 @@ resyncs itself after its ring overflows, by reading the book under the book's lo
 delivered in that mode only requests that resync. That is correct only for a publisher on the
 book itself, which is why a feed behind the gateway stays synchronous.
 
-### Rule 13.6 — The sequence never goes back
+### Rule 13.6 — The sequence never goes back, and a crash skips less than a block
 
-With a sequence file configured, the feed persists each packet's high-water mark durably (new
-file, sync, rename, directory sync) **before** sending the packet, and a restart continues from
-the file. A crash can therefore skip sequence numbers (a gap the restarted journal answers as
-aged out) but never reuse one for a different message, which subscribers would drop as a
-duplicate without noticing. A missing file is a first boot, starting at 1. A file that cannot
-be read, is not in the feed's format, or names another session stops `start()` with an error
-naming the file; to begin a new session at 1, remove the file. If a high-water cannot be made
-durable, the feed halts before that packet and sends nothing more until a restart.
+With a sequence file configured, the file holds a reservation: no number at or above it has
+been sent. Before sending the number the reservation reaches, the feed makes the next block
+(`seqReserveBlock` numbers, default 65536) durable — new file, sync, rename, directory sync —
+so it writes the file once per block, not once per message: the feed runs on the gateway's
+event thread, which also acknowledges orders. A restart continues from the file. An orderly
+stop records the exact next number, so an orderly restart leaves no gap; a crash skips fewer
+than a block of numbers (Rule 13.7 says what a subscriber asking for them gets). A number is
+never reused for a different message, which subscribers would drop as a duplicate without
+noticing. A missing file is a first boot, starting at 1. A file that cannot be read, is not in
+the feed's format, or names another session stops `start()` with an error naming the file; to
+begin a new session at 1, remove the file. If a reservation cannot be made durable, the feed
+halts before the packet that needed it and sends nothing more until a restart.
 
 ### Rule 13.7 — A missed range is re-requested over SoupBinTCP
 

@@ -23,18 +23,21 @@
 // because locate = symbol id; tell them apart by message type ('S' is
 // venue-wide except the MD-9 resync marker, which is per book).
 //
-// The sequence survives a restart (P3-3, MD-7): with seqFile set, start()
-// continues from the high-water the file holds, and each packet's high-water
-// is made durable BEFORE the packet is sent (write, fsync, rename, directory
-// fsync). A crash can then leave the file only ahead of the wire — a restart
-// skips numbers, a gap the restarted journal answers as aged out — and never
-// behind it, where a restart would reuse a number already sent for another
-// message and subscribers would drop the new one as a duplicate, silently. A
-// missing file is a first boot (sequence 1); a file that cannot be read, is
-// not in this format or names another session makes start() fail: never a
-// silent restart at 1. Remove the file to begin a new session at 1. A
-// high-water that cannot be made durable halts the feed before that packet:
-// nothing more is sent until a restart (halted(), haltReason()).
+// The sequence survives a restart (P3-3, MD-7). With seqFile set, the file
+// holds a reservation R: no number at or above R has been sent. Before the
+// feed sends number R it makes R + seqReserveBlock durable (write, fsync,
+// rename, directory fsync) — one durable write per block, not per message,
+// because the feed runs on the gateway's event thread, which also acks
+// orders. start() continues from the file's R, and an orderly stop() records
+// the exact next number, so an orderly restart leaves no gap and a crash skips
+// fewer than a block (a gap the restarted journal answers as unavailable). A
+// number is never reused: a reused number would carry a different message and
+// subscribers would drop it as a duplicate, silently. A missing file is a
+// first boot (sequence 1); a file that cannot be read, is not in this format
+// or names another session makes start() fail: never a silent restart at 1.
+// Remove the file to begin a new session at 1. A reservation that cannot be
+// made durable halts the feed before the packet that needed it: nothing more
+// is sent until a restart (halted(), haltReason()).
 //
 // With retransmit set, the feed runs an ItchRetransmissionService on its own
 // journal (the last retransmitCapacity messages), listening on
@@ -72,7 +75,8 @@ struct ItchVenueFeedConfig {
     std::string destIp;                         // multicast group (or unicast)
     uint16_t    destPort = 0;
     uint8_t     ttl = 1;                        // multicast TTL
-    std::string seqFile;                        // sequence high-water; empty = none
+    std::string seqFile;                        // sequence reservation; empty = none
+    uint64_t    seqReserveBlock = 65536;        // numbers reserved per durable write, >= 1
     size_t      retransmitCapacity = 1 << 16;   // journal entries kept for re-requests
     bool        retransmit = false;             // run the re-request service
     std::string retransmitBind = "127.0.0.1";
@@ -112,10 +116,14 @@ public:
             return false;
         }
         if (!cfg_.seqFile.empty()) {
+            if (cfg_.seqReserveBlock < 1) {
+                error = "ITCH feed: seqReserveBlock must be at least 1";
+                return false;
+            }
             uint64_t next = 1;
-            // Stored back at once, so a path that cannot be written fails
-            // here rather than halting the feed at its first message.
-            if (!loadSeq(next, error) || !storeSeq(next, error)) return false;
+            // The first block is reserved at once, so a path that cannot be
+            // written fails here rather than halting the feed later.
+            if (!loadSeq(next, error) || !reserveFrom(next, error)) return false;
             udp_.setNextSequence(next);
         }
         if (!udp_.start(cfg_.destIp, cfg_.destPort, cfg_.ttl)) {
@@ -186,6 +194,13 @@ public:
         retransmit_.reset();
         udp_.stop();
         started_ = false;
+        // The exact next number, so an orderly restart leaves no gap. A halted
+        // feed keeps its last reservation; a failure here leaves the
+        // reservation, which is still safe.
+        std::string error;
+        if (!cfg_.seqFile.empty() && !halted() && !storeSeq(udp_.nextSequence(), error)) {
+            obSink().log(obEvent("itch_feed_seq_not_recorded", LogSeverity::Warn).kv("reason", error));
+        }
     }
 
     uint64_t messagesSent()  const { return messagesSent_.load(std::memory_order_relaxed); }
@@ -199,6 +214,7 @@ public:
     MoldPacketJournal& journal() { return journal_; }
     // The re-request service's bound port; 0 when it is not running.
     uint16_t retransmitPort() const { return retransmit_ ? retransmit_->boundPort() : 0; }
+    uint64_t seqPersists() const { return seqPersists_.load(std::memory_order_relaxed); }
     bool halted() const { return halted_.load(std::memory_order_relaxed); }
     // Publishing thread only.
     const std::string& haltReason() const { return haltReason_; }
@@ -241,23 +257,34 @@ private:
     }
 
     // The flush policy, in one place: every ITCH message is its own MoldUDP64
-    // packet, journaled under its sequence number for re-requests, its
-    // high-water durable before it is sent.
-    // ponytail: one message per datagram and one durable write (two syncs) per
-    // message; batch here, persisting once per packet, when the rate matters.
+    // packet, journaled under its sequence number for re-requests, and sent
+    // only under a durable reservation.
+    // ponytail: one message per datagram; batch here when the packet rate
+    // matters.
     void publishFrame(std::string_view frame) {
         if (!started_ || halted()) return;
-        const uint64_t next = udp_.nextSequence() + 1;
-        if (!cfg_.seqFile.empty() && !storeSeq(next, haltReason_)) {
+        const uint64_t seq = udp_.nextSequence();
+        if (!cfg_.seqFile.empty() && seq >= reserved_ && !reserveFrom(seq, haltReason_)) {
             halted_.store(true, std::memory_order_relaxed);
             obSink().log(obEvent("itch_feed_halted", LogSeverity::Error).kv("reason", haltReason_));
             return;
         }
         const auto len = static_cast<uint16_t>(frame.size());
-        const uint64_t seq = udp_.publish(frame.data(), len);
+        udp_.publish(frame.data(), len);
         journal_.record(seq, frame.data(), len);
         udp_.flush();
         messagesSent_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Durably reserve [from, from + seqReserveBlock).
+    bool reserveFrom(uint64_t from, std::string& error) {
+        if (cfg_.seqReserveBlock > UINT64_MAX - from) {
+            error = seqFileError("the sequence space is exhausted");
+            return false;
+        }
+        if (!storeSeq(from + cfg_.seqReserveBlock, error)) return false;
+        reserved_ = from + cfg_.seqReserveBlock;
+        return true;
     }
 
     std::string seqFileError(const char* what, int err = 0) const {
@@ -269,7 +296,7 @@ private:
         return "itch-seq v1 session=" + cfg_.session + " next=" + std::to_string(next) + "\n";
     }
 
-    // The persisted high-water into `next`; 1 when there is no file.
+    // The persisted reservation into `next`; 1 when there is no file.
     bool loadSeq(uint64_t& next, std::string& error) const {
         const int fd = ::open(cfg_.seqFile.c_str(), O_RDONLY);
         if (fd < 0 && errno == ENOENT) return true;
@@ -300,9 +327,10 @@ private:
         return true;
     }
 
-    // Make `next` the durable high-water: a new file, synced, renamed over the
+    // Make `next` the durable reservation: a new file, synced, renamed over the
     // old one, and the directory synced (the rename is a directory change).
     bool storeSeq(uint64_t next, std::string& error) const {
+        seqPersists_.fetch_add(1, std::memory_order_relaxed);
         const std::string tmp = cfg_.seqFile + ".tmp";
         const std::string line = seqLine(next);
         const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -342,6 +370,8 @@ private:
     uint16_t               tracking_{0};   // venue-wide messages' tracking number
     std::atomic<uint64_t>  messagesSent_{0};
     std::atomic<bool>      halted_{false};
+    mutable std::atomic<uint64_t> seqPersists_{0};
+    uint64_t               reserved_{0};   // first number the file does not cover
     std::string            haltReason_;
     // Last, so the publishers (whose sinks call publishFrame) go first.
     std::map<SymbolId, std::unique_ptr<ItchPublisher>> books_;

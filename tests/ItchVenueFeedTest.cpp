@@ -9,6 +9,9 @@
 //   4. With a seq file, a second feed continues the sequence where the first
 //      stopped; a corrupt, unreadable or other-session file refuses start();
 //      a high-water that cannot be persisted halts the feed before it sends.
+//      The file holds a reservation: one durable write per seqReserveBlock
+//      messages, an orderly restart continues exactly, a crash skips at most
+//      a block and never reuses a number.
 //   5. A subscriber that misses a range gets it back, byte for byte, from the
 //      feed's own SoupBinTCP re-request service (loopback by default).
 //   6. A start-of-day order ITCH's 32-bit fields cannot carry fails the start
@@ -393,6 +396,7 @@ void test_UnpersistableSequenceHaltsFeed() {
         CHECK(::mkdir(dir.c_str(), 0700) == 0);
         ItchVenueFeedConfig cfg = configFor(sub.boundPort());
         cfg.seqFile = dir + "/seq";
+        cfg.seqReserveBlock = 1;   // a durable write per message
 
         ItchVenueFeed feed(cfg);
         std::string err;
@@ -532,6 +536,51 @@ void test_StartOfDayRefusesFieldsITCHCannotCarry() {
     } END
 }
 
+void test_SequenceReservedInBlocks() {
+    TEST(SequenceReservedInBlocks) {
+        ItchVenueFeedConfig cfg = configFor(kNoListenerPort);
+        cfg.seqFile = uniqueTempPath("venue_seq_lease");
+        cfg.seqReserveBlock = 1024;
+        const std::string crashed = cfg.seqFile + ".crashed";
+        std::remove(cfg.seqFile.c_str());
+        std::string err;
+        {
+            ItchVenueFeed feed(cfg);
+            CHECK(feed.start(err));
+            CHECK(feed.seqPersists() == 1);               // reserves 1..1024
+            for (int i = 0; i < 100; ++i) feed.publishSystemEvent(ITCH_SE_START_OF_MARKET);
+            CHECK(feed.seqPersists() == 1);
+            for (int i = 100; i < 10000; ++i) feed.publishSystemEvent(ITCH_SE_START_OF_MARKET);
+            CHECK(feed.nextSequence() == 10001);
+            CHECK(feed.seqPersists() == 10);              // start, then at 1025, 2049 .. 9217
+            // What a crash now would leave behind.
+            std::ifstream in(cfg.seqFile, std::ios::binary);
+            std::ofstream(crashed, std::ios::binary | std::ios::trunc) << in.rdbuf();
+            feed.stop();
+            CHECK(feed.seqPersists() == 11);              // an orderly stop records the exact next
+        }
+        {
+            ItchVenueFeed feed(cfg);                      // orderly restart: no gap
+            CHECK(feed.start(err));
+            CHECK(feed.nextSequence() == 10001);
+        }
+        {
+            ItchVenueFeedConfig afterCrash = cfg;         // crash restart: past every number
+            afterCrash.seqFile = crashed;                 // the reservation covered
+            ItchVenueFeed feed(afterCrash);
+            CHECK(feed.start(err));
+            CHECK(feed.nextSequence() == 9217 + 1024);
+        }
+        ItchVenueFeedConfig zero = cfg;
+        zero.seqReserveBlock = 0;
+        ItchVenueFeed refused(zero);
+        CHECK(!refused.start(err));
+        CHECK(err.find("seqReserveBlock") != std::string::npos);
+        std::remove(cfg.seqFile.c_str());
+        std::remove(crashed.c_str());
+    } END
+}
+
 int main() {
     std::cout << "Running ItchVenueFeedTest\n";
     test_OneSequenceForEveryBook();
@@ -540,6 +589,7 @@ int main() {
     test_SequenceSurvivesRestart();
     test_BadSeqFileRefusesStart();
     test_UnpersistableSequenceHaltsFeed();
+    test_SequenceReservedInBlocks();
     test_MissedRangeComesBackOverSoupBin();
     test_BadRetransmitBindRefusesStart();
     test_StartOfDayRefusesFieldsITCHCannotCarry();

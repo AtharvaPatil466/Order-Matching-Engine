@@ -1816,3 +1816,14 @@ gtest_discover_tests(TraceValidationTest
     DISCOVERY_TIMEOUT 60
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
     PROPERTIES LABELS "project\;unit" TIMEOUT 300)
+
+# The test-side ITCH subscriber (ItchFeedClient.h) against the library feed and
+# hand-built frames: rebuilds books, recovers dropped datagrams over SoupBinTCP,
+# applies the resync and start-of-messages rules, tracks 'H'. Port 0 only.
+add_executable(ItchFeedClientTest ItchFeedClientTest.cpp)
+target_link_libraries(ItchFeedClientTest PRIVATE OrderMatcher gtest_main)
+enable_assertions(ItchFeedClientTest)
+gtest_discover_tests(ItchFeedClientTest
+    DISCOVERY_TIMEOUT 60
+    XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
+    PROPERTIES LABELS "project\;protocol\;recovery" TIMEOUT 30)

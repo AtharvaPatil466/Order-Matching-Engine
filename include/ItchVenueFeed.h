@@ -123,7 +123,7 @@ public:
             uint64_t next = 1;
             // The first block is reserved at once, so a path that cannot be
             // written fails here rather than halting the feed later.
-            if (!loadSeq(next, error) || !reserveFrom(next, error)) return false;
+            if (!loadSeq(next, resumed_, error) || !reserveFrom(next, error)) return false;
             udp_.setNextSequence(next);
         }
         if (!udp_.start(cfg_.destIp, cfg_.destPort, cfg_.ttl)) {
@@ -152,6 +152,11 @@ public:
 
     // 'S' 'O' (start of messages), then per snapshot, in the given order: 'R'
     // directory, 'H' with the snapshot's state, and an 'A' per snapshot entry.
+    // When start() continued an existing sequence (a restart), each symbol's
+    // 'R' is followed by that symbol's MD-9 resync instead — 'S' resync, a 'D'
+    // for nothing (the feed has announced nothing yet), 'H', the 'A's — so a
+    // subscriber still holding the book from before the restart clears it
+    // rather than adding the same orders twice.
     // Exactly one snapshot per book, and every entry within ITCH's 32-bit price
     // and shares fields (MD-8): the book enforces those at admission, but
     // replay does not re-judge them, so a journal written without the limits
@@ -169,6 +174,10 @@ public:
         for (const BookSnapshotEvent& s : snapshots) {
             ItchPublisher& pub = *books_.at(s.symbolId);
             pub.publishStockDirectory();
+            if (resumed_) {
+                pub.onBookSnapshot(s);
+                continue;
+            }
             pub.publishTradingAction(s.state);
             for (const auto& o : s.orders) {
                 pub.onBookVisible({BookVisibleUpdate::Action::Rest, o.orderId, o.side,
@@ -296,9 +305,11 @@ private:
         return "itch-seq v1 session=" + cfg_.session + " next=" + std::to_string(next) + "\n";
     }
 
-    // The persisted reservation into `next`; 1 when there is no file.
-    bool loadSeq(uint64_t& next, std::string& error) const {
+    // The persisted reservation into `next`, `existed` whether there was a
+    // file; 1 and false when there is none.
+    bool loadSeq(uint64_t& next, bool& existed, std::string& error) const {
         const int fd = ::open(cfg_.seqFile.c_str(), O_RDONLY);
+        existed = fd >= 0;
         if (fd < 0 && errno == ENOENT) return true;
         if (fd < 0) return (error = seqFileError("cannot open", errno)), false;
         char buf[256];
@@ -372,6 +383,7 @@ private:
     std::atomic<bool>      halted_{false};
     mutable std::atomic<uint64_t> seqPersists_{0};
     uint64_t               reserved_{0};   // first number the file does not cover
+    bool                   resumed_{false};  // start() continued an existing sequence
     std::string            haltReason_;
     // Last, so the publishers (whose sinks call publishFrame) go first.
     std::map<SymbolId, std::unique_ptr<ItchPublisher>> books_;

@@ -12,6 +12,10 @@
 //      The file holds a reservation: one durable write per seqReserveBlock
 //      messages, an orderly restart continues exactly, a crash skips at most
 //      a block and never reuses a number.
+//   4b. A start of day that continues an existing sequence opens every symbol
+//      with the resync marker, so a subscriber holding pre-restart state
+//      clears it; a re-request for a pre-restart range is answered with
+//      end-of-session.
 //   5. A subscriber that misses a range gets it back, byte for byte, from the
 //      feed's own SoupBinTCP re-request service (loopback by default).
 //   6. A start-of-day order ITCH's 32-bit fields cannot carry fails the start
@@ -416,6 +420,71 @@ void test_UnpersistableSequenceHaltsFeed() {
     } END
 }
 
+void test_RestartOpensEachSymbolWithResync() {
+    TEST(RestartOpensEachSymbolWithResync) {
+        Received rx;            // outlives the subscriber's receive thread
+        ItchUdpSubscriber sub;
+        rx.attach(sub);
+        CHECK(sub.start("127.0.0.1", 0));
+        MatchingEngine engine;
+        engine.addSymbol(1);
+        engine.start();
+        OrderBook* book = engine.getOrderBook(1);
+
+        ItchVenueFeedConfig cfg = configFor(sub.boundPort());
+        cfg.seqFile = uniqueTempPath("venue_seq_resume");
+        std::remove(cfg.seqFile.c_str());
+        BookSnapshotEvent s1;
+        s1.symbolId = 1;
+        s1.orders   = {{50, Side::Buy, 990, 10}};
+        std::string err;
+        {
+            ItchVenueFeed feed(cfg);                 // first boot: plain start of day
+            feed.addBook(*book);
+            CHECK(feed.start(err));
+            CHECK(feed.publishStartOfDay({s1}, err));   // S O, R, H, A = 1..4
+        }
+        s1.orders.push_back({51, Side::Sell, 1010, 3});
+        cfg.retransmit = true;
+        ItchVenueFeed feed(cfg);                     // restart: continues at 5
+        feed.addBook(*book);
+        CHECK(feed.start(err));
+        CHECK(feed.publishStartOfDay({s1}, err));    // S O, R, S resync, H, A, A = 5..10
+        CHECK(waitFor([&] { return rx.size() == 10; }));
+        CHECK(sub.mold().gapsObserved() == 0);
+        const auto m = rx.inOrder();
+        CHECK(m[1][0] == ITCH_MT_STOCK_DIRECTORY && m[2][0] == ITCH_MT_TRADING_ACTION &&
+              m[3][0] == ITCH_MT_ADD_ORDER);         // first boot: no resync marker
+        CHECK(m[4][0] == ITCH_MT_SYSTEM_EVENT && m[4][11] == ITCH_SE_START_OF_MESSAGES);
+        CHECK(m[5][0] == ITCH_MT_STOCK_DIRECTORY);
+        CHECK(m[6][0] == ITCH_MT_SYSTEM_EVENT && m[6][11] == ITCH_SE_RESYNC &&
+              locate(m[6]) == locate(m[5]));         // the symbol's resync, not the venue's
+        CHECK(m[7][0] == ITCH_MT_TRADING_ACTION);    // nothing was announced: no 'D'
+        CHECK(m[8][0] == ITCH_MT_ADD_ORDER && ref(m[8]) == 50);
+        CHECK(m[9][0] == ITCH_MT_ADD_ORDER && ref(m[9]) == 51);
+        CHECK(feed.resyncs() == 1);
+
+        // The pre-restart numbers are not in this journal: the answer is
+        // end-of-session, not silence.
+        SoupClient soup(feed.retransmitPort());
+        CHECK(soup.fd >= 0);
+        uint8_t login[3 + SOUP_SIZE_LOGIN_REQUEST_PAYLOAD];
+        soupWriteLoginRequest(login, "SUB", "PASS", "", 0);
+        CHECK(soup.send(login, sizeof login));
+        CHECK(soup.recvPacket().at(0) == SOUP_PT_LOGIN_ACCEPTED);
+        uint8_t inner[ITCH_RETRANSMIT_REQUEST_BYTES];
+        buildRetransmitRequest(inner, 1, 4);
+        uint8_t req[3 + ITCH_RETRANSMIT_REQUEST_BYTES];
+        soupWriteEnvelope(req, SOUP_PT_UNSEQUENCED_DATA, inner, sizeof inner);
+        CHECK(soup.send(req, sizeof req));
+        CHECK(soup.recvPacket().at(0) == SOUP_PT_END_OF_SESSION);
+
+        feed.stop();
+        sub.stop();
+        std::remove(cfg.seqFile.c_str());
+    } END
+}
+
 void test_MissedRangeComesBackOverSoupBin() {
     TEST(MissedRangeComesBackOverSoupBin) {
         RawUdp udp;
@@ -590,6 +659,7 @@ int main() {
     test_BadSeqFileRefusesStart();
     test_UnpersistableSequenceHaltsFeed();
     test_SequenceReservedInBlocks();
+    test_RestartOpensEachSymbolWithResync();
     test_MissedRangeComesBackOverSoupBin();
     test_BadRetransmitBindRefusesStart();
     test_StartOfDayRefusesFieldsITCHCannotCarry();

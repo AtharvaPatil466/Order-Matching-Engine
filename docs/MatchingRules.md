@@ -1812,7 +1812,12 @@ book is added. Each ITCH message is its own datagram.
 
 `publishStartOfDay` sends `S` `O` (start of messages), then for each book in the order given:
 `R` (stock directory), `H` with the snapshot's trading state, and an `A` for every displayed
-order in priority order. It takes exactly one snapshot per book. If any order's price is
+order in priority order. After a restart that continued an existing sequence (Rule 13.6), each
+book's `R` is followed instead by that book's resync (Rule 13.5: the resync marker, no `D`s
+since the feed has announced nothing yet, `H`, the `A`s), so a subscriber still holding the
+book from before the restart clears it rather than adding its orders twice. A first boot, or a
+feed without a sequence file, publishes no resync markers. It takes exactly one snapshot per
+book. If any order's price is
 negative or does not fit 32 bits, or its displayed shares do not fit 32 bits (MD-8), it
 publishes nothing and fails with an error naming the symbol and the order: the book refuses
 such orders at admission, but replay does not re-judge them, and the encoder would cut them

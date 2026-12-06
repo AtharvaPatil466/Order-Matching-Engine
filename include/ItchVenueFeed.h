@@ -144,7 +144,12 @@ public:
 
     // 'S' 'O' (start of messages), then per snapshot, in the given order: 'R'
     // directory, 'H' with the snapshot's state, and an 'A' per snapshot entry.
-    // Exactly one snapshot per book. Fails, publishing nothing, otherwise.
+    // Exactly one snapshot per book, and every entry within ITCH's 32-bit price
+    // and shares fields (MD-8): the book enforces those at admission, but
+    // replay does not re-judge them, so a journal written without the limits
+    // can leave an order the wire would cut short. Fails, publishing nothing,
+    // with the first offending order named, so the binary can refuse to boot
+    // rather than publish a wrong book.
     bool publishStartOfDay(const std::vector<BookSnapshotEvent>& snapshots,
                            std::string& error) {
         if (!started_) {
@@ -211,6 +216,17 @@ private:
             if (++seen[s.symbolId] > 1) {
                 error = "ITCH feed: two start-of-day snapshots for symbol " +
                         std::to_string(s.symbolId);
+                return false;
+            }
+            for (const auto& o : s.orders) {
+                if (o.price >= 0 && static_cast<uint64_t>(o.price) <= UINT32_MAX &&
+                    o.displayed <= UINT32_MAX) {
+                    continue;
+                }
+                error = "ITCH feed: symbol " + std::to_string(s.symbolId) + " order " +
+                        std::to_string(o.orderId) + " (price " + std::to_string(o.price) +
+                        ", shares " + std::to_string(o.displayed) +
+                        ") does not fit ITCH's 32-bit price and shares fields (MD-8)";
                 return false;
             }
         }

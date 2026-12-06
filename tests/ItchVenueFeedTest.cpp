@@ -11,6 +11,8 @@
 //      a high-water that cannot be persisted halts the feed before it sends.
 //   5. A subscriber that misses a range gets it back, byte for byte, from the
 //      feed's own SoupBinTCP re-request service (loopback by default).
+//   6. A start-of-day order ITCH's 32-bit fields cannot carry fails the start
+//      of day, naming the order, before anything is published (MD-8).
 
 #include "ItchProtocol.h"
 #include "ItchRetransmissionService.h"
@@ -487,6 +489,44 @@ void test_BadRetransmitBindRefusesStart() {
     } END
 }
 
+void test_StartOfDayRefusesFieldsITCHCannotCarry() {
+    TEST(StartOfDayRefusesFieldsITCHCannotCarry) {
+        MatchingEngine engine;
+        engine.addSymbol(1);
+        engine.addSymbol(2);
+        engine.start();
+        ItchVenueFeed feed(configFor(9));
+        feed.addBook(*engine.getOrderBook(1));
+        feed.addBook(*engine.getOrderBook(2));
+        std::string err;
+        CHECK(feed.start(err));
+
+        BookSnapshotEvent good1;
+        good1.symbolId = 1;
+        good1.orders   = {{1, Side::Buy, 100, 5}};
+        BookSnapshotEvent good2;
+        good2.symbolId = 2;
+        const std::vector<BookSnapshotEvent::Entry> unwireable = {
+            {77, Side::Sell, Price{1} << 32, 5},          // price past 32 bits
+            {78, Side::Buy, 100, Quantity{1} << 32},      // shares past 32 bits
+            {79, Side::Buy, -1, 5},                       // negative price
+        };
+        for (const auto& e : unwireable) {
+            BookSnapshotEvent bad = good2;
+            bad.orders = {{2, Side::Buy, 90, 1}, e};
+            err.clear();
+            CHECK(!feed.publishStartOfDay({good1, bad}, err));
+            CHECK(err.find("order " + std::to_string(e.orderId)) != std::string::npos);
+            CHECK(err.find("symbol 2") != std::string::npos);
+        }
+        CHECK(feed.messagesSent() == 0);   // refused before anything went out
+        CHECK(feed.nextSequence() == 1);
+        CHECK(feed.publishStartOfDay({good1, good2}, err));
+        CHECK(feed.messagesSent() == 1 + 3 + 2);
+        feed.stop();
+    } END
+}
+
 int main() {
     std::cout << "Running ItchVenueFeedTest\n";
     test_OneSequenceForEveryBook();
@@ -497,6 +537,7 @@ int main() {
     test_UnpersistableSequenceHaltsFeed();
     test_MissedRangeComesBackOverSoupBin();
     test_BadRetransmitBindRefusesStart();
+    test_StartOfDayRefusesFieldsITCHCannotCarry();
     std::cout << "\n" << tests_passed << " passed, " << tests_failed << " failed\n";
     return tests_failed > 0 ? 1 : 0;
 }

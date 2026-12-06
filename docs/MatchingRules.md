@@ -1803,10 +1803,11 @@ heard; the feed therefore never reads a book (Rule 13.5).
 ### Rule 13.2 — One session and one sequence for the whole venue
 
 Every book's messages share one MoldUDP64 session, one sequence space and one packet journal,
-so a subscriber tracks one next-expected sequence for the venue. The stock locate is the symbol
-id; venue-wide system events carry locate 0, which is also symbol 0's locate, so a subscriber
-tells them apart by message type. A symbol above 65535, or one added twice, is refused when the
-book is added. Each ITCH message is its own datagram.
+so a subscriber tracks one next-expected sequence for the venue. A book's stock locate is its
+symbol id + 1 (symbol 0 is locate 1): locate 0 is ITCH's system-wide locate, which the venue's
+own system events (`S` `O` and the like) carry and no security does. A symbol id of 65535 or
+more, or one added twice, is refused when the book is added. Each ITCH message is its own
+datagram.
 
 ### Rule 13.3 — The start of day is the books as they stand, or nothing
 

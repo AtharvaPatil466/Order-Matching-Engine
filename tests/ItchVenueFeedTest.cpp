@@ -2,7 +2,8 @@
 // sequence space and one packet journal for every book.
 //
 // Coverage:
-//   1. Every book's messages share one contiguous sequence; locate = symbol;
+//   1. Every book's messages share one contiguous sequence; locate = symbol + 1
+//      (locate 0 is ITCH's system-wide locate);
 //      start of day is 'S' 'O', then per symbol 'R', 'H' (snapshot state), 'A's.
 //   2. Setup on one thread, publishing on another, after an explicit hand-off.
 //   3. addBook refuses a duplicate symbol and one a stock locate cannot carry.
@@ -199,45 +200,46 @@ void test_OneSequenceForEveryBook() {
         CHECK(sub.start("127.0.0.1", 0));
 
         MatchingEngine engine;
-        engine.addSymbol(1);
+        engine.addSymbol(0);
         engine.addSymbol(2);
         engine.start();
 
         ItchVenueFeed feed(configFor(sub.boundPort()));
-        feed.addBook(*engine.getOrderBook(1));
+        feed.addBook(*engine.getOrderBook(0));
         feed.addBook(*engine.getOrderBook(2));
         std::string err;
         CHECK(feed.start(err));
-        engine.getOrderBook(1)->setEventListener(&feed.listener(1));
+        engine.getOrderBook(0)->setEventListener(&feed.listener(0));
         engine.getOrderBook(2)->setEventListener(&feed.listener(2));
 
-        // Hand-built: book 1 starts with order 50 resting; book 2 in PreOpen
+        // Hand-built: book 0 starts with order 50 resting; book 2 in PreOpen
         // (the live book is Continuous — 'H' must come from the snapshot).
         BookSnapshotEvent s1;
-        s1.symbolId = 1;
+        s1.symbolId = 0;
         s1.orders   = {{50, Side::Buy, 990, 10}};
         BookSnapshotEvent s2;
         s2.symbolId = 2;
         s2.state    = TradingState::PreOpen;
         CHECK(feed.publishStartOfDay({s1, s2}, err));
 
-        CHECK(engine.submitOrder(1, 100, 1, Side::Buy,  1000, 10, OrderType::Limit).isAccepted());
+        CHECK(engine.submitOrder(0, 100, 1, Side::Buy,  1000, 10, OrderType::Limit).isAccepted());
         CHECK(engine.submitOrder(2, 200, 1, Side::Sell, 2000,  5, OrderType::Limit).isAccepted());
-        CHECK(engine.submitOrder(1, 101, 2, Side::Sell, 1000,  4, OrderType::Limit).isAccepted());
+        CHECK(engine.submitOrder(0, 101, 2, Side::Sell, 1000,  4, OrderType::Limit).isAccepted());
 
         CHECK(waitFor([&] { return rx.size() == 9; }));
         CHECK(sub.mold().gapsObserved() == 0);
         CHECK(sub.mold().nextExpectedSequence() == 10);
         const auto m = rx.inOrder();
         CHECK(m[0][0] == ITCH_MT_SYSTEM_EVENT && locate(m[0]) == 0 && m[0][11] == ITCH_SE_START_OF_MESSAGES);
+        // Symbol 0 is locate 1: locate 0 is the venue's.
         CHECK(m[1][0] == ITCH_MT_STOCK_DIRECTORY && locate(m[1]) == 1);
         CHECK(m[2][0] == ITCH_MT_TRADING_ACTION && locate(m[2]) == 1 && m[2][19] == ITCH_TRADING_STATE_TRADING);
         CHECK(m[3][0] == ITCH_MT_ADD_ORDER && locate(m[3]) == 1 && ref(m[3]) == 50);
-        CHECK(m[4][0] == ITCH_MT_STOCK_DIRECTORY && locate(m[4]) == 2);
-        CHECK(m[5][0] == ITCH_MT_TRADING_ACTION && locate(m[5]) == 2 &&
+        CHECK(m[4][0] == ITCH_MT_STOCK_DIRECTORY && locate(m[4]) == 3);
+        CHECK(m[5][0] == ITCH_MT_TRADING_ACTION && locate(m[5]) == 3 &&
               m[5][19] == ITCH_TRADING_STATE_QUOTATION_ONLY);
         CHECK(m[6][0] == ITCH_MT_ADD_ORDER && locate(m[6]) == 1 && ref(m[6]) == 100);
-        CHECK(m[7][0] == ITCH_MT_ADD_ORDER && locate(m[7]) == 2 && ref(m[7]) == 200);
+        CHECK(m[7][0] == ITCH_MT_ADD_ORDER && locate(m[7]) == 3 && ref(m[7]) == 200);
         CHECK(m[8][0] == ITCH_MT_ORDER_EXECUTED && locate(m[8]) == 1 && ref(m[8]) == 100);
 
         CHECK(feed.messagesSent() == 9);
@@ -245,7 +247,7 @@ void test_OneSequenceForEveryBook() {
         CHECK(feed.nextSequence() == 10);
         CHECK(feed.resyncs() == 0);
 
-        engine.getOrderBook(1)->setEventListener(nullptr);
+        engine.getOrderBook(0)->setEventListener(nullptr);
         engine.getOrderBook(2)->setEventListener(nullptr);
         feed.stop();
         sub.stop();
@@ -294,6 +296,7 @@ void test_AddBookRefusesLocateCollisions() {
         MatchingEngine engine;
         engine.addSymbol(4);
         engine.addSymbol(65536 + 4);   // the same 16-bit stock locate
+        engine.addSymbol(65535);       // locate 65536 does not fit
         engine.start();
 
         ItchVenueFeed feed(configFor(kNoListenerPort));
@@ -303,6 +306,9 @@ void test_AddBookRefusesLocateCollisions() {
         CHECK(threw);
         threw = false;
         try { feed.addBook(*engine.getOrderBook(65536 + 4)); } catch (const std::invalid_argument&) { threw = true; }
+        CHECK(threw);
+        threw = false;
+        try { feed.addBook(*engine.getOrderBook(65535)); } catch (const std::invalid_argument&) { threw = true; }
         CHECK(threw);
         threw = false;
         try { feed.listener(5); } catch (const std::out_of_range&) { threw = true; }

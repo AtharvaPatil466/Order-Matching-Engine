@@ -2,7 +2,7 @@
 
 // ItchVenueFeed — the venue's ITCH 5.0 feed: one MoldUDP64 session, one
 // sequence space, one packet journal and one UDP socket for every book, with an
-// ItchPublisher per book (stock locate = symbol id). It is the shared sequencer
+// ItchPublisher per book (stock locate = symbol id + 1). It is the shared sequencer
 // the group-topology note in ItchUdpTransport.h asks for: every symbol on one
 // group under one counter, so a subscriber holds one next-expected sequence for
 // the whole venue. (ItchMarketDataFeed remains the one-book stack.)
@@ -18,10 +18,9 @@
 // asserts one publishing thread in debug builds). The counters are atomics and
 // can be read from anywhere; nextSequence() only on the publishing thread.
 //
-// Stock locate 0 is ITCH's system-wide locate, and venue-wide system events
-// ('S' 'O', publishSystemEvent) carry it. Symbol 0's messages carry it too,
-// because locate = symbol id; tell them apart by message type ('S' is
-// venue-wide except the MD-9 resync marker, which is per book).
+// Stock locate 0 is ITCH's system-wide locate: venue-wide system events ('S'
+// 'O', publishSystemEvent) carry it and no security does, so a book's locate
+// is its symbol id + 1 (symbol 0 is locate 1) and symbol ids stop at 65534.
 //
 // The sequence survives a restart (P3-3, MD-7). With seqFile set, the file
 // holds a reservation R: no number at or above R has been sent. Before the
@@ -94,15 +93,15 @@ public:
     ItchVenueFeed& operator=(const ItchVenueFeed&) = delete;
 
     // Before start(). Sets the book's MD-8 field limits (ItchPublisher does).
-    // Throws std::invalid_argument for a symbol already added or one ITCH's
-    // 16-bit stock locate cannot carry: two books on one locate would merge on
-    // the wire.
+    // Throws std::invalid_argument for a symbol already added or one whose
+    // locate (symbol id + 1) ITCH's 16-bit stock locate cannot carry: two
+    // books on one locate would merge on the wire.
     void addBook(OrderBook& book) {
         const SymbolId symbol = book.getSymbolId();
         if (started_) throw std::logic_error("ITCH feed: addBook after start");
-        if (symbol > UINT16_MAX)
+        if (symbol >= UINT16_MAX)
             throw std::invalid_argument("ITCH feed: symbol " + std::to_string(symbol) +
-                                        " does not fit the 16-bit stock locate");
+                                        " does not fit the 16-bit stock locate (symbol + 1)");
         if (books_.count(symbol))
             throw std::invalid_argument("ITCH feed: symbol " + std::to_string(symbol) +
                                         " added twice");

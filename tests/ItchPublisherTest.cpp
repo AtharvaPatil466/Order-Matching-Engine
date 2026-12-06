@@ -686,7 +686,7 @@ void test_TradingStateEventPublishesH() {
         const auto* h1 = reinterpret_cast<const uint8_t*>(frames[1].data());
         CHECK(h0[0] == ITCH_MT_TRADING_ACTION && h0[19] == ITCH_TRADING_STATE_HALTED);
         CHECK(h1[0] == ITCH_MT_TRADING_ACTION && h1[19] == ITCH_TRADING_STATE_QUOTATION_ONLY);
-        CHECK(readU16BE(h0 + 1) == 7);  // stock locate = symbol id
+        CHECK(readU16BE(h0 + 1) == 8);  // stock locate = symbol id + 1 (0 is system-wide)
         CHECK(pub.tradingActionsEmitted() == 2);
     } END
 }
@@ -706,8 +706,8 @@ void test_PublisherStockDirectoryUsesBookSymbol() {
         CHECK(sent.size() == ITCH_SIZE_STOCK_DIRECTORY);
         const auto* p = reinterpret_cast<const uint8_t*>(sent.data());
         CHECK(p[0] == ITCH_MT_STOCK_DIRECTORY);
-        // Locate code = truncated symbol (123).
-        CHECK(readU16BE(p + 1) == 123);
+        // Locate code = symbol + 1.
+        CHECK(readU16BE(p + 1) == 124);   // locate = symbol + 1; 0 is system-wide
         // Stock ASCII at offset 11 = "123"
         CHECK(p[11] == '1' && p[12] == '2' && p[13] == '3');
     } END

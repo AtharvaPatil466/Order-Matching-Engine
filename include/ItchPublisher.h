@@ -673,8 +673,11 @@ private:
         messagesEmitted_.fetch_add(1, std::memory_order_relaxed);
     }
 
+    // Symbol id + 1: ITCH reserves stock locate 0 for system-wide messages.
+    // ponytail: wraps for symbol ids >= 65535; ItchVenueFeed refuses those
+    // books, a standalone publisher does not check.
     uint16_t locateOf() const {
-        return static_cast<uint16_t>(book_.getSymbolId());
+        return static_cast<uint16_t>(book_.getSymbolId() + 1);
     }
 
     uint16_t nextTracking() {

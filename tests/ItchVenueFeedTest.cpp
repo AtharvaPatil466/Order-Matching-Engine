@@ -9,15 +9,24 @@
 //   4. With a seq file, a second feed continues the sequence where the first
 //      stopped; a corrupt, unreadable or other-session file refuses start();
 //      a high-water that cannot be persisted halts the feed before it sends.
+//   5. A subscriber that misses a range gets it back, byte for byte, from the
+//      feed's own SoupBinTCP re-request service (loopback by default).
 
 #include "ItchProtocol.h"
+#include "ItchRetransmissionService.h"
 #include "ItchUdpTransport.h"
 #include "ItchVenueFeed.h"
 #include "MatchingEngine.h"
+#include "MoldUDP64.h"
+#include "SoupBinTCP.h"
 #include "TempPath.h"
 #include "WireBytes.h"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cstdint>
@@ -102,6 +111,69 @@ ItchVenueFeedConfig configFor(uint16_t port) {
 const uint8_t* bytes(const std::string& m) { return reinterpret_cast<const uint8_t*>(m.data()); }
 uint16_t locate(const std::string& m) { return readU16BE(bytes(m) + 1); }
 uint64_t ref(const std::string& m) { return readU64BE(bytes(m) + 11); }
+
+// A UDP socket the test reads itself, so it can drop datagrams.
+struct RawUdp {
+    int      fd = -1;
+    uint16_t port = 0;
+    RawUdp() {
+        fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof a;
+        if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 ||
+            ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) != 0) {
+            return;
+        }
+        port = ntohs(a.sin_port);
+        timeval tv{2, 0};
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    }
+    ~RawUdp() { if (fd >= 0) ::close(fd); }
+    std::vector<uint8_t> recv() {
+        std::vector<uint8_t> buf(64 * 1024);
+        const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
+        buf.resize(n > 0 ? static_cast<size_t>(n) : 0);
+        return buf;
+    }
+};
+
+// A SoupBinTCP client of the re-request service, blocking with a timeout.
+struct SoupClient {
+    int fd = -1;
+    explicit SoupClient(uint16_t port) {
+        fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons(port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        timeval tv{2, 0};
+        if (fd < 0 || ::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 ||
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0) {
+            if (fd >= 0) ::close(fd);
+            fd = -1;
+        }
+    }
+    ~SoupClient() { if (fd >= 0) ::close(fd); }
+    bool send(const uint8_t* p, size_t n) { return ::send(fd, p, n, 0) == static_cast<ssize_t>(n); }
+    bool recvExactly(uint8_t* p, size_t n) {
+        for (size_t got = 0; got < n;) {
+            const ssize_t r = ::recv(fd, p + got, n - got, 0);
+            if (r <= 0) return false;
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    }
+    // One SoupBinTCP packet: type byte then payload; empty on timeout/close.
+    std::vector<uint8_t> recvPacket() {
+        uint8_t len[2];
+        if (!recvExactly(len, 2)) return {};
+        std::vector<uint8_t> body(readU16BE(len));
+        if (body.empty() || !recvExactly(body.data(), body.size())) return {};
+        return body;
+    }
+};
 
 }  // namespace
 
@@ -333,6 +405,88 @@ void test_UnpersistableSequenceHaltsFeed() {
     } END
 }
 
+void test_MissedRangeComesBackOverSoupBin() {
+    TEST(MissedRangeComesBackOverSoupBin) {
+        RawUdp udp;
+        CHECK(udp.port != 0);
+        MatchingEngine engine;
+        engine.addSymbol(1);
+        engine.start();
+        OrderBook* book = engine.getOrderBook(1);
+
+        ItchVenueFeedConfig cfg = configFor(udp.port);
+        cfg.retransmit = true;                       // ephemeral port, loopback
+        ItchVenueFeed feed(cfg);
+        feed.addBook(*book);
+        std::string err;
+        CHECK(feed.start(err));
+        CHECK(feed.retransmitPort() != 0);
+        BookSnapshotEvent s1;
+        s1.symbolId = 1;
+        CHECK(feed.publishStartOfDay({s1}, err));    // 1..3
+        book->setEventListener(&feed.listener(1));
+        for (OrderId id = 1; id <= 3; ++id) {        // 4..6
+            CHECK(engine.submitOrder(1, id, 1, Side::Buy, 100 + static_cast<Price>(id), 1,
+                                     OrderType::Limit).isAccepted());
+        }
+        book->setEventListener(nullptr);
+
+        std::vector<std::vector<uint8_t>> packets;
+        for (int i = 0; i < 6; ++i) {
+            packets.push_back(udp.recv());
+            CHECK(packets.back().size() > MOLD_HEADER_BYTES + 2);
+        }
+        // The subscriber misses seqs 4 and 5.
+        MoldUDP64Subscriber sub;
+        sub.setExpectedSession("VENUE");
+        uint64_t gapFrom = 0, gapTo = 0;
+        sub.setOnGapDetected([&](uint64_t from, uint64_t to) { gapFrom = from; gapTo = to; });
+        for (int i : {0, 1, 2, 5}) CHECK(sub.feedPacket(packets[i].data(), packets[i].size()));
+        CHECK(gapFrom == 4 && gapTo == 6);
+        CHECK(sub.nextExpectedSequence() == 4);
+
+        SoupClient soup(feed.retransmitPort());
+        CHECK(soup.fd >= 0);
+        uint8_t login[3 + SOUP_SIZE_LOGIN_REQUEST_PAYLOAD];
+        soupWriteLoginRequest(login, "SUB", "PASS", "", 0);
+        CHECK(soup.send(login, sizeof login));
+        CHECK(soup.recvPacket().at(0) == SOUP_PT_LOGIN_ACCEPTED);
+        uint8_t inner[ITCH_RETRANSMIT_REQUEST_BYTES];
+        buildRetransmitRequest(inner, gapFrom, static_cast<uint16_t>(gapTo - gapFrom));
+        uint8_t req[3 + ITCH_RETRANSMIT_REQUEST_BYTES];
+        soupWriteEnvelope(req, SOUP_PT_UNSEQUENCED_DATA, inner, sizeof inner);
+        CHECK(soup.send(req, sizeof req));
+
+        for (uint64_t seq = gapFrom; seq < gapTo; ++seq) {
+            const std::vector<uint8_t> got = soup.recvPacket();
+            CHECK(!got.empty() && got[0] == SOUP_PT_SEQUENCED_DATA);
+            const std::vector<uint8_t> message(got.begin() + 1, got.end());
+            const std::vector<uint8_t>& missed = packets[seq - 1];
+            CHECK((message == std::vector<uint8_t>(missed.begin() + MOLD_HEADER_BYTES + 2, missed.end())));
+            // Applied as the subscriber would: back through its sequencer.
+            std::vector<uint8_t> pkt(MOLD_HEADER_BYTES + 2 + message.size());
+            moldWriteHeader(pkt.data(), "VENUE", seq, 1);
+            writeU16BE(pkt.data() + MOLD_HEADER_BYTES, static_cast<uint16_t>(message.size()));
+            std::copy(message.begin(), message.end(), pkt.begin() + MOLD_HEADER_BYTES + 2);
+            CHECK(sub.feedPacket(pkt.data(), pkt.size()));
+        }
+        CHECK(sub.nextExpectedSequence() == 7);
+        feed.stop();
+    } END
+}
+
+void test_BadRetransmitBindRefusesStart() {
+    TEST(BadRetransmitBindRefusesStart) {
+        ItchVenueFeedConfig cfg = configFor(9);
+        cfg.retransmit = true;
+        cfg.retransmitBind = "256.0.0.1";
+        ItchVenueFeed feed(cfg);
+        std::string err;
+        CHECK(!feed.start(err));
+        CHECK(err.find("256.0.0.1") != std::string::npos);
+    } END
+}
+
 int main() {
     std::cout << "Running ItchVenueFeedTest\n";
     test_OneSequenceForEveryBook();
@@ -341,6 +495,8 @@ int main() {
     test_SequenceSurvivesRestart();
     test_BadSeqFileRefusesStart();
     test_UnpersistableSequenceHaltsFeed();
+    test_MissedRangeComesBackOverSoupBin();
+    test_BadRetransmitBindRefusesStart();
     std::cout << "\n" << tests_passed << " passed, " << tests_failed << " failed\n";
     return tests_failed > 0 ? 1 : 0;
 }

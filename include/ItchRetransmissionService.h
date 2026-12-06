@@ -115,6 +115,11 @@ public:
 
     void setLoginValidator(LoginValidator v) { loginValidator_ = std::move(v); }
 
+    // The IPv4 address start() listens on. Loopback by default: it bound every
+    // interface (INADDR_ANY), so a host's re-request port was open to any
+    // network it sat on. Set the venue's recovery interface before start().
+    void setBindAddress(std::string ip) { bindIp_ = std::move(ip); }
+
     bool start(uint16_t port = 0, int backlog = 16) {
         if (running_.load()) return false;
 
@@ -125,9 +130,9 @@ public:
 
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
         addr.sin_port = htons(port);
-        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        if (::inet_pton(AF_INET, bindIp_.c_str(), &addr.sin_addr) != 1 ||
+            ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
             ::close(fd); return false;
         }
         if (::listen(fd, backlog) < 0) {
@@ -382,6 +387,7 @@ private:
     MoldPacketJournal&       journal_;
     std::string              serverSession_;
     LoginValidator           loginValidator_;
+    std::string              bindIp_{"127.0.0.1"};
 
     std::atomic<bool>        running_{false};
     // ponytail: atomic — stop() writes -1 while acceptorLoop() reads it on

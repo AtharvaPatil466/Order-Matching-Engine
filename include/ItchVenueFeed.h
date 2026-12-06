@@ -35,10 +35,16 @@
 // silent restart at 1. Remove the file to begin a new session at 1. A
 // high-water that cannot be made durable halts the feed before that packet:
 // nothing more is sent until a restart (halted(), haltReason()).
+//
+// With retransmit set, the feed runs an ItchRetransmissionService on its own
+// journal (the last retransmitCapacity messages), listening on
+// retransmitBind:retransmitPort (loopback and an ephemeral port by default),
+// so a subscriber that misses a range re-requests it over SoupBinTCP.
 
 #include "EventListener.h"
 #include "ItchProtocol.h"
 #include "ItchPublisher.h"
+#include "ItchRetransmissionService.h"
 #include "ItchUdpTransport.h"
 #include "MoldPacketJournal.h"
 #include "OrderBook.h"
@@ -117,6 +123,17 @@ public:
                     std::to_string(cfg_.destPort);
             return false;
         }
+        if (cfg_.retransmit) {
+            retransmit_ = std::make_unique<ItchRetransmissionService>(journal_, cfg_.session);
+            retransmit_->setBindAddress(cfg_.retransmitBind);
+            if (!retransmit_->start(cfg_.retransmitPort)) {
+                retransmit_.reset();
+                udp_.stop();
+                error = "ITCH feed: the re-request service cannot listen on " +
+                        cfg_.retransmitBind + ":" + std::to_string(cfg_.retransmitPort);
+                return false;
+            }
+        }
         started_ = true;
         return true;
     }
@@ -161,6 +178,7 @@ public:
 
     void stop() {
         if (!started_) return;
+        retransmit_.reset();
         udp_.stop();
         started_ = false;
     }
@@ -174,6 +192,8 @@ public:
     }
     uint64_t nextSequence() const { return udp_.nextSequence(); }
     MoldPacketJournal& journal() { return journal_; }
+    // The re-request service's bound port; 0 when it is not running.
+    uint16_t retransmitPort() const { return retransmit_ ? retransmit_->boundPort() : 0; }
     bool halted() const { return halted_.load(std::memory_order_relaxed); }
     // Publishing thread only.
     const std::string& haltReason() const { return haltReason_; }
@@ -301,6 +321,7 @@ private:
     ItchVenueFeedConfig    cfg_;
     MoldPacketJournal      journal_;
     ItchUdpPublisher       udp_;
+    std::unique_ptr<ItchRetransmissionService> retransmit_;   // reads journal_
     bool                   started_{false};
     uint16_t               tracking_{0};   // venue-wide messages' tracking number
     std::atomic<uint64_t>  messagesSent_{0};

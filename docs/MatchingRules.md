@@ -1863,10 +1863,25 @@ the feed's format, or names another session stops `start()` with an error naming
 begin a new session at 1, remove the file. If a reservation cannot be made durable, the feed
 halts before the packet that needed it and sends nothing more until a restart.
 
-### Rule 13.7 — A missed range is re-requested over SoupBinTCP
+### Rule 13.7 — A missed range is re-requested over SoupBinTCP, and an unavailable one is said to be
 
 With retransmission on, the feed serves re-requests from its own journal, which holds the last
 `retransmitCapacity` messages, on a SoupBinTCP port bound to loopback unless configured
-otherwise. A request that starts below the oldest message kept is answered with end-of-session:
-the subscriber must start again from a snapshot.
+otherwise. A re-request names a start and a count (at most 1024 are served per request). The
+subscriber sees:
 
+- **The range is held:** one SoupBinTCP Sequenced Data packet per message, in sequence order,
+  each carrying the ITCH message byte for byte; the connection stays open for further requests.
+- **The range starts below what the journal holds** (evicted; from before a restart; or skipped
+  by the sequence reservation after a crash, Rule 13.6), **or the journal is empty:** the
+  messages the journal does hold from that range, in order, then End of Session (`Z`), and the
+  server closes the connection. Every number in the range below the first message received is
+  gone for good; asking again will not bring it back.
+- **The range is wholly above the journal** (not yet published): nothing; the live feed will
+  carry it.
+
+A subscriber treats an unavailable range as superseded by each symbol's next resync marker
+(Rule 13.5): that symbol's book is unreliable from the hole until that marker, and exact again
+after it. After a restart the start of day carries one for every symbol (Rule 13.3). A
+subscriber that falls further behind than the journal while the feed keeps running gets no
+resync of its own: it must wait for the next one, as the feed has no snapshot request today.

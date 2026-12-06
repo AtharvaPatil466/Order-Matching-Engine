@@ -469,16 +469,19 @@ void test_ServiceEmptyJournalReturnsNoReplays() {
                           inner, sizeof(inner));
         sendAll(fd, req, sizeof(req));
 
-        // Give the service a moment to process — no replay packets
-        // will arrive, but we want to confirm the request was
-        // accepted (counter incremented).
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        // An empty journal holds nothing a subscriber could have seen a gap
+        // in — after a restart, the numbers it asks for are from before it —
+        // so the range is unavailable, and the subscriber is told: end of
+        // session. (It used to get silence.)
+        auto pkt = recvSoupPacket(fd);
+        CHECK(!pkt.empty() && pkt[2] == static_cast<uint8_t>(SOUP_PT_END_OF_SESSION));
 
         ::close(fd);
         svc.stop();
         CHECK(svc.requestsServed() == 1);
         CHECK(svc.messagesReplayedTotal() == 0
               && "no journaled messages → no replays");
+        CHECK(svc.requestsAgedOut() == 1);
     } END
 }
 
@@ -523,6 +526,44 @@ void test_ServiceMissingRangeReturnsNoReplays() {
         CHECK(svc.messagesReplayedTotal() == 0
               && "requested range entirely missing → no replays");
         CHECK(svc.requestsAgedOut() == 1 && "the miss must be counted");
+    } END
+}
+
+// A range that starts below the journal: the part the journal holds is sent,
+// in order, and then end of session says the rest is gone.
+void test_ServicePartlyMissingRangeSendsWhatItHasThenEnds() {
+    TEST(ServicePartlyMissingRangeSendsWhatItHasThenEnds) {
+        MoldPacketJournal j;
+        for (uint64_t s = 100; s <= 105; ++s) {
+            std::string msg = "M" + std::to_string(s);
+            j.record(s, msg.data(), static_cast<uint16_t>(msg.size()));
+        }
+        ItchRetransmissionService svc(j, "REPLAY");
+        CHECK(svc.start(0));
+        int fd = tcpConnect(svc.boundPort());
+        CHECK(fd >= 0);
+        auto login = buildLogin("U", "P");
+        sendAll(fd, login.data(), login.size());
+        recvSoupPacket(fd);
+
+        uint8_t inner[ITCH_RETRANSMIT_REQUEST_BYTES];
+        buildRetransmitRequest(inner, /*startSeq=*/98, /*count=*/5);   // 98..102
+        uint8_t req[3 + ITCH_RETRANSMIT_REQUEST_BYTES];
+        soupWriteEnvelope(req, SOUP_PT_UNSEQUENCED_DATA, inner, sizeof(inner));
+        sendAll(fd, req, sizeof(req));
+
+        for (const char* want : {"M100", "M101", "M102"}) {
+            auto pkt = recvSoupPacket(fd);
+            CHECK(!pkt.empty() && pkt[2] == static_cast<uint8_t>(SOUP_PT_SEQUENCED_DATA));
+            CHECK(std::string(pkt.begin() + 3, pkt.end()) == want);
+        }
+        auto end = recvSoupPacket(fd);
+        CHECK(!end.empty() && end[2] == static_cast<uint8_t>(SOUP_PT_END_OF_SESSION));
+
+        ::close(fd);
+        svc.stop();
+        CHECK(svc.messagesReplayedTotal() == 3);
+        CHECK(svc.requestsAgedOut() == 1);
     } END
 }
 
@@ -641,6 +682,7 @@ int main() {
     test_ServiceReplaysJournaledMessages();
     test_ServiceEmptyJournalReturnsNoReplays();
     test_ServiceMissingRangeReturnsNoReplays();
+    test_ServicePartlyMissingRangeSendsWhatItHasThenEnds();
     test_ServiceRejectsMismatchedSession();
     test_ServiceAcceptsMatchingSession();
     test_ServiceCapsOverSizedReplay();

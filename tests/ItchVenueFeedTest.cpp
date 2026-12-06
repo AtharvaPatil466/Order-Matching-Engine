@@ -6,15 +6,23 @@
 //      start of day is 'S' 'O', then per symbol 'R', 'H' (snapshot state), 'A's.
 //   2. Setup on one thread, publishing on another, after an explicit hand-off.
 //   3. addBook refuses a duplicate symbol and one a stock locate cannot carry.
+//   4. With a seq file, a second feed continues the sequence where the first
+//      stopped; a corrupt, unreadable or other-session file refuses start();
+//      a high-water that cannot be persisted halts the feed before it sends.
 
 #include "ItchProtocol.h"
 #include "ItchUdpTransport.h"
 #include "ItchVenueFeed.h"
 #include "MatchingEngine.h"
+#include "TempPath.h"
 #include "WireBytes.h"
+
+#include <sys/stat.h>
 
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -99,8 +107,8 @@ uint64_t ref(const std::string& m) { return readU64BE(bytes(m) + 11); }
 
 void test_OneSequenceForEveryBook() {
     TEST(OneSequenceForEveryBook) {
+        Received rx;            // outlives the subscriber's receive thread
         ItchUdpSubscriber sub;
-        Received rx;
         rx.attach(sub);
         CHECK(sub.start("127.0.0.1", 0));
 
@@ -163,8 +171,8 @@ void test_OneSequenceForEveryBook() {
 // asserts on), so this aborts without the hand-off.
 void test_PublishThreadHandOff() {
     TEST(PublishThreadHandOff) {
+        Received rx;            // outlives the subscriber's receive thread
         ItchUdpSubscriber sub;
-        Received rx;
         rx.attach(sub);
         CHECK(sub.start("127.0.0.1", 0));
 
@@ -216,11 +224,123 @@ void test_AddBookRefusesLocateCollisions() {
     } END
 }
 
+
+void test_SequenceSurvivesRestart() {
+    TEST(SequenceSurvivesRestart) {
+        Received rx;            // outlives the subscriber's receive thread
+        ItchUdpSubscriber sub;
+        rx.attach(sub);
+        CHECK(sub.start("127.0.0.1", 0));
+        MatchingEngine engine;
+        engine.addSymbol(1);
+        engine.start();
+        OrderBook* book = engine.getOrderBook(1);
+
+        ItchVenueFeedConfig cfg = configFor(sub.boundPort());
+        cfg.seqFile = uniqueTempPath("venue_seq");
+        std::remove(cfg.seqFile.c_str());
+        BookSnapshotEvent s1;
+        s1.symbolId = 1;
+        std::string err;
+        {
+            ItchVenueFeed feed(cfg);
+            feed.addBook(*book);
+            CHECK(feed.start(err));                        // no file: first boot
+            CHECK(feed.nextSequence() == 1);
+            CHECK(feed.publishStartOfDay({s1}, err));      // 1..3
+            book->setEventListener(&feed.listener(1));
+            CHECK(engine.submitOrder(1, 10, 1, Side::Buy, 100, 1, OrderType::Limit).isAccepted());
+            book->setEventListener(nullptr);
+            CHECK(feed.nextSequence() == 5);
+        }   // a crash leaves the same file: each number is persisted before it is sent
+        {
+            ItchVenueFeed feed(cfg);
+            feed.addBook(*book);
+            CHECK(feed.start(err));
+            CHECK(feed.nextSequence() == 5);
+            feed.publishSystemEvent(ITCH_SE_START_OF_MARKET);
+        }
+        CHECK(waitFor([&] { return rx.size() == 5; }));
+        CHECK(sub.mold().gapsObserved() == 0);
+        CHECK(sub.mold().nextExpectedSequence() == 6);
+        sub.stop();
+        std::remove(cfg.seqFile.c_str());
+    } END
+}
+
+void test_BadSeqFileRefusesStart() {
+    TEST(BadSeqFileRefusesStart) {
+        ItchVenueFeedConfig cfg = configFor(9);
+        cfg.seqFile = uniqueTempPath("venue_seq_bad");
+        auto startWith = [&](const std::string& content, std::string& err) {
+            std::ofstream(cfg.seqFile, std::ios::binary | std::ios::trunc) << content;
+            ItchVenueFeed feed(cfg);
+            return feed.start(err);
+        };
+        std::string err;
+        CHECK(startWith("itch-seq v1 session=VENUE next=12\n", err));   // the format
+        for (const std::string& bad : {std::string(""), std::string("garbage\n"),
+                                      std::string("itch-seq v1 session=VENUE next=12"),
+                                      std::string("itch-seq v1 session=VENUE next=1x2\n"),
+                                      std::string("itch-seq v1 session=VENUE next=0\n"),
+                                      std::string("itch-seq v1 session=VENUE next=99999999999999999999\n")}) {
+            err.clear();
+            CHECK(!startWith(bad, err));
+            CHECK(err.find(cfg.seqFile) != std::string::npos);
+        }
+        err.clear();
+        CHECK(!startWith("itch-seq v1 session=OTHER next=7\n", err));   // another session's
+        CHECK(err.find("OTHER") != std::string::npos);
+        std::remove(cfg.seqFile.c_str());
+
+        CHECK(::mkdir(cfg.seqFile.c_str(), 0700) == 0);                   // unreadable
+        err.clear();
+        {
+            ItchVenueFeed feed(cfg);
+            CHECK(!feed.start(err));
+        }
+        CHECK(err.find(cfg.seqFile) != std::string::npos);
+        ::rmdir(cfg.seqFile.c_str());
+    } END
+}
+
+void test_UnpersistableSequenceHaltsFeed() {
+    TEST(UnpersistableSequenceHaltsFeed) {
+        Received rx;            // outlives the subscriber's receive thread
+        ItchUdpSubscriber sub;
+        rx.attach(sub);
+        CHECK(sub.start("127.0.0.1", 0));
+        const std::string dir = uniqueTempPath("venue_seq_dir");
+        CHECK(::mkdir(dir.c_str(), 0700) == 0);
+        ItchVenueFeedConfig cfg = configFor(sub.boundPort());
+        cfg.seqFile = dir + "/seq";
+
+        ItchVenueFeed feed(cfg);
+        std::string err;
+        CHECK(feed.start(err));
+        feed.publishSystemEvent(ITCH_SE_START_OF_MESSAGES);   // seq 1
+        CHECK(std::remove(cfg.seqFile.c_str()) == 0);
+        CHECK(::rmdir(dir.c_str()) == 0);
+        feed.publishSystemEvent(ITCH_SE_START_OF_MARKET);     // cannot persist 3
+        feed.publishSystemEvent(ITCH_SE_END_OF_MARKET);
+        CHECK(feed.halted());
+        CHECK(feed.haltReason().find(cfg.seqFile) != std::string::npos);
+        CHECK(feed.messagesSent() == 1);
+        CHECK(feed.nextSequence() == 2);
+        CHECK(waitFor([&] { return rx.size() == 1; }));
+        feed.stop();
+        sub.stop();
+    } END
+}
+
 int main() {
     std::cout << "Running ItchVenueFeedTest\n";
     test_OneSequenceForEveryBook();
     test_PublishThreadHandOff();
     test_AddBookRefusesLocateCollisions();
+    test_SequenceSurvivesRestart();
+    test_BadSeqFileRefusesStart();
+    test_UnpersistableSequenceHaltsFeed();
     std::cout << "\n" << tests_passed << " passed, " << tests_failed << " failed\n";
     return tests_failed > 0 ? 1 : 0;
 }

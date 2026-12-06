@@ -22,6 +22,19 @@
 // ('S' 'O', publishSystemEvent) carry it. Symbol 0's messages carry it too,
 // because locate = symbol id; tell them apart by message type ('S' is
 // venue-wide except the MD-9 resync marker, which is per book).
+//
+// The sequence survives a restart (P3-3, MD-7): with seqFile set, start()
+// continues from the high-water the file holds, and each packet's high-water
+// is made durable BEFORE the packet is sent (write, fsync, rename, directory
+// fsync). A crash can then leave the file only ahead of the wire — a restart
+// skips numbers, a gap the restarted journal answers as aged out — and never
+// behind it, where a restart would reuse a number already sent for another
+// message and subscribers would drop the new one as a duplicate, silently. A
+// missing file is a first boot (sequence 1); a file that cannot be read, is
+// not in this format or names another session makes start() fail: never a
+// silent restart at 1. Remove the file to begin a new session at 1. A
+// high-water that cannot be made durable halts the feed before that packet:
+// nothing more is sent until a restart (halted(), haltReason()).
 
 #include "EventListener.h"
 #include "ItchProtocol.h"
@@ -29,9 +42,12 @@
 #include "ItchUdpTransport.h"
 #include "MoldPacketJournal.h"
 #include "OrderBook.h"
+#include "StructuredLog.h"
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -39,6 +55,9 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace OrderMatcher {
 
@@ -85,6 +104,13 @@ public:
         if (started_) {
             error = "ITCH feed already started";
             return false;
+        }
+        if (!cfg_.seqFile.empty()) {
+            uint64_t next = 1;
+            // Stored back at once, so a path that cannot be written fails
+            // here rather than halting the feed at its first message.
+            if (!loadSeq(next, error) || !storeSeq(next, error)) return false;
+            udp_.setNextSequence(next);
         }
         if (!udp_.start(cfg_.destIp, cfg_.destPort, cfg_.ttl)) {
             error = "ITCH feed: cannot open UDP toward " + cfg_.destIp + ":" +
@@ -148,6 +174,9 @@ public:
     }
     uint64_t nextSequence() const { return udp_.nextSequence(); }
     MoldPacketJournal& journal() { return journal_; }
+    bool halted() const { return halted_.load(std::memory_order_relaxed); }
+    // Publishing thread only.
+    const std::string& haltReason() const { return haltReason_; }
 
 private:
     bool checkStartOfDay(const std::vector<BookSnapshotEvent>& snapshots,
@@ -176,16 +205,97 @@ private:
     }
 
     // The flush policy, in one place: every ITCH message is its own MoldUDP64
-    // packet, journaled under its sequence number for re-requests.
-    // ponytail: one message per datagram; batch here when the feed's packet
-    // rate matters.
+    // packet, journaled under its sequence number for re-requests, its
+    // high-water durable before it is sent.
+    // ponytail: one message per datagram and one durable write (two syncs) per
+    // message; batch here, persisting once per packet, when the rate matters.
     void publishFrame(std::string_view frame) {
-        if (!started_) return;
+        if (!started_ || halted()) return;
+        const uint64_t next = udp_.nextSequence() + 1;
+        if (!cfg_.seqFile.empty() && !storeSeq(next, haltReason_)) {
+            halted_.store(true, std::memory_order_relaxed);
+            obSink().log(obEvent("itch_feed_halted", LogSeverity::Error).kv("reason", haltReason_));
+            return;
+        }
         const auto len = static_cast<uint16_t>(frame.size());
         const uint64_t seq = udp_.publish(frame.data(), len);
         journal_.record(seq, frame.data(), len);
         udp_.flush();
         messagesSent_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    std::string seqFileError(const char* what, int err = 0) const {
+        std::string e = "ITCH feed: sequence file " + cfg_.seqFile + ": " + what;
+        return err ? e + ": " + std::strerror(err) : e;
+    }
+
+    std::string seqLine(uint64_t next) const {
+        return "itch-seq v1 session=" + cfg_.session + " next=" + std::to_string(next) + "\n";
+    }
+
+    // The persisted high-water into `next`; 1 when there is no file.
+    bool loadSeq(uint64_t& next, std::string& error) const {
+        const int fd = ::open(cfg_.seqFile.c_str(), O_RDONLY);
+        if (fd < 0 && errno == ENOENT) return true;
+        if (fd < 0) return (error = seqFileError("cannot open", errno)), false;
+        char buf[256];
+        const ssize_t n = ::read(fd, buf, sizeof buf);
+        const int err = errno;
+        ::close(fd);
+        if (n < 0) return (error = seqFileError("cannot read", err)), false;
+        const std::string text(buf, static_cast<size_t>(n));
+        const std::string head = "itch-seq v1 session=";
+        const size_t at = text.rfind(" next=");
+        if (text.compare(0, head.size(), head) != 0 || at == std::string::npos || at < head.size())
+            return (error = seqFileError("is not a sequence file")), false;
+        const std::string session = text.substr(head.size(), at - head.size());
+        if (session != cfg_.session)
+            return (error = seqFileError(("belongs to session " + session + ", not " +
+                                          cfg_.session + "; remove it to start this session at 1")
+                                             .c_str())),
+                   false;
+        const std::string digits = text.substr(at + 6, text.size() - at - 7);
+        const bool ok = !digits.empty() && digits.size() <= 19 &&
+                        digits.find_first_not_of("0123456789") == std::string::npos &&
+                        text.back() == '\n';
+        next = ok ? std::stoull(digits) : 0;
+        if (next == 0 || seqLine(next) != text)
+            return (error = seqFileError("is corrupt")), false;
+        return true;
+    }
+
+    // Make `next` the durable high-water: a new file, synced, renamed over the
+    // old one, and the directory synced (the rename is a directory change).
+    bool storeSeq(uint64_t next, std::string& error) const {
+        const std::string tmp = cfg_.seqFile + ".tmp";
+        const std::string line = seqLine(next);
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) return (error = seqFileError("cannot create the temporary file", errno)), false;
+        const bool written = ::write(fd, line.data(), line.size()) == static_cast<ssize_t>(line.size()) &&
+                             syncFd(fd);
+        const int err = errno;
+        ::close(fd);
+        if (!written) return (error = seqFileError("cannot write", err)), false;
+        if (::rename(tmp.c_str(), cfg_.seqFile.c_str()) != 0)
+            return (error = seqFileError("cannot rename into place", errno)), false;
+        const size_t slash = cfg_.seqFile.find_last_of('/');
+        const std::string dir = slash == std::string::npos ? "." : cfg_.seqFile.substr(0, slash + 1);
+        const int dfd = ::open(dir.c_str(), O_RDONLY);
+        const bool dirSynced = dfd >= 0 && syncFd(dfd);
+        const int derr = errno;
+        if (dfd >= 0) ::close(dfd);
+        if (!dirSynced) return (error = seqFileError("cannot sync its directory", derr)), false;
+        return true;
+    }
+
+    // As Journal does: macOS fsync stops at the drive cache, F_FULLFSYNC is
+    // the barrier (a filesystem that refuses it still gets fsync).
+    static bool syncFd(int fd) {
+#ifdef __APPLE__
+        return ::fcntl(fd, F_FULLFSYNC) == 0 || ::fsync(fd) == 0;
+#else
+        return ::fsync(fd) == 0;
+#endif
     }
 
     ItchVenueFeedConfig    cfg_;
@@ -194,6 +304,8 @@ private:
     bool                   started_{false};
     uint16_t               tracking_{0};   // venue-wide messages' tracking number
     std::atomic<uint64_t>  messagesSent_{0};
+    std::atomic<bool>      halted_{false};
+    std::string            haltReason_;
     // Last, so the publishers (whose sinks call publishFrame) go first.
     std::map<SymbolId, std::unique_ptr<ItchPublisher>> books_;
 };

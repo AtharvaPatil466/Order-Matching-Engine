@@ -174,6 +174,38 @@ struct BookVisibleUpdate {
     uint64_t sequenceNumber;
 };
 
+// The book's trading state changed: a session transition, a breaker trip, a
+// reopen, a halt. Public, like BookVisibleUpdate: an order-level feed reports
+// it as ITCH 'H'. Fired once per actual change, under the book lock, after the
+// change; not in replay.
+struct TradingStateUpdate {
+    SymbolId     symbolId = 0;
+    TradingState fromState = TradingState::Continuous;
+    TradingState state = TradingState::Continuous;
+    uint64_t     timestamp = 0;
+};
+
+// The displayed book of one symbol at a cut P of that book's event stream:
+// every event of the book delivered before this one happened before P, every
+// event delivered after it happened after P. What a feed that lost events
+// rebuilds from, and what a feed starting on a non-empty book starts from.
+// `orders` holds what BookVisibleUpdate would have shown: displayed orders
+// only (hidden ones never, an iceberg at its current slice), bids then asks,
+// each side best price first and in time priority within a level — the order
+// OrderBook::forEachDisplayedOrder walks.
+struct BookSnapshotEvent {
+    struct Entry {
+        OrderId  orderId = 0;
+        Side     side = Side::Buy;
+        Price    price = 0;
+        Quantity displayed = 0;
+    };
+    SymbolId           symbolId = 0;
+    TradingState       state = TradingState::Continuous;
+    uint64_t           timestamp = 0;
+    std::vector<Entry> orders;
+};
+
 // Auction indicative / imbalance snapshot (NASDAQ NOII analogue).
 // Computed non-destructively over the resting book plus any parked
 // auction market orders, so it can be published continuously during

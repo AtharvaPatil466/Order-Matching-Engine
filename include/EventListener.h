@@ -10,6 +10,8 @@ struct OrderUpdate;
 struct MarketDataUpdate;
 struct BookVisibleUpdate;
 struct UncrossReport;
+struct TradingStateUpdate;
+struct BookSnapshotEvent;
 struct Order;
 
 // Virtual interface replacing std::function callbacks.
@@ -46,6 +48,15 @@ public:
     // Called once per uncross that printed, after its onTrade calls (each of
     // which carries Trade::auctionCross). Not called in replay.
     virtual void onUncross(const UncrossReport& /*report*/) {}
+
+    // Called once per actual trading-state change, under the book lock, after
+    // the change. Not called in replay. See TradingStateUpdate.
+    virtual void onTradingState(const TradingStateUpdate& /*update*/) {}
+
+    // A consistent cut of the displayed book (see BookSnapshotEvent). The book
+    // never fires this itself: whoever orders the book's events (the gateway's
+    // durable report path) produces it, after the events it supersedes.
+    virtual void onBookSnapshot(const BookSnapshotEvent& /*snapshot*/) {}
 
     // Fired on the engine listener only (OrderBook::setEngineListener), and not
     // in replay: `qty` of this participant's working quantity on `side` left

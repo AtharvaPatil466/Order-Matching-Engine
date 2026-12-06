@@ -1840,3 +1840,22 @@ gtest_discover_tests(OrderEngineItchFlagsTest
     DISCOVERY_TIMEOUT 60
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
     PROPERTIES LABELS "project\;security" TIMEOUT 60)
+
+# The ITCH feed of the shipped binary, end to end (OrderEngineItchFeedTest.cpp):
+# the client's rebuilt book equals /book, a restart continues the sequence and
+# rebuilds the book from the start-of-day snapshot, lost datagrams are recovered
+# over SoupBinTCP, scheduled transitions arrive as 'H'. Ports 32300-32399.
+# EXPECTED RED until the market-data round's phase 2 builds the feed into
+# OrderEngine: WILL_FAIL passes while every case fails, and fails the moment
+# one passes, so it cannot be forgotten once the feed is wired.
+add_executable(OrderEngineItchFeedTest OrderEngineItchFeedTest.cpp)
+target_link_libraries(OrderEngineItchFeedTest PRIVATE OrderMatcher gtest_main)
+target_compile_definitions(OrderEngineItchFeedTest PRIVATE
+    ORDER_ENGINE_BIN="$<TARGET_FILE:OrderEngine>")
+add_dependencies(OrderEngineItchFeedTest OrderEngine)
+enable_assertions(OrderEngineItchFeedTest)
+gtest_discover_tests(OrderEngineItchFeedTest
+    DISCOVERY_TIMEOUT 60
+    XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
+    PROPERTIES LABELS "project\;integration\;protocol\;recovery" TIMEOUT 120
+               WILL_FAIL TRUE)  # skip-ok: expected red until phase 2 wires ITCH into OrderEngine; remove then

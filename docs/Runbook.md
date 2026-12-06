@@ -21,7 +21,7 @@ ran, and passed, on that round's pull request.
 
 | Binary | Takes client orders | Admin HTTP port | Journal | Market data |
 |---|---|---|---|---|
-| `OrderEngine` | Yes: a TCP port (default 9001) speaking the native binary protocol in `include/TcpGateway.h` (§8). Also the admin port's `/chaos/order`, off unless `OB_CHAOS_INJECT=1` and `OB_CHAOS_TOKEN` are set | Yes (default 8080) | Required (`--journal`) unless `--no-journal`, each entry synced; the order port acks once its entry is on disk | Shared memory `orderbook_md`, read by `MdSubscriber orderbook_md` |
+| `OrderEngine` | Yes: a TCP port (default 9001) speaking the native binary protocol in `include/TcpGateway.h` (§8). Also the admin port's `/chaos/order`, off unless `OB_CHAOS_INJECT=1` and `OB_CHAOS_TOKEN` are set | Yes (default 8080) | Required (`--journal`) unless `--no-journal`, each entry synced; the order port acks once its entry is on disk | Shared memory `orderbook_md`, read by `MdSubscriber orderbook_md`. ITCH 5.0 over MoldUDP64 with `--itch-dest` (§8, "ITCH market-data feed"): the flags are checked, the feed is not run yet |
 
 `OrderEngine` runs a multi-threaded engine (`--threads`) over `--symbols`
 symbols numbered from 0. FIX, OUCH, SBE, the DPDK path and the separate
@@ -196,6 +196,12 @@ grep -F "Order Gateway listening on 0.0.0.0:9001" /var/lib/orderengine/engine.lo
 | `--journal-max-mb MB` | `OB_JOURNAL_MAX_SIZE_MB` | off | Checkpoint once the journal reaches MB megabytes |
 | `--replay-legacy-journal` | `OB_REPLAY_LEGACY_JOURNAL=1` | off | Replay an epoch-0 journal (§2) |
 | `--session-schedule PRE,OPEN,CLOSE_AUCTION,CLOSE` | `OB_SESSION_SCHEDULE` | off | Session timetable, HH:MM UTC |
+| `--itch-dest IPV4:PORT` | `OB_ITCH_DEST` | off | Publish ITCH over MoldUDP64 to this address (§8, "ITCH market-data feed"). Also `itch_dest` |
+| `--itch-session S` | `OB_ITCH_SESSION` | OBENGINE | MoldUDP64 session. Also `itch_session` |
+| `--itch-seq-file PATH` | `OB_ITCH_SEQ_FILE` | — | The feed's sequence, kept across restarts; required with a journal. Also `itch_seq_file` |
+| `--itch-retransmit-port P` | `OB_ITCH_RETRANSMIT_PORT` | 0 | SoupBinTCP retransmission port; 0 runs none. Also `itch_retransmit_port` |
+| `--itch-retransmit-bind ADDR` | `OB_ITCH_RETRANSMIT_BIND` | 127.0.0.1 | Retransmission listen address (IPv4). Also `itch_retransmit_bind` |
+| `--itch-ttl N` | `OB_ITCH_TTL` | 1 | Multicast TTL. Also `itch_ttl` |
 | `--role ROLE` | `OB_NODE_ROLE` | — | Removed with replication; any value refuses to boot (§10) |
 | `--help` | — | — | Print the flags and exit |
 
@@ -218,6 +224,9 @@ Other environment variables `OrderEngine` reads: `OB_CHAOS_INJECT` and
    fatal, and so are no credentials without `--no-participant-auth`, an
    unreadable credentials file and one that holds none (`[Auth] FATAL`), and a
    credentialed participant id with no position limit unless `--no-risk-limits`.
+   Then the ITCH flags (§8, "ITCH market-data feed"): a bad value, or an
+   `--itch-*` option without `--itch-dest`, prints `[ITCH] FATAL: refusing to
+   start` with one line per problem, naming the flag, and exits 1.
 4. Each symbol's price band is set from `instrument.<s>.min_price` /
    `max_price` (§6), before any order exists, and each listed participant's
    position limit: `[Config] Price bands set for <B> of <S> symbols` and
@@ -581,6 +590,76 @@ order port's thread once the journal entry behind each update is synced. There a
 lap behind (`[GAP]` in `MdSubscriber`) has nothing to resync from until it
 restarts.
 
+### ITCH market-data feed
+
+**Status.** This build checks the flags below and refuses to start with a
+valid feed configuration rather than run without the feed it was asked for:
+the feed itself is not built into `OrderEngine` yet. What follows is the feed
+those flags configure and the rules a subscriber follows; `tests/ItchFeedClient.h`
+is a subscriber that follows them.
+
+| Flag | Environment | Default | Meaning |
+|---|---|---|---|
+| `--itch-dest IPV4:PORT` | `OB_ITCH_DEST` | off | Where every MoldUDP64 datagram goes: a multicast group or a unicast address. The feed is off unless this is set |
+| `--itch-session S` | `OB_ITCH_SESSION` | OBENGINE | The MoldUDP64 session: 1 to 10 printable characters, no spaces |
+| `--itch-seq-file PATH` | `OB_ITCH_SEQ_FILE` | — | Where the feed keeps its sequence. Required unless `--no-journal`; its directory must be writable |
+| `--itch-retransmit-port P` | `OB_ITCH_RETRANSMIT_PORT` | 0 | The SoupBinTCP retransmission service; 0 runs none, and a lost datagram is then gone |
+| `--itch-retransmit-bind ADDR` | `OB_ITCH_RETRANSMIT_BIND` | 127.0.0.1 | The service's listen address, loopback like the admin port; only with a port |
+| `--itch-ttl N` | `OB_ITCH_TTL` | 1 | Multicast TTL, 0 to 255 |
+
+Each is also a config key (`itch_dest`, `itch_session`, ...), read after the
+flag and the environment. Any bad value refuses to boot, and so does an
+`--itch-*` option without `--itch-dest`, because it would change nothing:
+
+<!-- runbook-smoke: skip — sample output, not a command -->
+```text
+[ITCH] FATAL: refusing to start:
+  - --itch-ttl '300': not a number from 0 to 255 (the multicast TTL)
+  - --itch-seq-file: required with a journal. Without it a restarted feed starts its sequence at 1 again and subscribers drop every new message as a duplicate; set --itch-seq-file PATH (OB_ITCH_SEQ_FILE)
+```
+
+**What is on the wire.** One MoldUDP64 session carries every symbol; a
+message's stock locate is its symbol id. One ITCH message per datagram. The
+feed is published from the order port's thread, behind the execution reports:
+an update leaves only once the journal entry behind it is synced, so the feed
+never shows a trade the journal could still refuse. An engine life starts with
+`S` (System Event) code `O`, then for each symbol `R` (Stock Directory), `H`
+(Trading Action, its state) and an `A` for every displayed order (bids then
+asks, best price first, in time priority). Each trading-state change is an `H`:
+`T` continuous, `Q` pre-open and the auctions, `H` halted and after the close.
+A clean shutdown ends with `S` code `C`.
+
+**On a gap.** Track the next expected sequence. A datagram whose first
+sequence is above it means messages were lost: apply nothing past the hole
+(hold what arrived ahead of it), and ask the retransmission port for the
+missing range. Over SoupBinTCP, log in with a blank session (the current one),
+then send UnsequencedData with an 11-byte payload: `R`, the first missing
+sequence (8 bytes, big-endian) and a count (2 bytes, big-endian; at most 1024
+are served per request, 0 asks for 1024). The service sends each message back
+as SequencedData, in order: the k-th is the first sequence plus k. Apply them,
+then what you held. A heartbeat (message count 0) carries the next sequence,
+so it reveals a loss at the tail. The service holds this engine life's
+messages in memory only: a range it no longer holds is answered with End of
+Session (`Z`), and that gap cannot be filled. Rebuild from the next resync or
+start of day; there is no snapshot service to ask.
+
+**On a resync marker.** `S` with event code `R` (a venue extension, not in ITCH
+5.0) and a symbol's stock locate means the feed lost that symbol's events
+behind the order port. Clear that symbol's book and rebuild it from what
+follows: a `D` for every order the feed had announced, then an `A` for every
+displayed order in the start-of-day order. A subscriber that ignores the code
+still ends with the right book.
+
+**After an engine restart.** With `--itch-seq-file` the sequence continues
+under the same session; nothing restarts at 1. The new life's `S` `O` means
+clear every book: the start-of-day messages that follow are the book the
+journal replayed. A subscriber that kept running applies them in sequence like
+anything else. Messages from before the restart are gone from the
+retransmission service, which starts empty. Under `--no-journal` without a
+sequence file every boot starts at 1 again under the same session, and a
+running subscriber drops the new messages as duplicates: give each boot a new
+`--itch-session`, or restart the subscribers with the engine.
+
 ---
 
 ## 9. Incident quick reference
@@ -594,6 +673,7 @@ restarts.
 | `[Journal] REFUSING TO APPEND` | The repair line in the message | §7; keep a copy of the file before truncating |
 | Webhook alerts never arrive | Startup `[Alert]` line | Only `http://` is delivered; check the sidecar |
 | A client keeps trading after a kill message | Nothing is wrong | The kill is a one-shot cancel, not a halt (§8) |
+| An ITCH subscriber stays behind a gap | Its retransmission requests | No `--itch-retransmit-port` means no recovery; an End of Session (`Z`) answer means the range has aged out (§8, "ITCH market-data feed") |
 
 Trading behaviour (STP, the circuit breaker, auctions, order types) is in
 [MatchingRules.md](./MatchingRules.md).

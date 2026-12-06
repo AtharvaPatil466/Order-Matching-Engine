@@ -311,6 +311,38 @@ asks `getJournal()->halted()` to know it may be ahead of the disk.
 `tests/JournalHaltFreezeTest.cpp` and `tests/JournalRecordBeforeEventTest.cpp`. Recovery is a
 restart.
 
+### Rule 2.8 — Market data behind the order port: state changes, and a snapshot after a loss
+
+A book announces each change of its trading state to its listener
+(`EventListener::onTradingState`, a `TradingStateUpdate` with the state left and the state
+entered): once per change that happens, on every path (a transition, a halt and its resume, a
+breaker trip, the volatility reopen, a session's PreOpen, the session end), under the book's
+lock, after the flip. A transition that ends an auction announces itself after the cross's
+fills and before what the new state does (the on-close release, the PostClose cancels, the
+elections, which may trip the breaker again and announce that change next). A transition
+the table refuses (Rule 7.7), and one to the state the book is already in, announce nothing.
+Replay announces nothing. On the order port the change is released with the request that
+made it, after its record is durable (Rule 2.6), in order with the book's other events; a
+sync engine's durability gate holds it the same way.
+
+The order port's report queue is bounded and drops an event when full, so the matching
+thread never waits. A dropped event of a book whose market data runs behind the port leaves
+that feed with a hole. The port then marks the book, and at the next step end of the book's
+worker that is durable it cuts the book's displayed orders (bids then asks, best price first,
+time priority within a level, each at its displayed size) and queues them as a
+`BookSnapshotEvent` while still holding the book's lock. Every event of the book queued before
+the snapshot happened before the cut and every one after it after, so the feed replaces its
+book with the snapshot and carries on. A snapshot is never taken at a step end that is not
+durable, and the journal is synced again after the cut, so it shows only what the disk holds;
+after a refused write nothing is shown, snapshot included. If the snapshot cannot be queued
+either, the book stays marked and the next durable step end tries again. A book whose worker
+runs no further request is resynced at that worker's next expiry sweep, which `OrderEngine`
+runs every second. Execution reports lost to a full queue stay lost (Rule 2.6). The gateway
+counts both (`snapshotsQueued()`, `booksAwaitingResync()`, next to `reportsDropped()`).
+
+**Status: Deliberate — pinned** by `tests/TradingStateEventTest.cpp`,
+`tests/DisplayedSnapshotTest.cpp` and `tests/GatewayFeedResyncTest.cpp`.
+
 ---
 
 ## 3. Iceberg orders

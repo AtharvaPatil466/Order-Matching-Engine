@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cerrno>
+#include <stdexcept>
 #include <type_traits>
 
 // MSG_NOSIGNAL is Linux-only; on macOS/BSD SO_NOSIGPIPE is set per-socket.
@@ -799,15 +800,18 @@ void TcpGateway::processMessage(int fd, ClientState& state, const OrderRequest& 
 
 // ─── Execution reports ──────────────────────────────────────────────────────
 
-void TcpGateway::enableExecutionReports() {
+void TcpGateway::enableExecutionReports(size_t queueSlots) {
     if (reports_) return;
-    reports_ = std::make_unique<MpscQueue<Report>>(kReportQueueSlots);
+    if (queueSlots == 0 || (queueSlots & (queueSlots - 1)) != 0)
+        throw std::invalid_argument("TcpGateway: report queue slots must be a power of two");
+    reports_ = std::make_unique<MpscQueue<Report>>(queueSlots);
     for (SymbolId sym : engine_.symbolIds()) {
         OrderBook* book = engine_.getOrderBook(sym);
         if (!book) continue;
         auto tap = std::make_unique<BookTap>();
         tap->gw = this;
         tap->symbol = sym;
+        tap->book = book;
         tap->downstream = book->eventListener();
         // Orders already resting (replayed) report their fills from where
         // they stand. The workers have not started, so the walk is safe.
@@ -823,7 +827,7 @@ void TcpGateway::enableExecutionReports() {
 // Worker thread. A sync engine runs on the caller's thread with no step end,
 // so it keeps its listener as it was and gets no reports.
 template <typename E>
-void TcpGateway::capture(const BookTap& tap, Report::Kind kind, const E& e) {
+void TcpGateway::capture(BookTap& tap, Report::Kind kind, const E& e) {
     if (!engine_.isAsync()) {
         if (!tap.downstream) return;
         if constexpr (std::is_same_v<E, Trade>) tap.downstream->onTrade(e);
@@ -839,7 +843,11 @@ void TcpGateway::capture(const BookTap& tap, Report::Kind kind, const E& e) {
     r.worker = static_cast<uint32_t>(engine_.workerOf(tap.symbol));
     r.downstream = tap.downstream;
     r.event = e;
-    if (!reports_->push(r)) reportsDropped_.fetch_add(1, std::memory_order_relaxed);
+    if (reports_->push(r)) return;
+    reportsDropped_.fetch_add(1, std::memory_order_relaxed);
+    // The feed behind this book has a hole: resync it (queueResyncs).
+    if (tap.downstream && !tap.resync.exchange(true, std::memory_order_acq_rel))
+        booksAwaitingResync_.fetch_add(1, std::memory_order_relaxed);
 }
 
 // Worker thread, after each request: its events are releasable once the
@@ -850,7 +858,47 @@ void TcpGateway::onStepEnd(size_t worker) {
     r.kind = Report::Kind::StepEnd;
     r.worker = static_cast<uint32_t>(worker);
     r.durable = engine_.syncJournalForReports();
+    // A snapshot only at a durable step end. Synced again after the cut: a
+    // caller-thread sweep journals each cancel before applying it, so this
+    // sync covers every change the cut shows. False now means the journal
+    // halted in between; the snapshot is withheld with the rest, and a halted
+    // journal never releases anything again.
+    if (r.durable && booksAwaitingResync_.load(std::memory_order_acquire) != 0 &&
+        queueResyncs(worker))
+        r.durable = engine_.syncJournalForReports();
     if (!reports_->push(r)) reportsDropped_.fetch_add(1, std::memory_order_relaxed);
+}
+
+// The cut and the push share the book's lock, and every thread that emits this
+// book's events off its worker does so under that lock (the session-end DAY
+// sweep, cancelDayOrders); the worker's own events, some emitted outside it
+// (emitReject, reportAmendOutcome), are in program order with this call. So
+// nothing of the book can be queued between the cut and the snapshot.
+// ponytail: scans every tap while any book awaits; a per-worker list if a
+// deployment lists enough symbols for the scan to show.
+bool TcpGateway::queueResyncs(size_t worker) {
+    bool queued = false;
+    for (const auto& tap : taps_) {
+        if (!tap->resync.load(std::memory_order_acquire) ||
+            engine_.workerOf(tap->symbol) != worker)
+            continue;
+        tap->book->withBookLock([&] {
+            Report s;
+            s.kind = Report::Kind::Snapshot;
+            s.worker = static_cast<uint32_t>(worker);
+            s.downstream = tap->downstream;
+            s.event = tap->book->displayedSnapshotLocked();
+            if (!reports_->push(s)) {   // still marked: the next durable step end retries
+                reportsDropped_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            tap->resync.store(false, std::memory_order_release);
+            booksAwaitingResync_.fetch_sub(1, std::memory_order_relaxed);
+            snapshotsQueued_.fetch_add(1, std::memory_order_relaxed);
+            queued = true;
+        });
+    }
+    return queued;
 }
 
 void TcpGateway::pumpReports() {
@@ -902,6 +950,9 @@ void TcpGateway::deliver(const Report& r) {
         break;
     case Report::Kind::TradingState:
         if (down) down->onTradingState(std::get<TradingStateUpdate>(r.event));
+        break;
+    case Report::Kind::Snapshot:
+        if (down) down->onBookSnapshot(std::get<BookSnapshotEvent>(r.event));
         break;
     case Report::Kind::StepEnd:
         break;

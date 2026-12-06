@@ -193,12 +193,170 @@ void stateChangesReachTheFeed() {
     std::puts("  a halt reaches the feed in order, async and sync");
 }
 
+// ── 2. Loss leads to a snapshot, in order ───────────────────────────────────
+
+void lossIsRepairedBySnapshot() {
+    constexpr SymbolId kSymbols = 4;
+    constexpr size_t kTinyQueue = 64;
+    constexpr int kRounds = 6;
+    constexpr int kRequestsPerRound = 300;
+
+    MatchingEngine engine;
+    std::vector<std::unique_ptr<RebuiltFeed>> feeds;
+    for (SymbolId s = 0; s < kSymbols; ++s) {
+        engine.addSymbol(s);
+        feeds.push_back(std::make_unique<RebuiltFeed>());
+        engine.getOrderBook(s)->setEventListener(feeds.back().get());
+    }
+    TcpGateway gateway(engine);
+    EventThreadHold thread;
+    thread.install(gateway);
+    gateway.enableExecutionReports(kTinyQueue);
+    engine.startAsync(2);
+    assert(gateway.start(0));
+
+    std::mt19937 rng(20261207);
+    std::vector<std::pair<SymbolId, OrderId>> live;
+    OrderId next = 1;
+    for (int round = 0; round < kRounds; ++round) {
+        thread.stop();   // nothing leaves the queue: it overflows
+        for (int i = 0; i < kRequestsPerRound; ++i) {
+            if (!live.empty() && rng() % 4 == 0) {
+                const size_t k = rng() % live.size();
+                engine.cancelOrder(live[k].first, live[k].second);
+                live[k] = live.back();
+                live.pop_back();
+                continue;
+            }
+            const SymbolId sym = static_cast<SymbolId>(rng() % kSymbols);
+            const Side side = rng() % 2 ? Side::Buy : Side::Sell;
+            // Buys 95..104, sells 100..109: they cross, so there are trades.
+            const Price px = side == Side::Buy ? 95 + static_cast<Price>(rng() % 10)
+                                               : 100 + static_cast<Price>(rng() % 10);
+            restOne(engine, sym, next, side, px, 1 + static_cast<Quantity>(rng() % 20));
+            live.emplace_back(sym, next++);
+        }
+        engine.waitForDrain();
+        thread.go();
+        thread.settle();
+    }
+    assert(gateway.reportsDropped() > 0 && "the queue never overflowed: this proves nothing");
+
+    // Quiesce. No request reaches the books now; the expiry sweep's step end on
+    // each worker is what resyncs a book whose snapshot could not be queued.
+    for (int sweep = 0; sweep < 100 && gateway.booksAwaitingResync() != 0; ++sweep) {
+        engine.expireOrdersFromClock();
+        engine.waitForDrain();
+        thread.settle();
+    }
+    thread.settle();
+
+    int snapshots = 0;
+    for (SymbolId s = 0; s < kSymbols; ++s) {
+        snapshots += feeds[s]->snapshots;
+        if (!feeds[s]->matches(*engine.getOrderBook(s))) {
+            std::printf("  symbol %u: the rebuilt book is not the engine's displayed book\n",
+                        static_cast<unsigned>(s));
+            assert(false && "the feed behind the gateway disagrees with the book after quiescing");
+        }
+    }
+    assert(gateway.booksAwaitingResync() == 0 && "a book that lost events was never resynced");
+    assert(gateway.snapshotsQueued() > 0);
+    assert(snapshots > 0 && "no snapshot reached a feed");
+    std::printf("  %llu reports dropped, %llu snapshots queued, %d delivered; every book matches\n",
+                static_cast<unsigned long long>(gateway.reportsDropped()),
+                static_cast<unsigned long long>(gateway.snapshotsQueued()), snapshots);
+    gateway.stop();
+    engine.stopAsync();
+}
+
+// ── 3. Nothing for a refused write, snapshot included ───────────────────────
+
+enum Code : int { kOk = 0, kSetup = 90, kNoDrop, kStateShown, kSnapshotShown, kSnapshotTaken,
+                  kNotPending };
+
+int refusedWriteChild(const std::string& path) {
+    constexpr int kWholeRecords = 2;   // the sequence lease, the resting order
+    std::signal(SIGXFSZ, SIG_IGN);
+    const rlim_t bytes = sizeof(JournalFileHeader) + kWholeRecords * sizeof(JournalEntry) +
+                         sizeof(JournalEntry) / 2;
+    struct rlimit rl{bytes, bytes};
+    if (setrlimit(RLIMIT_FSIZE, &rl) != 0) return kSetup;
+
+    MatchingEngine engine;
+    engine.addSymbol(0);
+    if (!engine.enableJournal(path, Journal::SyncPolicy::Immediate)) return kSetup;
+    RebuiltFeed feed;
+    engine.getOrderBook(0)->setEventListener(&feed);
+    TcpGateway gateway(engine);
+    EventThreadHold thread;
+    thread.install(gateway);
+    gateway.enableExecutionReports(8);
+    engine.startAsync(1);
+    if (!gateway.start(0)) return kSetup;
+
+    // The rest: its update, depth, book-visible and step end, delivered.
+    if (!engine.submitOrder(0, 1, 1, Side::Sell, 100, 10, OrderType::Limit).isAccepted())
+        return kSetup;
+    engine.waitForDrain();
+    thread.settle();
+    thread.stop();
+    // Four cancels of no order: an update and a step end each, unjournaled.
+    // The 8 slots are full.
+    for (OrderId id = 900; id < 904; ++id) engine.cancelOrder(0, id);
+    engine.waitForDrain();
+    // The halt is applied, its 'H' is dropped (the book needs a resync), and
+    // its record is the write the disk refuses: the journal halts.
+    (void)engine.setTradingStateBatch({0}, TradingState::Halted);
+    if (gateway.reportsDropped() == 0) return kNoDrop;
+    thread.go();
+    thread.settle();
+    // Step ends on the worker from here on are not durable: no snapshot.
+    for (int i = 0; i < 3; ++i) {
+        engine.expireOrdersFromClock();
+        engine.waitForDrain();
+        thread.settle();
+    }
+    {
+        std::lock_guard<std::mutex> lock(feed.mu);
+        if (!feed.states.empty()) return kStateShown;
+        if (feed.snapshots != 0) return kSnapshotShown;
+    }
+    if (gateway.snapshotsQueued() != 0) return kSnapshotTaken;
+    if (gateway.booksAwaitingResync() != 1) return kNotPending;
+    gateway.stop();
+    engine.stopAsync();
+    return kOk;
+}
+
+void refusedWriteShowsNothing() {
+    const std::string path = uniqueTempPath("gateway_feed_resync_halt.wal");
+    std::filesystem::remove(path);
+    std::fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid == 0) _exit(refusedWriteChild(path));
+    int status = 0;
+    waitpid(pid, &status, 0);
+    std::filesystem::remove(path);
+    const int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    std::printf("  refused write: child exit %d\n", rc);
+    assert(rc != kNoDrop && "the queue never overflowed: this proves nothing");
+    assert(rc != kStateShown && "the feed heard a state change the journal refused");
+    assert(rc != kSnapshotShown && "the feed got a snapshot after the journal refused a write");
+    assert(rc != kSnapshotTaken && "a snapshot was taken at a step end that was not durable");
+    assert(rc != kNotPending && "the book that lost its 'H' is not awaiting a resync");
+    assert(rc == kOk);
+    std::puts("  a refused write shows nothing, snapshot included");
+}
+
 }  // namespace
 
 // An argument names one case, to run it alone.
 int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     if (only.empty() || only == "state") stateChangesReachTheFeed();
+    if (only.empty() || only == "loss") lossIsRepairedBySnapshot();
+    if (only.empty() || only == "refused") refusedWriteShowsNothing();
     std::puts("GatewayFeedResyncTest passed");
     return 0;
 }

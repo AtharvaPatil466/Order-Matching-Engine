@@ -11,13 +11,20 @@
 //     that stops reading is dropped while others are served and the publisher
 //     never waits; concurrent clients, per-peer connects and login time are
 //     bounded; another session is refused.
+//   ItchVenueFeedSnapshotTest: the same through ItchVenueFeed (config, port,
+//     counter), against the engine's book and a UDP full-stream subscriber; and
+//     after a restart, a snapshot is the resumed start of day's book.
 //
 // The reference subscriber here (RefBooks) is ItchBookReplay's rules kept in
 // arrival order: a flat vector per locate, linear scans, strict about drift.
 
 #include "ItchBookMirror.h"
+#include "ItchFeedClient.h"
 #include "ItchProtocol.h"
 #include "ItchSnapshotService.h"
+#include "ItchVenueFeed.h"
+#include "MatchingEngine.h"
+#include "TempPath.h"
 #include "SoupBinTCP.h"
 #include "SoupBinTcpFramer.h"
 #include "WireBytes.h"
@@ -31,6 +38,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <iostream>
 #include <chrono>
 #include <cstdint>
@@ -396,12 +404,13 @@ SnapshotReply takeSnapshot(uint16_t port, const std::string& session = "") {
 }
 
 // The snapshot, then the live stream from the End of Snapshot number on
-// (`stream[i]` is sequence i + 1): what a late joiner holds.
-RefBooks lateJoiner(const SnapshotReply& r, const std::vector<std::string>& stream) {
+// (`stream[i]` is sequence first + i): what a late joiner holds.
+RefBooks lateJoiner(const SnapshotReply& r, const std::vector<std::string>& stream, uint64_t first = 1) {
     RefBooks b;
     for (const std::string& m : r.messages)
         if (m[0] != static_cast<char>(ITCH_MT_END_OF_SNAPSHOT)) b.apply(m);
-    for (uint64_t seq = r.endOfSnapshot; seq <= stream.size(); ++seq) b.apply(stream[seq - 1]);
+    for (uint64_t seq = std::max(r.endOfSnapshot, first); seq < first + stream.size(); ++seq)
+        b.apply(stream[seq - first]);
     return b;
 }
 
@@ -704,4 +713,200 @@ TEST(ItchSnapshotServiceTest, RefusesAnotherSession) {
     EXPECT_EQ(r.first, SOUP_PT_LOGIN_REJECTED);
     EXPECT_TRUE(r.messages.empty());
     EXPECT_EQ(service.snapshotsServed(), 0u);
+}
+
+// ── Item 3: through ItchVenueFeed ───────────────────────────────────────────
+
+namespace {
+
+using OrderMatcher::testing::ItchFeedClient;
+
+// Where a feed whose datagrams nobody reads sends them: this lane's range.
+constexpr uint16_t kNoListenerPort = 32600;
+
+ItchVenueFeedConfig snapshotFeed(uint16_t destPort) {
+    ItchVenueFeedConfig cfg;
+    cfg.session  = "VENUE";
+    cfg.destIp   = "127.0.0.1";
+    cfg.destPort = destPort;
+    cfg.snapshot = true;
+    return cfg;
+}
+
+// Every message the feed's journal holds from `from` on.
+std::vector<std::string> journalFrom(ItchVenueFeed& feed, uint64_t from) {
+    std::vector<std::string> out;
+    feed.journal().replayRange(from, 0, [&](uint64_t, const uint8_t* d, size_t n) {
+        out.emplace_back(reinterpret_cast<const char*>(d), n);
+    });
+    return out;
+}
+
+std::map<Price, Quantity> depthOf(const RefBooks& b, SymbolId sym, Side side) {
+    std::map<Price, Quantity> out;
+    for (const RefOrder& o : b.displayed(static_cast<uint16_t>(sym + 1)))
+        if (o.side == (side == Side::Buy ? 'B' : 'S')) out[o.price] += o.shares;
+    return out;
+}
+
+std::map<Price, Quantity> engineDepth(MatchingEngine& engine, SymbolId sym, Side side) {
+    const MarketDataSnapshot snap = engine.getSnapshot(sym, MarketDataSnapshot::MAX_DEPTH);
+    std::map<Price, Quantity> out;
+    const PriceLevel* levels = side == Side::Buy ? snap.bids : snap.asks;
+    const size_t count = side == Side::Buy ? snap.bidCount : snap.askCount;
+    for (size_t i = 0; i < count; ++i) out[levels[i].price] = levels[i].totalQuantity;
+    return out;
+}
+
+// Rests, a partial and a full fill, a cancel, an iceberg slice consumed and
+// refreshed (ItchFeedClientTest's mix), with ids from base + 1.
+void trade(MatchingEngine& engine, SymbolId sym, OrderId base) {
+    engine.submitOrder(sym, base + 1, 1, Side::Buy, 1000, 50, OrderType::Limit);
+    engine.submitOrder(sym, base + 2, 1, Side::Buy, 999, 30, OrderType::Limit);
+    engine.submitOrder(sym, base + 3, 1, Side::Sell, 1005, 40, OrderType::Limit);
+    engine.submitOrder(sym, base + 4, 2, Side::Sell, 1000, 20, OrderType::Limit);
+    engine.submitOrder(sym, base + 5, 1, Side::Sell, 1004, 100, OrderType::Iceberg, 0, 10);
+    engine.submitOrder(sym, base + 6, 2, Side::Buy, 1004, 15, OrderType::Limit);
+    engine.cancelOrder(sym, base + 2);
+    engine.submitOrder(sym, base + 7, 2, Side::Buy, 998, 25, OrderType::Limit);
+    engine.submitOrder(sym, base + 8, 2, Side::Sell, 1000, 30, OrderType::Limit);
+}
+
+}  // namespace
+
+TEST(ItchVenueFeedSnapshotTest, ALateJoinerHoldsWhatTheEngineAndAFullStreamSubscriberHold) {
+    ItchFeedClient client("VENUE");
+    ASSERT_TRUE(client.start());
+    MatchingEngine engine;
+    engine.addSymbol(0);
+    engine.addSymbol(2);
+    engine.start();
+    ItchVenueFeed feed(snapshotFeed(client.port()));
+    feed.addBook(*engine.getOrderBook(0));
+    feed.addBook(*engine.getOrderBook(2));
+    std::string err;
+    ASSERT_TRUE(feed.start(err)) << err;
+    ASSERT_NE(feed.snapshotPort(), 0);
+    engine.getOrderBook(0)->setEventListener(&feed.listener(0));
+    engine.getOrderBook(2)->setEventListener(&feed.listener(2));
+    BookSnapshotEvent s0;
+    s0.symbolId = 0;
+    BookSnapshotEvent s2;
+    s2.symbolId = 2;
+    s2.state    = TradingState::PreOpen;
+    ASSERT_TRUE(feed.publishStartOfDay({s0, s2}, err)) << err;
+
+    trade(engine, 0, 100);
+    trade(engine, 2, 200);
+    const SnapshotReply r = takeSnapshot(feed.snapshotPort());
+    trade(engine, 0, 300);  // the live feed goes on after the cut
+    trade(engine, 2, 400);
+
+    ASSERT_TRUE(r.ended);
+    expectSnapshotShape(r);
+    EXPECT_GT(r.endOfSnapshot, 1u);
+    EXPECT_LT(r.endOfSnapshot, feed.nextSequence());
+    const std::vector<std::string> all = journalFrom(feed, 1);
+    ASSERT_EQ(all.size() + 1, feed.nextSequence());
+    RefBooks full;
+    for (const std::string& m : all) full.apply(m);
+    const RefBooks late = lateJoiner(r, all);
+    expectSameBooks(full, late);
+    ASSERT_TRUE(ItchFeedClient::waitUntil([&] { return client.nextExpected() == feed.nextSequence(); }, kWaitMs));
+    EXPECT_EQ(client.error(), "");
+    for (const SymbolId sym : {SymbolId{0}, SymbolId{2}}) {
+        for (const Side side : {Side::Buy, Side::Sell}) {
+            EXPECT_EQ(depthOf(late, sym, side), engineDepth(engine, sym, side)) << "symbol " << sym;
+            EXPECT_EQ(depthOf(late, sym, side), client.depth(sym, side)) << "symbol " << sym;
+        }
+    }
+    EXPECT_TRUE(waitUntil([&] { return feed.snapshotsServed() == 1; }));
+
+    engine.getOrderBook(0)->setEventListener(nullptr);
+    engine.getOrderBook(2)->setEventListener(nullptr);
+    feed.stop();
+    EXPECT_EQ(feed.snapshotPort(), 0) << "stopped";
+    client.stop();
+}
+
+TEST(ItchVenueFeedSnapshotTest, OffUnlessConfigured) {
+    ItchVenueFeedConfig cfg = snapshotFeed(kNoListenerPort);
+    cfg.snapshot = false;
+    ItchVenueFeed feed(cfg);
+    std::string err;
+    ASSERT_TRUE(feed.start(err)) << err;
+    EXPECT_EQ(feed.snapshotPort(), 0);
+    EXPECT_EQ(feed.snapshotsServed(), 0u);
+    feed.stop();
+}
+
+TEST(ItchVenueFeedSnapshotTest, AnUnusableSnapshotBindRefusesStart) {
+    ItchVenueFeedConfig cfg = snapshotFeed(kNoListenerPort);
+    cfg.snapshotBind = "not-an-address";
+    ItchVenueFeed feed(cfg);
+    std::string err;
+    EXPECT_FALSE(feed.start(err));
+    EXPECT_NE(err.find("snapshot"), std::string::npos) << err;
+}
+
+// After a restart the mirror is rebuilt from the resumed start of day (its
+// resync marker per symbol), and a snapshot taken then is that book.
+TEST(ItchVenueFeedSnapshotTest, AfterARestartTheSnapshotIsTheResumedStartOfDay) {
+    ItchVenueFeedConfig cfg = snapshotFeed(kNoListenerPort);
+    cfg.seqFile = uniqueTempPath("itch_snapshot_seq");
+    std::remove(cfg.seqFile.c_str());
+    BookSnapshotEvent s1;
+    s1.symbolId = 1;
+    s1.orders   = {{50, Side::Buy, 990, 10}};
+    std::string err;
+    uint64_t resumeAt = 0;
+    {
+        MatchingEngine engine;
+        engine.addSymbol(1);
+        engine.start();
+        ItchVenueFeed feed(cfg);
+        feed.addBook(*engine.getOrderBook(1));
+        ASSERT_TRUE(feed.start(err)) << err;
+        engine.getOrderBook(1)->setEventListener(&feed.listener(1));
+        ASSERT_TRUE(feed.publishStartOfDay({s1}, err)) << err;
+        trade(engine, 1, 100);
+        EXPECT_TRUE(takeSnapshot(feed.snapshotPort()).ended);
+        engine.getOrderBook(1)->setEventListener(nullptr);
+        feed.stop();
+        resumeAt = feed.nextSequence();
+    }
+
+    MatchingEngine engine;
+    engine.addSymbol(1);
+    engine.start();
+    ItchVenueFeed feed(cfg);
+    feed.addBook(*engine.getOrderBook(1));
+    ASSERT_TRUE(feed.start(err)) << err;
+    ASSERT_EQ(feed.nextSequence(), resumeAt);
+    s1.state  = TradingState::Halted;
+    s1.orders = {{50, Side::Buy, 990, 10}, {51, Side::Sell, 1010, 3}, {52, Side::Buy, 990, 4}};
+    ASSERT_TRUE(feed.publishStartOfDay({s1}, err)) << err;  // S O, R, S resync, H, A x3
+
+    const SnapshotReply r = takeSnapshot(feed.snapshotPort());
+    ASSERT_TRUE(r.ended);
+    expectSnapshotShape(r);
+    EXPECT_EQ(r.endOfSnapshot, resumeAt + 7);
+    EXPECT_EQ(r.endOfSnapshot, feed.nextSequence());
+    EXPECT_EQ(r.messages.size(), 7u);  // S O, R, H, A x3, G
+    const RefBooks fromSnapshot = lateJoiner(r, {});
+    EXPECT_EQ(fromSnapshot.displayed(2),
+              (std::vector<RefOrder>{{50, 'B', 10, 990}, {51, 'S', 3, 1010}, {52, 'B', 4, 990}}));
+    EXPECT_EQ(fromSnapshot.state.at(2), ITCH_TRADING_STATE_HALTED);
+
+    // And the live feed from there.
+    engine.getOrderBook(1)->setEventListener(&feed.listener(1));
+    trade(engine, 1, 200);
+    engine.getOrderBook(1)->setEventListener(nullptr);
+    const std::vector<std::string> since = journalFrom(feed, resumeAt);
+    ASSERT_EQ(resumeAt + since.size(), feed.nextSequence());
+    RefBooks full;
+    for (const std::string& m : since) full.apply(m);
+    expectSameBooks(full, lateJoiner(r, since, resumeAt));
+    feed.stop();
+    std::remove(cfg.seqFile.c_str());
 }

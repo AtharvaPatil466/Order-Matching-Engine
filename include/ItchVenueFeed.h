@@ -46,11 +46,19 @@
 // message the session sent, across restarts (MoldPacketJournal.h). start()
 // fails, naming the file, on another session's store or a corrupt one; a write
 // that fails later stops the store, not the feed.
+//
+// With snapshot set, every message sent is also applied to an ItchBookMirror
+// (the books a subscriber that saw every message holds, built from those
+// messages only: MD-9), and an ItchSnapshotService on snapshotBind:snapshotPort
+// gives a late joiner that book and the sequence number to resume the live
+// feed from (MatchingRules Rule 13.8).
 
 #include "EventListener.h"
+#include "ItchBookMirror.h"
 #include "ItchProtocol.h"
 #include "ItchPublisher.h"
 #include "ItchRetransmissionService.h"
+#include "ItchSnapshotService.h"
 #include "ItchUdpTransport.h"
 #include "MoldPacketJournal.h"
 #include "OrderBook.h"
@@ -85,6 +93,9 @@ struct ItchVenueFeedConfig {
     std::string retransmitBind = "127.0.0.1";
     uint16_t    retransmitPort = 0;             // 0 = ephemeral
     std::string retransmitStoreFile;            // every message on disk; empty = memory only
+    bool        snapshot = false;               // run the snapshot service (late joiners)
+    std::string snapshotBind = "127.0.0.1";
+    uint16_t    snapshotPort = 0;               // 0 = ephemeral
 };
 
 class ItchVenueFeed {
@@ -149,6 +160,20 @@ public:
                 return false;
             }
         }
+        if (cfg_.snapshot) {
+            mirror_.reset(udp_.nextSequence());
+            snapshot_ = std::make_unique<ItchSnapshotService>(mirror_, cfg_.session);
+            snapshot_->setBindAddress(cfg_.snapshotBind);
+            if (!snapshot_->start(cfg_.snapshotPort)) {
+                snapshot_.reset();
+                retransmit_.reset();
+                udp_.stop();
+                journal_.closeStore();
+                error = "ITCH feed: the snapshot service cannot listen on " + cfg_.snapshotBind + ":" +
+                        std::to_string(cfg_.snapshotPort);
+                return false;
+            }
+        }
         started_ = true;
         return true;
     }
@@ -207,6 +232,7 @@ public:
 
     void stop() {
         if (!started_) return;
+        snapshot_.reset();
         retransmit_.reset();
         udp_.stop();
         started_ = false;
@@ -231,6 +257,9 @@ public:
     MoldPacketJournal& journal() { return journal_; }
     // The re-request service's bound port; 0 when it is not running.
     uint16_t retransmitPort() const { return retransmit_ ? retransmit_->boundPort() : 0; }
+    // The snapshot service's bound port and snapshots served; 0 when it is not running.
+    uint16_t snapshotPort() const { return snapshot_ ? snapshot_->boundPort() : 0; }
+    uint64_t snapshotsServed() const { return snapshot_ ? snapshot_->snapshotsServed() : 0; }
     uint64_t seqPersists() const { return seqPersists_.load(std::memory_order_relaxed); }
     bool halted() const { return halted_.load(std::memory_order_relaxed); }
     // Publishing thread only.
@@ -303,6 +332,7 @@ private:
         const auto len = static_cast<uint16_t>(frame.size());
         udp_.publish(frame.data(), len);
         journal_.record(seq, frame.data(), len);
+        if (cfg_.snapshot) mirror_.apply(seq, reinterpret_cast<const uint8_t*>(frame.data()), len);
         udp_.flush();
         messagesSent_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -399,6 +429,8 @@ private:
     MoldPacketJournal      journal_;
     ItchUdpPublisher       udp_;
     std::unique_ptr<ItchRetransmissionService> retransmit_;   // reads journal_
+    ItchBookMirror         mirror_;                            // fed only with cfg_.snapshot
+    std::unique_ptr<ItchSnapshotService> snapshot_;           // reads mirror_
     bool                   started_{false};
     uint16_t               tracking_{0};   // venue-wide messages' tracking number
     std::atomic<uint64_t>  messagesSent_{0};

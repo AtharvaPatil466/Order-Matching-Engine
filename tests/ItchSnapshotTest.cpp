@@ -189,7 +189,9 @@ TEST(ItchSnapshotServiceTest, LateJoinerMatchesAFullStreamSubscriber) {
         for (int i = 0; i < 2000000 && !snapped.load(); ++i) gen.step(emit);  // publishing meanwhile
         for (int i = 0; i < 5000; ++i) gen.step(emit);  // and after
     });
-    ASSERT_TRUE(waitUntil([&] { return warm.load(); }));
+    // No deadline of its own: the warm-up is fixed work (over 10 s under ASan),
+    // and an ASSERT here would leave `publisher` joinable. ctest's TIMEOUT bounds it.
+    while (!warm.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     const SnapshotReply r = takeSnapshot(service.boundPort());
     snapped.store(true);
     publisher.join();
@@ -255,6 +257,7 @@ TEST(ItchSnapshotServiceTest, AClientThatStopsReadingIsDroppedWhileOthersAreServ
     // Logs in, reads the Login Accepted, then never reads again.
     const int stalled = connectTo(service.boundPort(), 4096);
     ASSERT_GE(stalled, 0);
+    const auto loginSent = std::chrono::steady_clock::now();  // the service's send clock starts later
     ASSERT_TRUE(sendLogin(stalled));
     uint8_t accepted[3 + SOUP_SIZE_LOGIN_ACCEPTED_PAYLOAD];
     ASSERT_EQ(::recv(stalled, accepted, sizeof accepted, MSG_WAITALL), static_cast<ssize_t>(sizeof accepted));
@@ -266,7 +269,11 @@ TEST(ItchSnapshotServiceTest, AClientThatStopsReadingIsDroppedWhileOthersAreServ
     EXPECT_EQ(r.messages.size(), kOrders + 4);
     for (uint64_t i = 1; i <= 1000; ++i) emit(del(1, i));
     EXPECT_EQ(mirror.nextSequence(), seq + 1);
-    EXPECT_EQ(service.clientsDropped(), 0u) << "the stalled client is still within its send time";
+    // Only while the send time cannot have run out: under ASan the other
+    // client's 50,000-order snapshot alone takes longer than 3 s.
+    const uint64_t droppedSoFar = service.clientsDropped();
+    if (std::chrono::steady_clock::now() - loginSent < std::chrono::milliseconds(limits.sendTimeoutMs))
+        EXPECT_EQ(droppedSoFar, 0u) << "the stalled client is still within its send time";
 
     EXPECT_TRUE(waitUntil([&] { return service.clientsDropped() == 1; }));
     EXPECT_TRUE(waitUntil([&] { return service.snapshotsServed() == 1; }));

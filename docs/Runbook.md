@@ -659,8 +659,8 @@ of this engine life, in memory only. A range that starts below what it holds
 is answered with the part it does hold, then End of Session (`Z`), and the
 connection closes (MatchingRules Rule 13.7): every number below the first one
 received is gone for good. Step over it, and treat every symbol's book as
-unreliable until that symbol's next resync marker, or until the next `S` `O`;
-there is no snapshot service to ask.
+unreliable until that symbol's next resync marker, or until the next `S` `O`,
+or join again as a late joiner (below) where the snapshot service runs.
 
 **On a resync marker.** `S` with event code `R` (a venue extension, not in ITCH
 5.0) and a symbol's stock locate means the feed lost that symbol's events
@@ -703,6 +703,32 @@ answered as unavailable. A torn tail from a crash mid-write is cut at boot and
 logged as `mold_store_torn_tail`. If the disk fills, the feed logs
 `mold_store_failed` once, stops writing the store and keeps publishing; the
 numbers after that are answered as unavailable until a restart reopens it.
+
+**Joining late.** A subscriber that starts mid-session sees executions and
+deletes for orders it never saw added. Where the venue runs the snapshot
+service (the feed's `snapshot` setting; loopback and an ephemeral port unless
+configured otherwise), it gets the book instead (MatchingRules Rule 13.8):
+
+1. Join the multicast feed first and buffer every message with its sequence
+   number; apply nothing yet.
+2. Connect to the snapshot port and send a SoupBinTCP Login Request with the
+   feed's session (or a blank one). Apply what arrives as Sequenced Data: `S`
+   `O` (clear every book), then per symbol its `R`, its `H` and an `A` per
+   resting order in time priority.
+3. The last message is End of Snapshot: `G` and 20 digits, the sequence
+   number N of the first live message the snapshot does not contain. Then
+   End of Session (`Z`), and the connection closes.
+4. Discard buffered live messages numbered below N; apply those at or above N
+   in sequence, then carry on with the live feed. If the buffer does not
+   reach back to N, re-request the missing range (above). A `D` for an order
+   you do not hold is not an error: an order executed to zero is not in the
+   snapshot, and its `D` may follow.
+
+The service refuses a ninth connection, a peer connecting more than 4 times
+in a burst (then once a second), a connection that has not logged in within
+5 s, and one that has not read the whole snapshot within 10 s of logging in;
+all of them are closed, so reconnect later. A snapshot is the book as the
+feed published it, never the engine's live book, which can be ahead.
 
 ---
 

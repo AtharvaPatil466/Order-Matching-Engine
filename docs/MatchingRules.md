@@ -1788,7 +1788,8 @@ If you change a matching rule, change the rule here in the same commit. Two spec
 
 The order-level feed is `ItchVenueFeed` (`include/ItchVenueFeed.h`): one `ItchPublisher` per
 book (`include/ItchPublisher.h`), all of them on one MoldUDP64 session. These rules are pinned
-by `tests/ItchVenueFeedTest.cpp` and `tests/ItchPublisherTest.cpp`.
+by `tests/ItchVenueFeedTest.cpp`, `tests/ItchPublisherTest.cpp` and (Rule 13.8)
+`tests/ItchSnapshotTest.cpp`.
 
 ### Rule 13.1 — The feed hears a book's events only once they are durable
 
@@ -1914,4 +1915,50 @@ A subscriber treats an unavailable range as superseded by each symbol's next res
 (Rule 13.5): that symbol's book is unreliable from the hole until that marker, and exact again
 after it. After a restart the start of day carries one for every symbol (Rule 13.3). A
 subscriber that falls further behind than the journal while the feed keeps running gets no
-resync of its own: it must wait for the next one, as the feed has no snapshot request today.
+resync of its own: it waits for the next one or, where the venue runs the snapshot service,
+takes a snapshot (Rule 13.8).
+
+### Rule 13.8 — A late joiner gets the book from a snapshot, consistent with one sequence number
+
+With the snapshot service on (`ItchVenueFeedConfig::snapshot`; `include/ItchSnapshotService.h`),
+the feed applies every message it sends, with its sequence number, to a mirror of the books
+(`include/ItchBookMirror.h`): per stock locate the last `R`, the last `H` and the resting orders
+a subscriber that saw every message holds, in time priority within each price level. The
+mirror is built from the feed's own messages only, never from a book (Rule 13.5): an `A` joins
+the back of its level, `E`/`C`/`X` reduce an order in place, `D` removes it, an ITCH `U`
+replacement is a new order at the back, a symbol's resync marker clears that symbol's orders
+and `S` `O` clears every book. An order executed or cancelled to zero shares leaves at once.
+Pinned by `tests/ItchSnapshotTest.cpp`.
+
+A subscriber connects over TCP (loopback and an ephemeral port unless configured otherwise) and
+logs in with SoupBinTCP, naming the feed's session or none; another session is refused (`J`
+`S`). It is sent, each message as SoupBinTCP Sequenced Data:
+
+1. `S` `O` (start of messages, stock locate 0): clear every book;
+2. for each stock locate in ascending order: its last `R`, its last `H`, then an `A` per
+   resting order in time priority, with the order's current shares (and the tracking number
+   and timestamp of the `A` or `U` that put it there);
+3. End of Snapshot, GLIMPSE-style: `G` followed by 20 ASCII digits, zero-padded — the
+   sequence number of the first live message the snapshot does **not** contain;
+
+then End of Session (`Z`), and the service closes the connection.
+
+**Consistency.** The snapshot is the mirror at one message boundary: every message numbered
+below the End of Snapshot number is in it, none at or above it is. A subscriber that applies
+the snapshot, then every live message numbered at or above that number (and none below it),
+holds exactly the books of a subscriber that saw every message. A `D` for an order the
+subscriber does not hold is ignored: an order executed to zero is not in the snapshot, and its
+`D` may follow on the live feed. The live messages at or above the number come from the
+multicast feed (buffered while the snapshot loads) or, if missed, from re-requests (Rule 13.7).
+
+**The cut costs the publisher one copy.** The mirror's lock is taken by the publishing thread
+per message and by the service for one copy of the books; it is never held across a send.
+Measured (Release, Apple M-series): 25 ns per message; a copy of 10,000 resting orders,
+45-60 µs median and under 130 µs worst, once per snapshot.
+
+**Limits.** At most 8 connections at once; a peer address may connect 4 times in a burst and
+once a second after that; a connection must log in within 5 s and receive everything within
+10 s of logging in. A connection over a limit is closed at once, and one that misses a time
+limit is dropped: a subscriber that stops reading never holds up the publisher or another
+subscriber. The kernel's send buffer is capped at 256 KiB per connection. There is no login
+authentication beyond the session name; bind the service to the venue's recovery interface.

@@ -5,21 +5,40 @@
 //     priority within each level ('A' joins the back, 'E'/'C'/'X' keep the
 //     place, 'U' is a new order at the back, the resync marker and 'S' 'O'
 //     clear), and remembers the next sequence after the last message applied.
+//   ItchSnapshotServiceTest: a late joiner takes a snapshot over SoupBinTCP
+//     while the feed keeps publishing, applies the live stream from the End of
+//     Snapshot number, and holds a full-stream subscriber's books; a client
+//     that stops reading is dropped while others are served and the publisher
+//     never waits; concurrent clients, per-peer connects and login time are
+//     bounded; another session is refused.
 //
 // The reference subscriber here (RefBooks) is ItchBookReplay's rules kept in
 // arrival order: a flat vector per locate, linear scans, strict about drift.
 
 #include "ItchBookMirror.h"
 #include "ItchProtocol.h"
+#include "ItchSnapshotService.h"
+#include "SoupBinTCP.h"
+#include "SoupBinTcpFramer.h"
 #include "WireBytes.h"
 
 #include <gtest/gtest.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <iostream>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace OrderMatcher;
@@ -182,22 +201,29 @@ std::vector<RefOrder> imageOrders(const ItchBookMirror::Image& img, uint16_t loc
     return out;
 }
 
-char imageState(const ItchBookMirror::Image& img, uint16_t loc) {
-    for (const auto& li : img.locates)
-        if (li.locate == loc && li.state.size() == ITCH_SIZE_TRADING_ACTION) return li.state[19];
-    return 0;
+// What applying the image's frames gives a subscriber.
+RefBooks booksOf(const ItchBookMirror::Image& img) {
+    RefBooks b;
+    for (const auto& li : img.locates) {
+        if (!li.directory.empty()) b.apply(li.directory);
+        if (!li.state.empty()) b.apply(li.state);
+        for (const auto& a : li.orders) b.apply(std::string(reinterpret_cast<const char*>(a.data()), a.size()));
+    }
+    return b;
 }
 
 // Every locate either side knows: same displayed orders in the same order, same state.
-void expectSameBooks(const RefBooks& want, const ItchBookMirror::Image& got) {
+void expectSameBooks(const RefBooks& want, const RefBooks& got) {
     std::map<uint16_t, int> locs;
     for (const auto& [loc, book] : want.orders) locs[loc];
-    for (const auto& li : got.locates) locs[li.locate];
+    for (const auto& [loc, book] : got.orders) locs[loc];
     for (const auto& [loc, unused] : locs) {
         if (loc == 0) continue;
-        EXPECT_EQ(want.displayed(loc), imageOrders(got, loc)) << "locate " << loc;
-        const auto st = want.state.find(loc);
-        EXPECT_EQ(st == want.state.end() ? 0 : st->second, imageState(got, loc)) << "locate " << loc;
+        EXPECT_EQ(want.displayed(loc), got.displayed(loc)) << "locate " << loc;
+        const auto w = want.state.find(loc);
+        const auto g = got.state.find(loc);
+        EXPECT_EQ(w == want.state.end() ? 0 : w->second, g == got.state.end() ? 0 : g->second)
+            << "locate " << loc;
     }
 }
 
@@ -285,6 +311,127 @@ private:
     RefBooks        view_;
 };
 
+// ── A snapshot client ──────────────────────────────────────────────────────
+
+constexpr int kWaitMs = 10000;
+
+template <typename F>
+bool waitUntil(F done, int timeoutMs = kWaitMs) {
+    const auto by = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (!done()) {
+        if (std::chrono::steady_clock::now() > by) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
+}
+
+// A TCP connection to 127.0.0.1:`port`; `rcvBuf` > 0 shrinks its receive buffer.
+int connectTo(uint16_t port, int rcvBuf = 0) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    const int one = 1;
+#ifdef SO_NOSIGPIPE
+    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+    (void)one;
+    if (rcvBuf > 0) ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof rcvBuf);
+    timeval tv{5, 0};  // a reply that never comes ends the read, not the test
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons(port);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+bool sendLogin(int fd, const std::string& session = "") {
+    uint8_t b[3 + SOUP_SIZE_LOGIN_REQUEST_PAYLOAD];
+    const size_t n = soupWriteLoginRequest(b, "SUB", "PASS", session, 0);
+    return ::send(fd, b, n, MSG_NOSIGNAL) == static_cast<ssize_t>(n);
+}
+
+struct SnapshotReply {
+    uint8_t                  first = 0;      // the first packet's type
+    bool                     ended = false;  // End of Session arrived
+    std::vector<std::string> messages;       // Sequenced Data payloads, in order
+    uint64_t                 endOfSnapshot = 0;
+};
+
+// Read packets until End of Session or the connection ends.
+SnapshotReply readReply(int fd) {
+    SnapshotReply r;
+    SoupBinTcpFramer framer;
+    framer.setOnPacket([&](const SoupPacket& p) {
+        if (r.first == 0) r.first = p.type;
+        if (p.type == SOUP_PT_END_OF_SESSION) r.ended = true;
+        if (p.type == SOUP_PT_SEQUENCED_DATA)
+            r.messages.emplace_back(reinterpret_cast<const char*>(p.payload), p.payloadLen);
+    });
+    std::vector<char> buf(1 << 16);
+    while (!r.ended) {
+        const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
+        if (n <= 0 || !framer.feed(buf.data(), static_cast<size_t>(n))) break;
+    }
+    const std::string& g = r.messages.empty() ? std::string() : r.messages.back();
+    if (g.size() == ITCH_SIZE_END_OF_SNAPSHOT && g[0] == static_cast<char>(ITCH_MT_END_OF_SNAPSHOT) &&
+        g.find_first_not_of("0123456789", 1) == std::string::npos) {
+        r.endOfSnapshot = std::stoull(g.substr(1));
+    }
+    return r;
+}
+
+SnapshotReply takeSnapshot(uint16_t port, const std::string& session = "") {
+    const int fd = connectTo(port);
+    if (fd < 0 || !sendLogin(fd, session)) {
+        if (fd >= 0) ::close(fd);
+        return {};
+    }
+    SnapshotReply r = readReply(fd);
+    ::close(fd);
+    return r;
+}
+
+// The snapshot, then the live stream from the End of Snapshot number on
+// (`stream[i]` is sequence i + 1): what a late joiner holds.
+RefBooks lateJoiner(const SnapshotReply& r, const std::vector<std::string>& stream) {
+    RefBooks b;
+    for (const std::string& m : r.messages)
+        if (m[0] != static_cast<char>(ITCH_MT_END_OF_SNAPSHOT)) b.apply(m);
+    for (uint64_t seq = r.endOfSnapshot; seq <= stream.size(); ++seq) b.apply(stream[seq - 1]);
+    return b;
+}
+
+// 'S' 'O' first, 'G' last, and per locate 'R' then 'H' then its 'A's.
+void expectSnapshotShape(const SnapshotReply& r) {
+    ASSERT_GE(r.messages.size(), 2u);
+    const std::string& first = r.messages.front();
+    ASSERT_EQ(first.size(), ITCH_SIZE_SYSTEM_EVENT);
+    EXPECT_EQ(first[0], static_cast<char>(ITCH_MT_SYSTEM_EVENT));
+    EXPECT_EQ(readU16BE(bytes(first) + 1), 0);
+    EXPECT_EQ(first[11], ITCH_SE_START_OF_MESSAGES);
+    EXPECT_EQ(r.messages.back()[0], static_cast<char>(ITCH_MT_END_OF_SNAPSHOT));
+    uint16_t loc = 0;
+    char last = 'S';
+    for (size_t i = 1; i + 1 < r.messages.size(); ++i) {
+        const std::string& m = r.messages[i];
+        const uint16_t at = readU16BE(bytes(m) + 1);
+        if (m[0] == static_cast<char>(ITCH_MT_STOCK_DIRECTORY)) {
+            EXPECT_GT(at, loc) << "locates ascend";
+            loc = at;
+        } else {
+            EXPECT_EQ(at, loc) << "message " << i << " outside its locate's run";
+            EXPECT_TRUE(m[0] == static_cast<char>(ITCH_MT_TRADING_ACTION) ? last == 'R'
+                                                                          : m[0] == static_cast<char>(ITCH_MT_ADD_ORDER))
+                << "message " << i << " is '" << m[0] << "' after '" << last << "'";
+        }
+        last = m[0];
+    }
+}
+
 }  // namespace
 
 // ── Item 1: the mirror ──────────────────────────────────────────────────────
@@ -334,7 +481,7 @@ TEST(ItchBookMirrorTest, KeepsTimePriorityThroughEveryMessageType) {
     const std::vector<RefOrder> want2 = {{21, 'S', 8, 200}, {20, 'S', 7, 200}};
     EXPECT_EQ(imageOrders(img, 1), want1);
     EXPECT_EQ(imageOrders(img, 2), want2);
-    expectSameBooks(ref, img);
+    expectSameBooks(ref, booksOf(img));
 
     // Start of messages: a new engine life, every locate cleared.
     send(sysEvent(0, ITCH_SE_START_OF_MESSAGES));
@@ -358,7 +505,203 @@ TEST(ItchBookMirrorTest, MatchesAFullStreamSubscriberOnARandomStream) {
         if (i % 2500 == 0) {
             const ItchBookMirror::Image img = mirror.capture();
             ASSERT_EQ(img.nextSeq, seq + 1);
-            expectSameBooks(gen.view(), img);
+            expectSameBooks(gen.view(), booksOf(img));
         }
     }
+}
+
+// What the mirror costs the publishing thread with 10,000 resting orders: per
+// message (apply, lock included) and per snapshot (capture: the copy the
+// publisher can wait behind). Printed, not asserted; Release numbers go in
+// the lane report.
+TEST(ItchBookMirrorTest, CostAtTenThousandOrders) {
+    using Clock = std::chrono::steady_clock;
+    constexpr uint64_t kBook = 10000;
+    constexpr int      kMessages = 200000;
+    ItchBookMirror mirror;
+    uint64_t seq = 0;
+    std::vector<std::string> warm;
+    warm.push_back(sysEvent(0, ITCH_SE_START_OF_MESSAGES));
+    warm.push_back(directory(1));
+    warm.push_back(action(1, ITCH_TRADING_STATE_TRADING));
+    for (uint64_t r = 1; r <= kBook; ++r) warm.push_back(add(1, r, r % 2 ? Side::Buy : Side::Sell, 100, 100 + r % 20));
+    for (const std::string& m : warm) mirror.apply(++seq, bytes(m), m.size());
+
+    // Steady state at 10,000: add the newest, execute part of one, delete the oldest.
+    std::vector<std::string> msgs;
+    msgs.reserve(kMessages);
+    uint64_t oldest = 1;
+    uint64_t newest = kBook;
+    for (int i = 0; msgs.size() < static_cast<size_t>(kMessages); ++i) {
+        ++newest;
+        msgs.push_back(add(1, newest, i % 2 ? Side::Buy : Side::Sell, 100, 100 + newest % 20));
+        msgs.push_back(executed(1, newest - kBook / 2, 1));
+        msgs.push_back(del(1, oldest++));
+    }
+    const auto t0 = Clock::now();
+    for (const std::string& m : msgs) mirror.apply(++seq, bytes(m), m.size());
+    const auto t1 = Clock::now();
+    const double nsPerMessage =
+        std::chrono::duration<double, std::nano>(t1 - t0).count() / static_cast<double>(msgs.size());
+
+    std::vector<double> captureUs;
+    size_t orders = 0;
+    for (int i = 0; i < 51; ++i) {
+        const auto c0 = Clock::now();
+        const ItchBookMirror::Image img = mirror.capture();
+        captureUs.push_back(std::chrono::duration<double, std::micro>(Clock::now() - c0).count());
+        orders = img.locates.at(0).orders.size();
+    }
+    std::sort(captureUs.begin(), captureUs.end());
+    EXPECT_EQ(orders, kBook);
+    std::cout << "[ cost     ] apply " << nsPerMessage << " ns/message; capture of " << orders
+              << " orders: median " << captureUs[25] << " us, max " << captureUs.back() << " us\n";
+    RecordProperty("apply_ns_per_message", std::to_string(nsPerMessage));
+    RecordProperty("capture_us_median", std::to_string(captureUs[25]));
+}
+
+// ── Item 2: the snapshot service ────────────────────────────────────────────
+
+TEST(ItchSnapshotServiceTest, LateJoinerMatchesAFullStreamSubscriber) {
+    ItchBookMirror mirror;
+    ItchSnapshotService service(mirror, "VENUE");
+    ASSERT_TRUE(service.start(0));
+
+    std::vector<std::string> stream;  // stream[i] is sequence i + 1
+    std::atomic<bool> warm{false};
+    std::atomic<bool> snapped{false};
+    std::thread publisher([&] {
+        StreamGen gen(42, 3);
+        auto emit = [&](const std::string& m) {
+            stream.push_back(m);
+            mirror.apply(stream.size(), bytes(m), m.size());
+        };
+        gen.startOfDay(emit);
+        for (int i = 0; i < 5000; ++i) gen.step(emit);  // the book the joiner finds
+        warm.store(true);
+        for (int i = 0; i < 2000000 && !snapped.load(); ++i) gen.step(emit);  // publishing meanwhile
+        for (int i = 0; i < 5000; ++i) gen.step(emit);  // and after
+    });
+    ASSERT_TRUE(waitUntil([&] { return warm.load(); }));
+    const SnapshotReply r = takeSnapshot(service.boundPort());
+    snapped.store(true);
+    publisher.join();
+
+    ASSERT_EQ(r.first, SOUP_PT_LOGIN_ACCEPTED);
+    ASSERT_TRUE(r.ended);
+    expectSnapshotShape(r);
+    // Taken mid-stream: after the warm-up, before the last 5000.
+    EXPECT_GT(r.endOfSnapshot, 5000u);
+    EXPECT_LE(r.endOfSnapshot + 5000, stream.size() + 1);
+    RefBooks full;
+    for (const std::string& m : stream) full.apply(m);
+    expectSameBooks(full, lateJoiner(r, stream));
+    EXPECT_TRUE(waitUntil([&] { return service.snapshotsServed() == 1; }));
+}
+
+// The cut can fall between an execution to zero and its 'D'.
+TEST(ItchSnapshotServiceTest, AnOrderExecutedToZeroIsLeftOutAndItsDeleteIsHarmless) {
+    ItchBookMirror mirror;
+    ItchSnapshotService service(mirror, "VENUE");
+    ASSERT_TRUE(service.start(0));
+    std::vector<std::string> stream;
+    auto emit = [&](const std::string& m) {
+        stream.push_back(m);
+        mirror.apply(stream.size(), bytes(m), m.size());
+    };
+    emit(sysEvent(0, ITCH_SE_START_OF_MESSAGES));
+    emit(directory(1));
+    emit(action(1, ITCH_TRADING_STATE_TRADING));
+    emit(add(1, 1, Side::Buy, 10, 100));
+    emit(add(1, 2, Side::Buy, 5, 100));
+    emit(executed(1, 1, 10));
+    const SnapshotReply r = takeSnapshot(service.boundPort());
+    emit(del(1, 1));
+    emit(add(1, 3, Side::Buy, 7, 100));
+
+    ASSERT_TRUE(r.ended);
+    EXPECT_EQ(r.endOfSnapshot, 7u);
+    ASSERT_EQ(r.messages.size(), 5u);  // S O, R, H, A 2, G
+    EXPECT_EQ(r.messages.back(), "G00000000000000000007");
+    RefBooks full;
+    for (const std::string& m : stream) full.apply(m);
+    const RefBooks late = lateJoiner(r, stream);
+    expectSameBooks(full, late);
+    EXPECT_EQ(late.displayed(1), (std::vector<RefOrder>{{2, 'B', 5, 100}, {3, 'B', 7, 100}}));
+}
+
+TEST(ItchSnapshotServiceTest, AClientThatStopsReadingIsDroppedWhileOthersAreServed) {
+    ItchBookMirror mirror;
+    uint64_t seq = 0;
+    auto emit = [&](const std::string& m) { mirror.apply(++seq, bytes(m), m.size()); };
+    emit(sysEvent(0, ITCH_SE_START_OF_MESSAGES));
+    emit(directory(1));
+    emit(action(1, ITCH_TRADING_STATE_TRADING));
+    constexpr uint64_t kOrders = 50000;  // ~2 MB of snapshot: far more than the socket buffers
+    for (uint64_t i = 1; i <= kOrders; ++i) emit(add(1, i, Side::Buy, 10, 100 + i % 7));
+    ItchSnapshotService service(mirror, "VENUE");
+    ItchSnapshotLimits limits;
+    limits.sendTimeoutMs = 3000;
+    service.setLimits(limits);
+    ASSERT_TRUE(service.start(0));
+
+    // Logs in, reads the Login Accepted, then never reads again.
+    const int stalled = connectTo(service.boundPort(), 4096);
+    ASSERT_GE(stalled, 0);
+    ASSERT_TRUE(sendLogin(stalled));
+    uint8_t accepted[3 + SOUP_SIZE_LOGIN_ACCEPTED_PAYLOAD];
+    ASSERT_EQ(::recv(stalled, accepted, sizeof accepted, MSG_WAITALL), static_cast<ssize_t>(sizeof accepted));
+    EXPECT_EQ(accepted[2], SOUP_PT_LOGIN_ACCEPTED);
+
+    // Meanwhile another subscriber gets the whole book and the publisher goes on.
+    const SnapshotReply r = takeSnapshot(service.boundPort());
+    ASSERT_TRUE(r.ended);
+    EXPECT_EQ(r.messages.size(), kOrders + 4);
+    for (uint64_t i = 1; i <= 1000; ++i) emit(del(1, i));
+    EXPECT_EQ(mirror.nextSequence(), seq + 1);
+    EXPECT_EQ(service.clientsDropped(), 0u) << "the stalled client is still within its send time";
+
+    EXPECT_TRUE(waitUntil([&] { return service.clientsDropped() == 1; }));
+    EXPECT_TRUE(waitUntil([&] { return service.snapshotsServed() == 1; }));
+    ::close(stalled);
+}
+
+TEST(ItchSnapshotServiceTest, BoundsClientsPeerConnectRateAndLoginTime) {
+    ItchBookMirror mirror;
+    ItchSnapshotService service(mirror, "VENUE");
+    ItchSnapshotLimits limits;
+    limits.maxClients     = 2;
+    limits.connectsPerSec = 1;
+    limits.connectBurst   = 3;
+    limits.loginTimeoutMs = 300;
+    service.setLimits(limits);
+    ASSERT_TRUE(service.start(0));
+    const uint16_t port = service.boundPort();
+
+    const int a = connectTo(port);  // neither logs in
+    const int b = connectTo(port);
+    ASSERT_TRUE(waitUntil([&] { return service.activeConnections() == 2; }));
+    const int c = connectTo(port);  // over maxClients: closed at once
+    ASSERT_TRUE(waitUntil([&] { return service.connectionsRejected() == 1; }));
+    const int d = connectTo(port);  // the peer's fourth connect in its burst of 3: closed at once
+    ASSERT_TRUE(waitUntil([&] { return service.connectionsThrottled() == 1; }));
+    char byte;
+    EXPECT_EQ(::recv(c, &byte, 1, 0), 0);
+    EXPECT_EQ(::recv(d, &byte, 1, 0), 0);
+
+    // No Login Request within loginTimeoutMs: dropped, the slots come back.
+    EXPECT_TRUE(waitUntil([&] { return service.clientsDropped() == 2; }));
+    EXPECT_TRUE(waitUntil([&] { return service.activeConnections() == 0; }));
+    EXPECT_EQ(::recv(a, &byte, 1, 0), 0);
+    for (const int fd : {a, b, c, d}) ::close(fd);
+}
+
+TEST(ItchSnapshotServiceTest, RefusesAnotherSession) {
+    ItchBookMirror mirror;
+    ItchSnapshotService service(mirror, "VENUE");
+    ASSERT_TRUE(service.start(0));
+    const SnapshotReply r = takeSnapshot(service.boundPort(), "OTHER");
+    EXPECT_EQ(r.first, SOUP_PT_LOGIN_REJECTED);
+    EXPECT_TRUE(r.messages.empty());
+    EXPECT_EQ(service.snapshotsServed(), 0u);
 }

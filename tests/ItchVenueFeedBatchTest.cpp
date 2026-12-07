@@ -25,6 +25,7 @@
 #include "TempPath.h"
 #include "WireBytes.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>

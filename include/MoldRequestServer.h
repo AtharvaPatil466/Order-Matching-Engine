@@ -147,8 +147,11 @@ private:
             return;
         }
         requestsServed_.fetch_add(1, std::memory_order_relaxed);
+        // A cap of 0 answers one message: replayRange reads a count of 0 as
+        // "to the end of the journal", which would unbound the amplifier.
+        const uint16_t cap   = limits_.maxReplay ? limits_.maxReplay : uint16_t{1};
         const uint16_t count = readU16BE(p + 18);
-        answer(from, readU64BE(p + 10), count < limits_.maxReplay ? count : limits_.maxReplay);
+        answer(from, readU64BE(p + 10), count < cap ? count : cap);
     }
 
     bool allow(uint32_t source) {

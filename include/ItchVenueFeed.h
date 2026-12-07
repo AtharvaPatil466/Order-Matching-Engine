@@ -57,6 +57,14 @@
 // (MoldRequestServer.h) on the same journal, on moldRequestBind:moldRequestPort
 // (loopback and an ephemeral port by default): an off-the-shelf client sends
 // it a 20-byte request over UDP and gets ordinary downstream packets back.
+//
+// Datagrams (Rules 13.9, 13.10): messages share the open datagram, which goes
+// out when the next message would not fit the MTU, at tick(), with a system
+// event, at the start of day's end and at stop(). A message is journaled when
+// it is numbered, so a re-request can return it before its live datagram
+// leaves (the subscriber drops the later copy as a duplicate). tick() also
+// sends a heartbeat after heartbeatIntervalNs with nothing sent, and stop()
+// ends with End of Session.
 
 #include "EventListener.h"
 #include "ItchBookMirror.h"

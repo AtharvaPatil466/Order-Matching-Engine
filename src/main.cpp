@@ -100,21 +100,6 @@ bool loadParticipantAuth(const std::string& credPath, bool authDisabled, Partici
     return false;
 }
 
-// Publishes each book's updates. They reach it from the order port's event
-// thread, once the journal entry behind them is durable (DA-4): the gateway's
-// execution reports carry it as each book's downstream listener. Nothing here
-// reads a book (LF-2, MD-11). The lock keeps the ring single-writer whatever
-// thread calls.
-struct MarketDataListener : EventListener {
-    explicit MarketDataListener(MarketDataPublisher& p) : pub(p) {}
-    void onMarketData(const MarketDataUpdate& u) override {
-        const std::lock_guard<std::mutex> lock(mu);
-        pub.publishUpdate(u);
-    }
-    MarketDataPublisher& pub;
-    std::mutex mu;
-};
-
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -384,8 +369,12 @@ int main(int argc, char* argv[]) {
     // ── Engine ────────────────────────────────────────────────────────
     // The feeds outlive the engine and the gateway, whose event thread calls
     // them through each book's multiplexer.
+    // Each book's updates reach /orderbook_md from the order port's event
+    // thread, once the journal entry behind them is durable (DA-4): the
+    // gateway's execution reports carry them as each book's downstream
+    // listener. Nothing here reads a book (LF-2, MD-11).
     MarketDataPublisher mdPub("orderbook_md");
-    MarketDataListener mdListener(mdPub);
+    std::vector<std::unique_ptr<MarketDataPublisher::MdListener>> mdListeners;
     std::unique_ptr<ItchVenueFeed> itchFeed;
     std::vector<MultiplexListener> bookFeeds(numSymbols);
     MatchingEngine engine;
@@ -604,7 +593,10 @@ int main(int argc, char* argv[]) {
         itchFeed->releasePublishThread();
     }
     for (size_t s = 0; s < numSymbols; ++s) {
-        if (shmFeed) bookFeeds[s].add(&mdListener);
+        if (shmFeed) {
+            mdListeners.push_back(mdPub.createListener(static_cast<SymbolId>(s)));
+            bookFeeds[s].add(mdListeners.back().get());
+        }
         if (itchFeed) bookFeeds[s].add(&itchFeed->listener(static_cast<SymbolId>(s)));
         if (shmFeed || itchFeed)
             engine.getOrderBook(static_cast<SymbolId>(s))->setEventListener(&bookFeeds[s]);

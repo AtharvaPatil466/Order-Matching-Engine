@@ -6,9 +6,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <cstddef>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <type_traits>
 
 // POSIX shared memory
@@ -177,13 +180,16 @@ public:
         shm_unlink(shmName_.c_str());
     }
 
-    // Publish an incremental market data update. Single writer: see nextSeq_.
-    void publishUpdate(const MarketDataUpdate& update) {
+    // Publish an incremental market data update for `symbol`'s book (the
+    // entry's symbolId; MarketDataUpdate itself names no book). Single writer:
+    // see nextSeq_.
+    void publishUpdate(const MarketDataUpdate& update, SymbolId symbol = 0) {
         if (!running_.load(std::memory_order_relaxed)) return;
 
         ShmEntry entry{};
         entry.type = ShmEntry::Type::IncrementalUpdate;
         entry.update = update;
+        entry.symbolId = symbol;
         commit(entry);
     }
 
@@ -211,17 +217,61 @@ public:
         commit(entry);
     }
 
-    // Hook into OrderBook via EventListener interface
+    // Republish one book from a snapshot of its displayed orders, after the
+    // gateway lost some of its updates (TcpGateway delivers it in order, built
+    // from durable state only): a Snapshot entry with the best MAX_DEPTH levels
+    // a side, which a reader takes as the symbol's whole book, then an Add
+    // entry for every deeper level. Neither carries a last trade or a book
+    // sequence number (both 0): the event has none.
+    void publishBook(const BookSnapshotEvent& snap) {
+        if (!running_.load(std::memory_order_relaxed)) return;
+        std::map<Price, PriceLevel, std::greater<>> bids;
+        std::map<Price, PriceLevel> asks;
+        for (const BookSnapshotEvent::Entry& o : snap.orders) {
+            PriceLevel& l = o.side == Side::Buy ? bids[o.price] : asks[o.price];
+            l.price = o.price;
+            l.totalQuantity += o.displayed;
+            ++l.orderCount;
+        }
+        ShmEntry entry{};
+        entry.type = ShmEntry::Type::Snapshot;
+        entry.symbolId = snap.symbolId;
+        entry.timestamp = snap.timestamp;
+        for (const auto& [px, level] : bids) {
+            if (entry.bidCount == ShmEntry::MAX_DEPTH) break;
+            entry.bidLevels[entry.bidCount++] = level;
+        }
+        for (const auto& [px, level] : asks) {
+            if (entry.askCount == ShmEntry::MAX_DEPTH) break;
+            entry.askLevels[entry.askCount++] = level;
+        }
+        commit(entry);
+        publishDeeper(bids, Side::Buy, snap);
+        publishDeeper(asks, Side::Sell, snap);
+    }
+
+    // Hook into OrderBook via EventListener interface: one per book, so every
+    // entry names its symbol. The listeners of one publisher share its lock,
+    // which keeps the ring single-writer whatever thread calls.
     struct MdListener : EventListener {
         MarketDataPublisher* pub;
-        explicit MdListener(MarketDataPublisher* p) : pub(p) {}
-        void onMarketData(const MarketDataUpdate& u) override { pub->publishUpdate(u); }
+        SymbolId symbol;
+        MdListener(MarketDataPublisher* p, SymbolId s) : pub(p), symbol(s) {}
+        void onMarketData(const MarketDataUpdate& u) override {
+            const std::lock_guard<std::mutex> lock(pub->listenerMu_);
+            pub->publishUpdate(u, symbol);
+        }
+        void onBookSnapshot(const BookSnapshotEvent& s) override {
+            const std::lock_guard<std::mutex> lock(pub->listenerMu_);
+            pub->publishBook(s);
+        }
     };
 
-    // Create and return a listener that publishes market data to shared memory.
-    // Caller must keep the returned listener alive and pass it to OrderBook::setEventListener().
-    std::unique_ptr<MdListener> createListener() {
-        return std::make_unique<MdListener>(this);
+    // Create and return a listener that publishes `symbol`'s market data to
+    // shared memory. Caller must keep the returned listener alive and pass it
+    // to that symbol's OrderBook::setEventListener().
+    std::unique_ptr<MdListener> createListener(SymbolId symbol) {
+        return std::make_unique<MdListener>(this, symbol);
     }
 
     uint64_t getSequence() const {
@@ -233,6 +283,21 @@ public:
     bool isRunning() const { return running_; }
 
 private:
+    // publishBook's levels past the Snapshot entry's MAX_DEPTH, as Adds.
+    template <typename Levels>
+    void publishDeeper(const Levels& levels, Side side, const BookSnapshotEvent& snap) {
+        size_t rank = 0;
+        for (const auto& [px, level] : levels) {
+            if (rank++ < ShmEntry::MAX_DEPTH) continue;
+            MarketDataUpdate u{};
+            u.action = MarketDataUpdate::Action::Add;
+            u.side = side;
+            u.level = level;
+            u.timestamp = snap.timestamp;
+            publishUpdate(u, snap.symbolId);
+        }
+    }
+
     // Seqlock write of the next entry (see the layout comment).
     void commit(const ShmEntry& entry) {
         auto* header = getHeader();
@@ -301,6 +366,7 @@ private:
     // Atomic so isRunning()/getSequence() may be asked from any thread. It does
     // not make stop() safe against a concurrent publish: stop the writer first.
     std::atomic<bool> running_{false};
+    std::mutex listenerMu_;  // MdListener's: one writer at a time
 };
 
 // What MarketDataSubscriber::poll found. `out` is written only for Entry.

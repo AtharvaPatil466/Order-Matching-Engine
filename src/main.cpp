@@ -567,6 +567,9 @@ int main(int argc, char* argv[]) {
     // the workers, so before they start.
     TcpGateway gateway(engine);
     gateway.enableExecutionReports();
+    // The ITCH feed fills datagrams; each pass of the event loop sends what it
+    // holds (ItchVenueFeed::tick), so no message waits longer than one pass.
+    if (ItchVenueFeed* f = itchFeed.get()) gateway.setTickHandler([f] { f->tick(); });
 
     std::cout << "[Engine] Starting async mode with " << numThreads << " worker threads...\n";
     engine.setWorkerCores(workerCores);

@@ -225,6 +225,7 @@ void test_OneSequenceForEveryBook() {
         CHECK(engine.submitOrder(0, 100, 1, Side::Buy,  1000, 10, OrderType::Limit).isAccepted());
         CHECK(engine.submitOrder(2, 200, 1, Side::Sell, 2000,  5, OrderType::Limit).isAccepted());
         CHECK(engine.submitOrder(0, 101, 2, Side::Sell, 1000,  4, OrderType::Limit).isAccepted());
+        feed.tick();   // what the gateway's event loop does after every pass
 
         CHECK(waitFor([&] { return rx.size() == 9; }));
         CHECK(sub.mold().gapsObserved() == 0);
@@ -243,7 +244,8 @@ void test_OneSequenceForEveryBook() {
         CHECK(m[8][0] == ITCH_MT_ORDER_EXECUTED && locate(m[8]) == 1 && ref(m[8]) == 100);
 
         CHECK(feed.messagesSent() == 9);
-        CHECK(feed.datagramsSent() == 9);   // one message per datagram
+        // 'S' 'O' alone, the rest of the start of day, the three events at the tick.
+        CHECK(feed.datagramsSent() == 3);
         CHECK(feed.nextSequence() == 10);
         CHECK(feed.resyncs() == 0);
 
@@ -280,6 +282,7 @@ void test_PublishThreadHandOff() {
 
         std::thread publisher([&] {
             engine.submitOrder(3, 300, 1, Side::Buy, 500, 7, OrderType::Limit);
+            feed.tick();
         });
         publisher.join();
 
@@ -514,11 +517,13 @@ void test_MissedRangeComesBackOverSoupBin() {
         for (OrderId id = 1; id <= 3; ++id) {        // 4..6
             CHECK(engine.submitOrder(1, id, 1, Side::Buy, 100 + static_cast<Price>(id), 1,
                                      OrderType::Limit).isAccepted());
+            feed.tick();                             // a datagram each
         }
         book->setEventListener(nullptr);
 
+        // 'S' 'O'; 'R' 'H'; then 4, 5 and 6 one per datagram.
         std::vector<std::vector<uint8_t>> packets;
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 5; ++i) {
             packets.push_back(udp.recv());
             CHECK(packets.back().size() > MOLD_HEADER_BYTES + 2);
         }
@@ -527,7 +532,7 @@ void test_MissedRangeComesBackOverSoupBin() {
         sub.setExpectedSession("VENUE");
         uint64_t gapFrom = 0, gapTo = 0;
         sub.setOnGapDetected([&](uint64_t from, uint64_t to) { gapFrom = from; gapTo = to; });
-        for (int i : {0, 1, 2, 5}) CHECK(sub.feedPacket(packets[i].data(), packets[i].size()));
+        for (int i : {0, 1, 4}) CHECK(sub.feedPacket(packets[i].data(), packets[i].size()));
         CHECK(gapFrom == 4 && gapTo == 6);
         CHECK(sub.nextExpectedSequence() == 4);
 
@@ -547,7 +552,7 @@ void test_MissedRangeComesBackOverSoupBin() {
             const std::vector<uint8_t> got = soup.recvPacket();
             CHECK(!got.empty() && got[0] == SOUP_PT_SEQUENCED_DATA);
             const std::vector<uint8_t> message(got.begin() + 1, got.end());
-            const std::vector<uint8_t>& missed = packets[seq - 1];
+            const std::vector<uint8_t>& missed = packets[seq - 2];
             CHECK((message == std::vector<uint8_t>(missed.begin() + MOLD_HEADER_BYTES + 2, missed.end())));
             // Applied as the subscriber would: back through its sequencer.
             // Fixed-size header first, message appended: sizing the vector by

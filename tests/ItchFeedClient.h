@@ -89,8 +89,8 @@ public:
         retransmitPort_ = port;
     }
 
-    // Live datagrams whose first sequence is in `seqs` are discarded on
-    // arrival, as if the network lost them.
+    // Live datagrams carrying any sequence in `seqs` are discarded on arrival,
+    // as if the network lost them.
     void dropSequences(std::set<uint64_t> seqs) {
         const std::lock_guard<std::mutex> lock(mu_);
         drop_ = std::move(seqs);
@@ -223,7 +223,8 @@ private:
         } else if (h.messageCount != MOLD_END_OF_SESSION) {
             arrivals_.push_back(h.sequenceNumber);
             highest_ = std::max(highest_, h.sequenceNumber + h.messageCount - 1);
-            if (drop_.count(h.sequenceNumber)) {
+            const auto hit = drop_.lower_bound(h.sequenceNumber);
+            if (hit != drop_.end() && *hit < h.sequenceNumber + h.messageCount) {
                 ++dropped_;
                 return;
             }

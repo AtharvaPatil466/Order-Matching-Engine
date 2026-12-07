@@ -136,6 +136,8 @@ public:
     uint64_t nextSequence() const {
         return mold_ ? mold_->nextSequence() : resumeSeq_;
     }
+    // Messages in the open datagram: numbered from nextSequence(), not yet sent.
+    size_t pendingCount() const { return mold_ ? mold_->pendingCount() : 0; }
     uint64_t datagramsSent() const { return datagramsSent_.load(std::memory_order_relaxed); }
     // sendto() refusals (EMSGSIZE, ENOBUFS, unreachable...). The sequence the
     // datagram carried is still consumed, so subscribers see a gap and recover

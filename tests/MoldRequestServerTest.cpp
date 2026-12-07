@@ -162,11 +162,11 @@ void test_DroppedDatagramsComeBackOverMoldUdp() {
             const SymbolId sym = static_cast<SymbolId>(id % 2);
             const Side side = id % 3 == 0 ? Side::Sell : Side::Buy;
             CHECK(engine.submitOrder(sym, id, static_cast<ParticipantId>(id), side, 100, 5, OrderType::Limit).isAccepted());
+            if (id % 5 == 0) feed.tick();        // a datagram per few events
         }
         engine.getOrderBook(0)->setEventListener(nullptr);
         engine.getOrderBook(1)->setEventListener(nullptr);
         const uint64_t last = feed.nextSequence() - 1;
-        std::cout << "[" << last << " messages, " << feed.datagramsSent() << " datagrams] ";
         CHECK(last > 40);
 
         // Lose every third datagram, but not the last: a lost last datagram

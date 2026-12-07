@@ -1279,6 +1279,16 @@ enable_assertions(MoldRequestServerTest)
 add_test(NAME MoldRequestServerTest COMMAND MoldRequestServerTest)
 set_tests_properties(MoldRequestServerTest PROPERTIES TIMEOUT 60
                      LABELS "project;protocol;integration;recovery")
+
+# The venue feed fills its datagrams: messages wait for the next tick() or a
+# full datagram, numbered and journaled at publish time; a system event and
+# stop() send what is pending; a halt sends only what the reservation covers.
+add_executable(ItchVenueFeedBatchTest ItchVenueFeedBatchTest.cpp)
+target_link_libraries(ItchVenueFeedBatchTest PRIVATE OrderMatcher)
+enable_assertions(ItchVenueFeedBatchTest)
+add_test(NAME ItchVenueFeedBatchTest COMMAND ItchVenueFeedBatchTest)
+set_tests_properties(ItchVenueFeedBatchTest PROPERTIES TIMEOUT 120
+                     LABELS "project;protocol;integration;recovery")
 # P3-1: ITCH publication decoupled from the matching thread (async ring +
 # dedicated publisher thread; matching thread only does a non-blocking push)
 add_executable(ItchPublisherAsyncTest ItchPublisherAsyncTest.cpp)

@@ -316,13 +316,14 @@ TEST(OrderEngineItchFeed, TheRebuiltBookEqualsTheAdminViewForEverySymbol) {
     EXPECT_EQ(client.error(), "");
 
     // /metrics carries the feed's counters and what the order port lost on
-    // the way to it. A first boot numbers from 1, one message per datagram.
+    // the way to it. A first boot numbers from 1. (How many messages share a
+    // datagram is ItchVenueFeedBatchTest's to pin.)
     const uint16_t admin = e.ports.admin;
     EXPECT_TRUE(ItchFeedClient::waitUntil([&] {
         return metric(admin, "itchMessagesSent") ==
                static_cast<long long>(client.nextExpected() - 1);
     }, kWaitMs)) << gwtest::httpGet(admin, "/metrics");
-    EXPECT_EQ(metric(admin, "itchDatagramsSent"), metric(admin, "itchMessagesSent"));
+    EXPECT_GT(metric(admin, "itchDatagramsSent"), 0);
     EXPECT_EQ(metric(admin, "itchHalted"), 0);
     EXPECT_EQ(metric(admin, "itchResyncs"), 0);
     EXPECT_GE(metric(admin, "itchSeqPersists"), 1);
@@ -395,7 +396,7 @@ TEST(OrderEngineItchFeed, LostDatagramsAreRecoveredFromTheRetransmissionService)
     for (SymbolId s = 0; s < kSymbols; ++s) tradeEverything(t, s);
 
     EXPECT_EQ(converge(client, e.ports.admin), "");
-    EXPECT_EQ(client.dropped(), 5u);
+    EXPECT_GE(client.dropped(), 1u);   // the datagrams carrying those numbers
     EXPECT_GE(client.recoveredMessages(), 5u);
     EXPECT_EQ(client.error(), "");
     EXPECT_TRUE(e.stop());

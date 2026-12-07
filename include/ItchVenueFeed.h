@@ -225,25 +225,38 @@ public:
                                    o.price, o.displayed, s.timestamp, 0});
             }
         }
+        udp_.flush();   // the start of day is on the wire before anything else runs
         return true;
     }
 
-    // A venue-wide 'S' (stock locate 0).
+    // A venue-wide 'S' (stock locate 0), sent at once with whatever was
+    // pending before it.
     void publishSystemEvent(char code) {
         uint8_t buf[ITCH_SIZE_SYSTEM_EVENT];
         publishFrame({reinterpret_cast<const char*>(buf),
                       encodeSystemEvent(buf, 0, tracking_++, itchTimeOfDayNs(), code)});
+        if (started_) udp_.flush();
+    }
+
+    // Sends the open datagram, so no message waits longer than one call. The
+    // binary calls it once per pass of the gateway's event loop (at least
+    // every 10 ms), on the publishing thread.
+    void tick() {
+        if (started_) udp_.flush();
     }
 
     // The publishing thread gives the feed up; the next publish, on whichever
     // thread, claims it. See the header comment.
     void releasePublishThread() { udp_.releasePublishThread(); }
 
+    // Sends what is pending. Call it once the publishing thread has stopped
+    // publishing: stop() takes the publisher over (releasePublishThread).
     void stop() {
         if (!started_) return;
         snapshot_.reset();
         retransmit_.reset();
         moldRequest_.reset();
+        udp_.releasePublishThread();
         udp_.stop();
         started_ = false;
         // The exact next number, so an orderly restart leaves no gap. A halted
@@ -256,6 +269,8 @@ public:
         journal_.closeStore();   // after the last message stop() publishes
     }
 
+    // Messages numbered and journaled; the last few may still be in the open
+    // datagram until the next tick().
     uint64_t messagesSent()  const { return messagesSent_.load(std::memory_order_relaxed); }
     uint64_t datagramsSent() const { return udp_.datagramsSent(); }
     uint64_t resyncs() const {
@@ -263,7 +278,9 @@ public:
         for (const auto& [symbol, pub] : books_) n += pub->resyncsEmitted();
         return n;
     }
-    uint64_t nextSequence() const { return udp_.nextSequence(); }
+    // The number the next message will carry. Messages below it may still be
+    // in the open datagram (pending) until the next tick().
+    uint64_t nextSequence() const { return udp_.nextSequence() + udp_.pendingCount(); }
     MoldPacketJournal& journal() { return journal_; }
     // The re-request service's bound port; 0 when it is not running.
     uint16_t retransmitPort() const { return retransmit_ ? retransmit_->boundPort() : 0; }
@@ -342,24 +359,26 @@ private:
         return true;
     }
 
-    // The flush policy, in one place: every ITCH message is its own MoldUDP64
-    // packet, journaled under its sequence number for re-requests, and sent
-    // only under a durable reservation.
-    // ponytail: one message per datagram; batch here when the packet rate
-    // matters.
+    // The flush policy, in one place. Each ITCH message is numbered and
+    // journaled under that number when it is published, only under a durable
+    // reservation, and joins the open datagram, which goes out when the next
+    // message would not fit within the MTU, at the next tick(), with a system
+    // event, at the start of day's end or at stop(). A reservation that cannot
+    // be made durable sends the open datagram (every number in it is covered)
+    // and halts before the number it could not cover.
     void publishFrame(std::string_view frame) {
         if (!started_ || halted()) return;
-        const uint64_t seq = udp_.nextSequence();
+        const uint64_t seq = nextSequence();
         if (!cfg_.seqFile.empty() && seq >= reserved_ && !reserveFrom(seq, haltReason_)) {
+            udp_.flush();
             halted_.store(true, std::memory_order_relaxed);
             obSink().log(obEvent("itch_feed_halted", LogSeverity::Error).kv("reason", haltReason_));
             return;
         }
         const auto len = static_cast<uint16_t>(frame.size());
-        udp_.publish(frame.data(), len);
+        udp_.publish(frame.data(), len);   // sends the open datagram first if this would not fit
         journal_.record(seq, frame.data(), len);
         if (cfg_.snapshot) mirror_.apply(seq, reinterpret_cast<const uint8_t*>(frame.data()), len);
-        udp_.flush();
         messagesSent_.fetch_add(1, std::memory_order_relaxed);
     }
 

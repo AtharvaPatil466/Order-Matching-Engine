@@ -1269,6 +1269,7 @@ target_link_libraries(MoldStoreTest PRIVATE OrderMatcher)
 enable_assertions(MoldStoreTest)
 add_test(NAME MoldStoreTest COMMAND MoldStoreTest)
 set_tests_properties(MoldStoreTest PROPERTIES TIMEOUT 60
+                     LABELS "project;protocol;integration;recovery")
 
 # The standard MoldUDP64 re-request over UDP: a 20-byte request, downstream
 # packets back from the feed's journal; malformed requests ignored, the answer

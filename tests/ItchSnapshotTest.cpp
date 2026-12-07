@@ -410,6 +410,7 @@ TEST(ItchVenueFeedSnapshotTest, ALateJoinerHoldsWhatTheEngineAndAFullStreamSubsc
     for (const std::string& m : all) full.apply(m);
     const RefBooks late = lateJoiner(r, all);
     expectSameBooks(full, late);
+    feed.tick();  // send the open datagram, as the binary's event loop does every pass
     ASSERT_TRUE(ItchFeedClient::waitUntil([&] { return client.nextExpected() == feed.nextSequence(); }, kWaitMs));
     EXPECT_EQ(client.error(), "");
     for (const SymbolId sym : {SymbolId{0}, SymbolId{2}}) {

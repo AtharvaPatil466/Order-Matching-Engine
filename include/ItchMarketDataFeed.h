@@ -127,6 +127,8 @@ public:
     }
     // The cross's one 'Q' (MD-6).
     void onUncross(const UncrossReport& r) override { itch_.onUncross(r); }
+    void onTradingState(const TradingStateUpdate& u) override { itch_.onTradingState(u); }
+    void onBookSnapshot(const BookSnapshotEvent& s) override { itch_.onBookSnapshot(s); }
 
 private:
     void dispatchFrame(std::string_view bytes) {

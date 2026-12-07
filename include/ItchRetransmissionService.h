@@ -18,8 +18,12 @@
 // header. Documented inline so consumers know what to expect.
 //
 // Response: the service streams each found message back as a
-// SoupBinTCP SequencedData packet, then leaves the connection open
-// for follow-up re-requests until the subscriber disconnects.
+// SoupBinTCP SequencedData packet, in sequence order, then leaves the
+// connection open for follow-up re-requests until the subscriber
+// disconnects. If the range starts below what the journal holds (or the
+// journal is empty), the numbers below it are gone for good: after the
+// messages it does hold, the service sends EndOfSession ('Z') and closes.
+// A range wholly above the journal (not yet published) gets nothing.
 //
 // Composition: a TCP server (acceptor + per-connection thread). Each connection runs a SoupBinTcpSession;
 // the session's app-payload callback parses the re-request and
@@ -115,6 +119,11 @@ public:
 
     void setLoginValidator(LoginValidator v) { loginValidator_ = std::move(v); }
 
+    // The IPv4 address start() listens on. Loopback by default: it bound every
+    // interface (INADDR_ANY), so a host's re-request port was open to any
+    // network it sat on. Set the venue's recovery interface before start().
+    void setBindAddress(std::string ip) { bindIp_ = std::move(ip); }
+
     bool start(uint16_t port = 0, int backlog = 16) {
         if (running_.load()) return false;
 
@@ -125,9 +134,9 @@ public:
 
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
         addr.sin_port = htons(port);
-        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        if (::inet_pton(AF_INET, bindIp_.c_str(), &addr.sin_addr) != 1 ||
+            ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
             ::close(fd); return false;
         }
         if (::listen(fd, backlog) < 0) {
@@ -304,28 +313,6 @@ private:
 
                 auto s = soupWeak.lock();
                 if (!s) return;
-                // Aged-out range. replayRange() returns how many it delivered
-                // and the service discarded it, so a subscriber asking for a
-                // range whose start had already been evicted got a SHORT
-                // stream it could not tell apart from a complete one — it
-                // believed it had filled a gap that is in fact gone forever,
-                // and carried on with a hole in its book.
-                //
-                // Under-delivery at the TOP of the range is benign (those
-                // sequences simply have not been published yet, and a later
-                // re-request gets them). Under-delivery at the FRONT is not
-                // recoverable by asking again, so say so: EndOfSession is the
-                // protocol's "re-establish and re-sync", which is the only
-                // honest answer. Silence would be a lie.
-                if (journalPtr->size() > 0 &&
-                    req.startSeq < journalPtr->lowestSeq()) {
-                    ++*agedOutCtr;
-                    obSink().log(obEvent("itch_retransmit_aged_out", LogSeverity::Warn)
-                                     .kv("requested_start", (long long)req.startSeq)
-                                     .kv("oldest_retained", (long long)journalPtr->lowestSeq()));
-                    s->endSession();
-                    return;
-                }
                 // Bound the per-request work: clamp count==0 ("to end of
                 // journal") and any count above the cap down to
                 // ITCH_RETRANSMIT_MAX_REPLAY, so one slow subscriber can't
@@ -336,14 +323,41 @@ private:
                 if (replayCount == 0 || replayCount > ITCH_RETRANSMIT_MAX_REPLAY) {
                     replayCount = ITCH_RETRANSMIT_MAX_REPLAY;
                 }
-                // Count, then send: a client that has the last frame must
-                // already see it counted (GTS-2 — the reverse order made
-                // tests that read the counter on receipt flaky under TSan).
+                // Send what the journal holds of the range. Count, then send:
+                // a client that has the last frame must already see it
+                // counted (GTS-2 — the reverse order made tests that read the
+                // counter on receipt flaky under TSan).
+                bool     delivered = false;
+                uint64_t firstSeq  = 0;
                 journalPtr->replayRange(req.startSeq, replayCount,
-                    [&s, messagesCtr](uint64_t /*seq*/, const uint8_t* data, size_t len) {
+                    [&](uint64_t seq, const uint8_t* data, size_t len) {
+                        if (!delivered) firstSeq = seq;
+                        delivered = true;
                         ++*messagesCtr;
                         s->sendSequenced(data, len);
                     });
+                // Unavailable range. A range that starts below what the
+                // journal holds — evicted, or never in it (numbers from before
+                // a restart, or skipped by the feed's sequence reservation) —
+                // can never be served, and a short stream alone is
+                // indistinguishable from a complete one: the subscriber would
+                // believe it filled a gap that is gone. So after what the
+                // journal does hold, EndOfSession: the protocol's "re-establish
+                // and re-sync". (An empty journal holds nothing a subscriber
+                // can have seen a gap in, so it is unavailable too; it used to
+                // answer with silence.) A range wholly above the journal is
+                // not yet published, and gets nothing: the live feed carries it.
+                const bool unavailable = delivered
+                    ? firstSeq > req.startSeq
+                    : journalPtr->size() == 0 || req.startSeq < journalPtr->lowestSeq();
+                if (unavailable) {
+                    ++*agedOutCtr;
+                    obSink().log(obEvent("itch_retransmit_aged_out", LogSeverity::Warn)
+                                     .kv("requested_start", (long long)req.startSeq)
+                                     .kv("oldest_retained", (long long)journalPtr->lowestSeq()));
+                    s->endSession();
+                    return;
+                }
                 // No terminator: the connection stays open so the
                 // subscriber can issue further re-requests, and closes
                 // when the peer disconnects (poll loop below exits).
@@ -382,6 +396,7 @@ private:
     MoldPacketJournal&       journal_;
     std::string              serverSession_;
     LoginValidator           loginValidator_;
+    std::string              bindIp_{"127.0.0.1"};
 
     std::atomic<bool>        running_{false};
     // ponytail: atomic — stop() writes -1 while acceptorLoop() reads it on

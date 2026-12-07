@@ -2240,8 +2240,13 @@ bool OrderBook::setTradingStateLocked(TradingState s, uint32_t tradingDate) {
                      .kv("from", tradingStateName(tradingState_))
                      .kv("to",   tradingStateName(s)));
     obSink().log(logTradingStateChange(symbolId_, tradingStateName(tradingState_), tradingStateName(s)));
+    const TradingState from = tradingState_;
     tradingState_ = s;
     publishedState_.store(s, std::memory_order_release);
+    // The feed's 'H': after the flip and the cross it ends, before what the new
+    // state does (on-close release, the PostClose cancels, the elections, which
+    // may trip the breaker again and report that change after this one).
+    if (!replayMode_) listener_->onTradingState(TradingStateUpdate{symbolId_, from, s, nowNs()});
     if (s == TradingState::VolatilityAuction) volatilityClockStarted_ = false;  // a new dwell
     if (s == TradingState::AuctionClose) {
         releaseOnCloseOrders();
@@ -3774,6 +3779,17 @@ bool OrderBook::resumeVolatilityAuction() {
     // The reopening cross, the re-anchor and the flip, under one lock (H4).
     setTradingStateLocked(TradingState::Continuous);
     return true;
+}
+
+BookSnapshotEvent OrderBook::displayedSnapshotLocked() const {
+    BookSnapshotEvent snap;
+    snap.symbolId = symbolId_;
+    snap.state = tradingState_;
+    snap.timestamp = nowNs();
+    forEachDisplayedOrder([&](const Order& o) {
+        snap.orders.push_back({o.id, o.side, o.price, displayQuantity(o)});
+    });
+    return snap;
 }
 
 // ─── Market Data Snapshot ────────────────────────────────────────────────────

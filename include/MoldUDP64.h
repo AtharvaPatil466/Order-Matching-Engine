@@ -210,6 +210,18 @@ public:
         persistHighWater();
     }
 
+    // The explicit rebind assertPublishThread() calls for: the thread that has
+    // been publishing gives the publisher up, and the next sequence-advancing
+    // call claims it. For a setup thread that published (a start of day) before
+    // handing the feed to the thread that publishes from then on. The caller
+    // must stop publishing first, and the hand-off must happen-before the next
+    // publish (a join, a lock, a queue).
+    void releasePublishThread() {
+#ifndef NDEBUG
+        publishThread_ = std::thread::id{};
+#endif
+    }
+
     uint64_t packetsEmitted()       const { return packetsEmitted_; }
     uint64_t heartbeatsEmitted()    const { return heartbeatsEmitted_; }
     uint64_t endOfSessionsEmitted() const { return endOfSessionsEmitted_; }
@@ -235,9 +247,8 @@ private:
     // (ItchPublisher.h:94). A construction-time latch would reject both.
     //
     // A deliberate hand-off — publish on thread A, join A, then publish on B —
-    // also trips this. That is intended: the check cannot tell a join from a
-    // race, and no caller in this codebase does it. If one ever needs to, the
-    // fix is to give the class an explicit rebind, not to delete the check.
+    // also trips this, unless A calls releasePublishThread() first: the check
+    // cannot tell a join from a race, so the hand-off has to be said.
     void assertPublishThread() {
 #ifndef NDEBUG
         const std::thread::id self = std::this_thread::get_id();

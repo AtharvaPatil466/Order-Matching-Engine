@@ -229,9 +229,30 @@ public:
     // them in order. A session that does not read is disconnected when its
     // queued output reaches kMaxWriteBufBytes; a full queue drops and counts.
     // Sync engines are untouched: their own DurabilityGate covers them.
-    void enableExecutionReports();
+    //
+    // A dropped event of a book with a downstream marks that book: at its
+    // worker's next step end that is durable, the gateway cuts the book's
+    // displayed state under its lock (OrderBook::displayedSnapshotLocked) and
+    // queues it, still under that lock, as a BookSnapshotEvent for the
+    // downstream. Every event of the book queued before it happened before the
+    // cut, every one after it after, so the snapshot reaches the feed in order.
+    // If it cannot be queued the book stays marked. A book whose worker runs no
+    // further request waits for its worker's next step end: the expiry sweep's
+    // (startExpiryTimer), which OrderEngine runs. Execution reports lost to a
+    // full queue stay lost.
+    //
+    // `queueSlots`: the report queue's size, a power of two. Smaller than the
+    // default only in tests that need it to overflow.
+    void enableExecutionReports(size_t queueSlots = kReportQueueSlots);
 
     uint64_t reportsDropped() const { return reportsDropped_.load(std::memory_order_relaxed); }
+    // Snapshots queued for a feed that lost events (queued, not necessarily
+    // delivered: a later refused write withholds it like any event).
+    uint64_t snapshotsQueued() const { return snapshotsQueued_.load(std::memory_order_relaxed); }
+    // Books whose feed lost events and has no snapshot queued yet.
+    uint64_t booksAwaitingResync() const {
+        return booksAwaitingResync_.load(std::memory_order_relaxed);
+    }
     uint64_t reportsWithheld() const { return reportsWithheld_.load(std::memory_order_relaxed); }
     uint64_t reportsUndelivered() const {
         return reportsUndelivered_.load(std::memory_order_relaxed);
@@ -264,19 +285,28 @@ private:
 
     // One event a worker produced, or the end of one request (StepEnd).
     struct Report {
-        enum class Kind : uint8_t { Trade, Update, MarketData, BookVisible, Uncross, StepEnd };
+        enum class Kind : uint8_t { Trade, Update, MarketData, BookVisible, Uncross,
+                                    TradingState, Snapshot, StepEnd };
         Kind kind{Kind::StepEnd};
         bool durable{false};           // StepEnd: may this request's events be shown?
         uint32_t worker{0};
         EventListener* downstream{nullptr};
-        std::variant<Trade, OrderUpdate, MarketDataUpdate, BookVisibleUpdate, UncrossReport> event;
+        // ponytail: a snapshot rides the ring by value; its orders stay
+        // allocated in the slot until the ring laps it. Rare, so no pool.
+        std::variant<Trade, OrderUpdate, MarketDataUpdate, BookVisibleUpdate, UncrossReport,
+                     TradingStateUpdate, BookSnapshotEvent> event;
     };
 
     // Installed on each book: hands its events to the gateway's queue.
     struct BookTap : EventListener {
         TcpGateway* gw{nullptr};
         SymbolId symbol{0};
+        OrderBook* book{nullptr};
         EventListener* downstream{nullptr};
+        // An event of this book was dropped: its downstream needs a snapshot.
+        // Set by whoever emitted the event (under the book's lock, or on its
+        // worker), cleared under the lock once the snapshot is queued.
+        std::atomic<bool> resync{false};
         void onTrade(const Trade& t) override { gw->capture(*this, Report::Kind::Trade, t); }
         void onOrderUpdate(const OrderUpdate& u) override {
             gw->capture(*this, Report::Kind::Update, u);
@@ -290,14 +320,20 @@ private:
         void onUncross(const UncrossReport& r) override {
             gw->capture(*this, Report::Kind::Uncross, r);
         }
+        void onTradingState(const TradingStateUpdate& u) override {
+            gw->capture(*this, Report::Kind::TradingState, u);
+        }
     };
 
     // An order's cumulative and leaves, as this thread has seen them.
     struct Leg { Quantity cum{0}; Quantity leaves{0}; };
 
     template <typename E>
-    void capture(const BookTap& tap, Report::Kind kind, const E& e);
+    void capture(BookTap& tap, Report::Kind kind, const E& e);
     void onStepEnd(size_t worker);
+    // Worker thread, at a durable step end: queue a snapshot of each of this
+    // worker's books awaiting one. True if any was queued.
+    bool queueResyncs(size_t worker);
     void pumpReports();
     void deliver(const Report& r);
     void deliverTrade(const Trade& t, OrderId own, Side side);
@@ -382,6 +418,8 @@ private:
     std::atomic<uint64_t> reportsDropped_{0};
     std::atomic<uint64_t> reportsWithheld_{0};
     std::atomic<uint64_t> reportsUndelivered_{0};
+    std::atomic<uint64_t> snapshotsQueued_{0};
+    std::atomic<uint64_t> booksAwaitingResync_{0};
 
 public:
     void setIdleTimeout(std::chrono::seconds timeout) { idleTimeout_ = timeout; }

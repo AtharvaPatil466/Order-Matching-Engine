@@ -3,8 +3,11 @@
 #include "MatchingEngine.h"
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace OrderMatcher {
 
@@ -57,6 +60,14 @@ public:
     // (journal replay, risk-limit load, peer handshake, etc.).
     // /readyz returns 200 when ready, 503 otherwise.
     void setReady(bool r) { ready_.store(r, std::memory_order_release); }
+
+    // One more counter or gauge on /metrics, as "name":value, read on every
+    // request from the admin thread (so `read` must be safe there: an atomic).
+    // For what the engine does not own: the gateway's report queue, the ITCH
+    // feed. Call before start().
+    void addMetric(std::string name, std::function<uint64_t()> read) {
+        extraMetrics_.emplace_back(std::move(name), std::move(read));
+    }
     bool isReady() const { return ready_.load(std::memory_order_acquire); }
 
 private:
@@ -113,6 +124,8 @@ private:
     bool authDisabled_{false};
 
     std::string bindAddress_{"127.0.0.1"};
+
+    std::vector<std::pair<std::string, std::function<uint64_t()>>> extraMetrics_;
 
     // Readiness flag — starts false. Set via setReady(true) once the
     // engine has completed start-up (journal replay, warm-up, etc.).

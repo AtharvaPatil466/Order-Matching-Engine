@@ -444,6 +444,7 @@ std::string AdminServer::generateMetricsResponse() const {
     oss << "\"queueDropped\":" << engine_.getDroppedCount() << ",";
     
     oss << "\"pendingOrders\":" << pending << ",";
+    for (const auto& [name, read] : extraMetrics_) oss << "\"" << name << "\":" << read() << ",";
     oss << "\"e2eLatency\":{";
     oss << "\"count\":" << e2e.getCount() << ",";
     oss << "\"meanNs\":" << static_cast<uint64_t>(e2e.getMean()) << ",";

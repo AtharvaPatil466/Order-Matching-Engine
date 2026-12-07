@@ -830,6 +830,22 @@ enable_assertions(EventOrderTest)
 add_test(NAME EventOrderTest COMMAND EventOrderTest)
 set_tests_properties(EventOrderTest PROPERTIES TIMEOUT 60 LABELS "project;unit")
 
+# Market-data round: a book fires onTradingState once per actual change of its
+# trading state, on every path, never for a refusal, never in replay.
+add_executable(TradingStateEventTest TradingStateEventTest.cpp)
+target_link_libraries(TradingStateEventTest PRIVATE OrderMatcher)
+enable_assertions(TradingStateEventTest)
+add_test(NAME TradingStateEventTest COMMAND TradingStateEventTest)
+set_tests_properties(TradingStateEventTest PROPERTIES TIMEOUT 60 LABELS "project;unit")
+
+# Market-data round: OrderBook::displayedSnapshot() is the displayed book as a
+# BookSnapshotEvent, in the order forEachDisplayedOrder walks it.
+add_executable(DisplayedSnapshotTest DisplayedSnapshotTest.cpp)
+target_link_libraries(DisplayedSnapshotTest PRIVATE OrderMatcher)
+enable_assertions(DisplayedSnapshotTest)
+add_test(NAME DisplayedSnapshotTest COMMAND DisplayedSnapshotTest)
+set_tests_properties(DisplayedSnapshotTest PROPERTIES TIMEOUT 60 LABELS "project;unit")
+
 # Roadmap 1.6-F4 (STP-13): a peg never rests at or through the opposite touch
 # and does not count pegs, itself included, in its reference.
 add_executable(PegOrderTest PegOrderTest.cpp)
@@ -1238,6 +1254,14 @@ add_test(NAME ItchMarketDataFeedTest COMMAND ItchMarketDataFeedTest)
 set_tests_properties(ItchMarketDataFeedTest PROPERTIES TIMEOUT 30
                      LABELS "project;protocol;integration;recovery")
 
+# The venue-wide ITCH feed: one MoldUDP64 session, sequence, journal and
+# retransmission service for every book; the sequence survives a restart.
+add_executable(ItchVenueFeedTest ItchVenueFeedTest.cpp)
+target_link_libraries(ItchVenueFeedTest PRIVATE OrderMatcher)
+enable_assertions(ItchVenueFeedTest)
+add_test(NAME ItchVenueFeedTest COMMAND ItchVenueFeedTest)
+set_tests_properties(ItchVenueFeedTest PROPERTIES TIMEOUT 60
+                     LABELS "project;protocol;integration;recovery")
 # P3-1: ITCH publication decoupled from the matching thread (async ring +
 # dedicated publisher thread; matching thread only does a non-blocking push)
 add_executable(ItchPublisherAsyncTest ItchPublisherAsyncTest.cpp)
@@ -1716,6 +1740,15 @@ enable_assertions(GatewayExecutionReportTest)
 add_test(NAME GatewayExecutionReportTest COMMAND GatewayExecutionReportTest)
 set_tests_properties(GatewayExecutionReportTest PROPERTIES TIMEOUT 120 LABELS "project;integration;recovery")
 
+# Market-data round: a feed behind the gateway's durable report path hears
+# trading-state changes, and events the report queue drops are repaired by a
+# snapshot delivered in order, built only at a durable step end.
+add_executable(GatewayFeedResyncTest GatewayFeedResyncTest.cpp)
+target_link_libraries(GatewayFeedResyncTest PRIVATE OrderMatcher)
+enable_assertions(GatewayFeedResyncTest)
+add_test(NAME GatewayFeedResyncTest COMMAND GatewayFeedResyncTest)
+set_tests_properties(GatewayFeedResyncTest PROPERTIES TIMEOUT 120 LABELS "project;integration;recovery")
+
 # The uncross keeps arrival order among parked orders, resolves only self-crossing
 # pairs that can meet at the clearing price, and a halted close cancels
 # on-close and parked orders (MIDS-4, MIDS-5).
@@ -1783,3 +1816,43 @@ gtest_discover_tests(TraceValidationTest
     DISCOVERY_TIMEOUT 60
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
     PROPERTIES LABELS "project\;unit" TIMEOUT 300)
+
+# The test-side ITCH subscriber (ItchFeedClient.h) against the library feed and
+# hand-built frames: rebuilds books, recovers dropped datagrams over SoupBinTCP,
+# applies the resync and start-of-messages rules, tracks 'H'. Port 0 only.
+add_executable(ItchFeedClientTest ItchFeedClientTest.cpp)
+target_link_libraries(ItchFeedClientTest PRIVATE OrderMatcher gtest_main)
+enable_assertions(ItchFeedClientTest)
+gtest_discover_tests(ItchFeedClientTest
+    DISCOVERY_TIMEOUT 60
+    XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
+    PROPERTIES LABELS "project\;protocol\;recovery" TIMEOUT 30)
+
+# OrderEngine's --itch-* flags fail closed: validateItchFeed rule by rule, then
+# the binary refusing bad values from flags and the environment, naming the flag.
+add_executable(OrderEngineItchFlagsTest OrderEngineItchFlagsTest.cpp)
+target_link_libraries(OrderEngineItchFlagsTest PRIVATE OrderMatcher gtest_main)
+target_compile_definitions(OrderEngineItchFlagsTest PRIVATE
+    ORDER_ENGINE_BIN="$<TARGET_FILE:OrderEngine>")
+add_dependencies(OrderEngineItchFlagsTest OrderEngine)
+enable_assertions(OrderEngineItchFlagsTest)
+gtest_discover_tests(OrderEngineItchFlagsTest
+    DISCOVERY_TIMEOUT 60
+    XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
+    PROPERTIES LABELS "project\;security" TIMEOUT 60)
+
+# The ITCH feed of the shipped binary, end to end (OrderEngineItchFeedTest.cpp):
+# the client's rebuilt book equals /book, a restart continues the sequence and
+# rebuilds the book from the start-of-day snapshot, lost datagrams are recovered
+# over SoupBinTCP, scheduled transitions arrive as 'H', /metrics carries the
+# feed's counters. Ports 32300-32399.
+add_executable(OrderEngineItchFeedTest OrderEngineItchFeedTest.cpp)
+target_link_libraries(OrderEngineItchFeedTest PRIVATE OrderMatcher gtest_main)
+target_compile_definitions(OrderEngineItchFeedTest PRIVATE
+    ORDER_ENGINE_BIN="$<TARGET_FILE:OrderEngine>")
+add_dependencies(OrderEngineItchFeedTest OrderEngine)
+enable_assertions(OrderEngineItchFeedTest)
+gtest_discover_tests(OrderEngineItchFeedTest
+    DISCOVERY_TIMEOUT 60
+    XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
+    PROPERTIES LABELS "project\;integration\;protocol\;recovery" TIMEOUT 120)

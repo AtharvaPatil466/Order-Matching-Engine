@@ -70,6 +70,15 @@ public:
         for (auto* l : listeners_) l->onUncross(r);
     }
 
+    // 'H' and the resync source on ITCH — same hazard again.
+    void onTradingState(const TradingStateUpdate& u) override {
+        for (auto* l : listeners_) l->onTradingState(u);
+    }
+
+    void onBookSnapshot(const BookSnapshotEvent& s) override {
+        for (auto* l : listeners_) l->onBookSnapshot(s);
+    }
+
 private:
     std::vector<EventListener*> listeners_;
 };

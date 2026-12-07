@@ -9,7 +9,7 @@
 # worker_cores, order_pool_capacity / trade_history_capacity,
 # volatility_auction_dwell_ms, instrument.<s>.min_price / max_price,
 # participants / participant.<id>.position_limit, gateway_port / gateway_bind /
-# participant_credentials, and rate_limit.default_rate /
+# participant_credentials, the itch_* keys, and rate_limit.default_rate /
 # rate_limit.default_burst (at startup and on SIGHUP).
 #
 # OrderEngine refuses to start without a band for every symbol, a position
@@ -85,6 +85,18 @@ admin_port      = 8080
 gateway_port    = 9001
 # gateway_bind  = 0.0.0.0
 # participant_credentials = /etc/orderengine/participants.cred
+
+# ── Market data (ITCH 5.0 over MoldUDP64) ────────────────────────────────────
+# Off unless itch_dest is set. Each key takes the --itch-* flag first, then
+# OB_ITCH_*. With the feed on, itch_seq_file is required unless --no-journal,
+# so a restart continues the sequence; a bad value, or any itch_* key without
+# itch_dest, refuses to boot (docs/Runbook.md, "ITCH market-data feed").
+# itch_dest                 = 239.1.1.1:26400
+# itch_session              = OBENGINE
+# itch_seq_file             = /var/lib/orderengine/itch.seq
+# itch_retransmit_port      = 26401
+# itch_retransmit_bind      = 127.0.0.1
+# itch_ttl                  = 1
 
 # ── Journaling ───────────────────────────────────────────────────────────────
 # The journal is --journal / OB_JOURNAL_PATH, required unless --no-journal.

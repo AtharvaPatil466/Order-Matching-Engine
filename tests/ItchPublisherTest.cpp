@@ -26,6 +26,7 @@
 #include "MultiplexListener.h"
 #include "WireBytes.h"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -596,6 +597,100 @@ void test_PublisherTradingActionReflectsEngineState() {
     } END
 }
 
+// Behind the gateway the live book can be ahead of what has been delivered, so
+// a resync must come from the delivered snapshot, never the book. The snapshot
+// here is built by hand and deliberately differs from the live book: the wire
+// must match the snapshot.
+void test_ResyncFromDeliveredSnapshot() {
+    TEST(ResyncFromDeliveredSnapshot) {
+        MatchingEngine engine;
+        engine.addSymbol(7);
+        engine.start();
+        auto* book = engine.getOrderBook(7);
+        CHECK(book != nullptr);
+
+        std::vector<std::string> frames;
+        testing::ItchBookReplay replay;
+        ItchPublisher pub(*book, [&](std::string_view b) {
+            frames.emplace_back(b);
+            replay.feed(b);
+        });
+        book->setEventListener(&pub);
+
+        CHECK(engine.submitOrder(7, 100, 1, Side::Buy,  1000, 50, OrderType::Limit).isAccepted());
+        CHECK(engine.submitOrder(7, 101, 1, Side::Buy,   999, 30, OrderType::Limit).isAccepted());
+        CHECK(engine.submitOrder(7, 102, 2, Side::Sell, 1010, 20, OrderType::Limit).isAccepted());
+        CHECK(frames.size() == 3);
+        frames.clear();
+
+        // Not the live book: 100 and 102 gone, 101 smaller, two orders the
+        // book never saw, and a state the book is not in.
+        BookSnapshotEvent snap;
+        snap.symbolId = 7;
+        snap.state    = TradingState::Halted;
+        snap.orders   = {{200, Side::Buy, 1001, 40},
+                         {101, Side::Buy,  999, 25},
+                         {201, Side::Sell, 1012, 15}};
+        pub.onBookSnapshot(snap);
+
+        // 'S' resync, a 'D' per announced order, 'H' with the snapshot's
+        // state, then an 'A' per entry in the snapshot's order.
+        CHECK(frames.size() == 1 + 3 + 1 + 3);
+        auto at = [&](size_t i) { return reinterpret_cast<const uint8_t*>(frames[i].data()); };
+        CHECK(at(0)[0] == ITCH_MT_SYSTEM_EVENT && at(0)[11] == ITCH_SE_RESYNC);
+        CHECK(at(4)[0] == ITCH_MT_TRADING_ACTION && at(4)[19] == ITCH_TRADING_STATE_HALTED);
+        std::vector<uint64_t> deleted;
+        for (size_t i = 1; i < 4; ++i) {
+            CHECK(at(i)[0] == ITCH_MT_ORDER_DELETE);
+            deleted.push_back(readU64BE(at(i) + 11));
+        }
+        std::sort(deleted.begin(), deleted.end());
+        CHECK((deleted == std::vector<uint64_t>{100, 101, 102}));
+        for (size_t k = 0; k < snap.orders.size(); ++k) {
+            const uint8_t* a = at(5 + k);
+            const auto& e = snap.orders[k];
+            CHECK(a[0] == ITCH_MT_ADD_ORDER);
+            CHECK(readU64BE(a + 11) == e.orderId);
+            CHECK(a[19] == (e.side == Side::Buy ? 'B' : 'S'));
+            CHECK(readU32BE(a + 20) == e.displayed);
+            CHECK(readU32BE(a + 32) == static_cast<uint32_t>(e.price));
+        }
+
+        // A subscriber that applied everything holds the snapshot's book.
+        CHECK(replay.liveCount() == 3);
+        CHECK((replay.depth(Side::Buy) == std::map<Price, Quantity>{{999, 25}, {1001, 40}}));
+        CHECK((replay.depth(Side::Sell) == std::map<Price, Quantity>{{1012, 15}}));
+        CHECK(pub.liveOrderCount() == 3);
+        CHECK(pub.resyncsEmitted() == 1);
+    } END
+}
+
+// 'H' carries the state the event names, not the book's state at publish
+// time (behind the gateway the book may already be in a later state).
+void test_TradingStateEventPublishesH() {
+    TEST(TradingStateEventPublishesH) {
+        MatchingEngine engine;
+        engine.addSymbol(7);
+        engine.start();
+        auto* book = engine.getOrderBook(7);
+        CHECK(book != nullptr);
+        CHECK(book->getTradingState() == TradingState::Continuous);
+
+        std::vector<std::string> frames;
+        ItchPublisher pub(*book, [&](std::string_view b) { frames.emplace_back(b); });
+
+        pub.onTradingState({7, TradingState::Continuous, TradingState::Halted, 0});
+        pub.onTradingState({7, TradingState::Halted, TradingState::AuctionOpen, 0});
+        CHECK(frames.size() == 2);
+        const auto* h0 = reinterpret_cast<const uint8_t*>(frames[0].data());
+        const auto* h1 = reinterpret_cast<const uint8_t*>(frames[1].data());
+        CHECK(h0[0] == ITCH_MT_TRADING_ACTION && h0[19] == ITCH_TRADING_STATE_HALTED);
+        CHECK(h1[0] == ITCH_MT_TRADING_ACTION && h1[19] == ITCH_TRADING_STATE_QUOTATION_ONLY);
+        CHECK(readU16BE(h0 + 1) == 8);  // stock locate = symbol id + 1 (0 is system-wide)
+        CHECK(pub.tradingActionsEmitted() == 2);
+    } END
+}
+
 void test_PublisherStockDirectoryUsesBookSymbol() {
     TEST(PublisherStockDirectoryUsesBookSymbol) {
         MatchingEngine engine;
@@ -611,8 +706,8 @@ void test_PublisherStockDirectoryUsesBookSymbol() {
         CHECK(sent.size() == ITCH_SIZE_STOCK_DIRECTORY);
         const auto* p = reinterpret_cast<const uint8_t*>(sent.data());
         CHECK(p[0] == ITCH_MT_STOCK_DIRECTORY);
-        // Locate code = truncated symbol (123).
-        CHECK(readU16BE(p + 1) == 123);
+        // Locate code = symbol + 1.
+        CHECK(readU16BE(p + 1) == 124);   // locate = symbol + 1; 0 is system-wide
         // Stock ASCII at offset 11 = "123"
         CHECK(p[11] == '1' && p[12] == '2' && p[13] == '3');
     } END
@@ -706,6 +801,8 @@ int main() {
     test_CrossTradeLayout();
     test_PublisherTradingActionReflectsEngineState();
     test_PublisherStockDirectoryUsesBookSymbol();
+    test_ResyncFromDeliveredSnapshot();
+    test_TradingStateEventPublishesH();
 
     test_PublisherSystemEventManualEmit();
 

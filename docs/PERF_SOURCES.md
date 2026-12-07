@@ -54,11 +54,11 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 
 | Where | Numbers | Source | Raw artifact |
 |---|---|---|---|
-| README.md:49 | 1472 bytes | PARAM | n/a: not a measurement |
-| README.md:35,61 | 40% | CODE | the LMM/DMM floor constant |
-| README.md:56,58 | 5% | CODE | `cbThreshold_`, `marketProtectionPct_` |
-| README.md:100 | 143 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path A, median of five |
-| README.md:101 | 95 µs | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path D, median of five |
+| README.md:51 | 1472 bytes | PARAM | n/a: not a measurement |
+| README.md:37,63 | 40% | CODE | the LMM/DMM floor constant |
+| README.md:58,60 | 5% | CODE | `cbThreshold_`, `marketProtectionPct_` |
+| README.md:102 | 143 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path A, median of five |
+| README.md:103 | 95 µs | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path D, median of five |
 
 ### BENCHMARKS.md
 

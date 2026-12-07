@@ -75,24 +75,30 @@ public:
     // ── EventListener ───────────────────────────────────────────────────────
     void onTrade(const Trade& t) override {
         if (!capturing_) { if (downstream_) downstream_->onTrade(t); return; }
-        current_.push_back(Event{Event::Kind::Trade, t, {}, {}, {}, {}});
+        current_.push_back(Event{Event::Kind::Trade, t, {}, {}, {}, {}, {}});
     }
     void onOrderUpdate(const OrderUpdate& u) override {
         if (!capturing_) { if (downstream_) downstream_->onOrderUpdate(u); return; }
-        current_.push_back(Event{Event::Kind::OrderUpdate, {}, u, {}, {}, {}});
+        current_.push_back(Event{Event::Kind::OrderUpdate, {}, u, {}, {}, {}, {}});
     }
     void onMarketData(const MarketDataUpdate& u) override {
         if (!capturing_) { if (downstream_) downstream_->onMarketData(u); return; }
-        current_.push_back(Event{Event::Kind::MarketData, {}, {}, u, {}, {}});
+        current_.push_back(Event{Event::Kind::MarketData, {}, {}, u, {}, {}, {}});
     }
     void onBookVisible(const BookVisibleUpdate& u) override {
         if (!capturing_) { if (downstream_) downstream_->onBookVisible(u); return; }
-        current_.push_back(Event{Event::Kind::BookVisible, {}, {}, {}, u, {}});
+        current_.push_back(Event{Event::Kind::BookVisible, {}, {}, {}, u, {}, {}});
     }
     // Held with the cross's executions, so the report never overtakes them.
     void onUncross(const UncrossReport& r) override {
         if (!capturing_) { if (downstream_) downstream_->onUncross(r); return; }
-        current_.push_back(Event{Event::Kind::Uncross, {}, {}, {}, {}, r});
+        current_.push_back(Event{Event::Kind::Uncross, {}, {}, {}, {}, r, {}});
+    }
+    // A transition's record is journaled with it (applySessionControl, a
+    // breaker trip's logBreakerTrip), so its 'H' waits like a fill.
+    void onTradingState(const TradingStateUpdate& u) override {
+        if (!capturing_) { if (downstream_) downstream_->onTradingState(u); return; }
+        current_.push_back(Event{Event::Kind::TradingState, {}, {}, {}, {}, {}, u});
     }
 
     // ── Engine-side control ─────────────────────────────────────────────────
@@ -155,13 +161,15 @@ public:
 
 private:
     struct Event {
-        enum class Kind : uint8_t { Trade, OrderUpdate, MarketData, BookVisible, Uncross };
-        Kind              kind;
-        Trade             trade;
-        OrderUpdate       orderUpdate;
-        MarketDataUpdate  marketData;
-        BookVisibleUpdate bookVisible;
-        UncrossReport     uncross;
+        enum class Kind : uint8_t { Trade, OrderUpdate, MarketData, BookVisible, Uncross,
+                                    TradingState };
+        Kind               kind;
+        Trade              trade;
+        OrderUpdate        orderUpdate;
+        MarketDataUpdate   marketData;
+        BookVisibleUpdate  bookVisible;
+        UncrossReport      uncross;
+        TradingStateUpdate tradingState;
     };
 
     void dispatchAll(const std::vector<Event>& events) {
@@ -173,6 +181,7 @@ private:
                 case Event::Kind::MarketData:  downstream_->onMarketData(e.marketData);   break;
                 case Event::Kind::BookVisible: downstream_->onBookVisible(e.bookVisible); break;
                 case Event::Kind::Uncross:     downstream_->onUncross(e.uncross);         break;
+                case Event::Kind::TradingState: downstream_->onTradingState(e.tradingState); break;
             }
         }
     }

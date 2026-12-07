@@ -311,6 +311,38 @@ asks `getJournal()->halted()` to know it may be ahead of the disk.
 `tests/JournalHaltFreezeTest.cpp` and `tests/JournalRecordBeforeEventTest.cpp`. Recovery is a
 restart.
 
+### Rule 2.8 — Market data behind the order port: state changes, and a snapshot after a loss
+
+A book announces each change of its trading state to its listener
+(`EventListener::onTradingState`, a `TradingStateUpdate` with the state left and the state
+entered): once per change that happens, on every path (a transition, a halt and its resume, a
+breaker trip, the volatility reopen, a session's PreOpen, the session end), under the book's
+lock, after the flip. A transition that ends an auction announces itself after the cross's
+fills and before what the new state does (the on-close release, the PostClose cancels, the
+elections, which may trip the breaker again and announce that change next). A transition
+the table refuses (Rule 7.7), and one to the state the book is already in, announce nothing.
+Replay announces nothing. On the order port the change is released with the request that
+made it, after its record is durable (Rule 2.6), in order with the book's other events; a
+sync engine's durability gate holds it the same way.
+
+The order port's report queue is bounded and drops an event when full, so the matching
+thread never waits. A dropped event of a book whose market data runs behind the port leaves
+that feed with a hole. The port then marks the book, and at the next step end of the book's
+worker that is durable it cuts the book's displayed orders (bids then asks, best price first,
+time priority within a level, each at its displayed size) and queues them as a
+`BookSnapshotEvent` while still holding the book's lock. Every event of the book queued before
+the snapshot happened before the cut and every one after it after, so the feed replaces its
+book with the snapshot and carries on. A snapshot is never taken at a step end that is not
+durable, and the journal is synced again after the cut, so it shows only what the disk holds;
+after a refused write nothing is shown, snapshot included. If the snapshot cannot be queued
+either, the book stays marked and the next durable step end tries again. A book whose worker
+runs no further request is resynced at that worker's next expiry sweep, which `OrderEngine`
+runs every second. Execution reports lost to a full queue stay lost (Rule 2.6). The gateway
+counts both (`snapshotsQueued()`, `booksAwaitingResync()`, next to `reportsDropped()`).
+
+**Status: Deliberate — pinned** by `tests/TradingStateEventTest.cpp`,
+`tests/DisplayedSnapshotTest.cpp` and `tests/GatewayFeedResyncTest.cpp`.
+
 ---
 
 ## 3. Iceberg orders
@@ -1730,8 +1762,8 @@ Deliberately out of scope, so their absence is not mistaken for "the engine has 
 - **Fees, rebates and clearing.** See `include/FeeEngine.h`.
 - **Risk limits, position limits, kill switch and rate limiting.** Admission-side controls;
   see `docs/Compliance.md` and `include/HierarchicalRiskManager.h`.
-- **Market-data encoding.** ITCH/MoldUDP64 wire formats and sequencing; see
-  `Architecture.md`.
+- **Market-data encoding.** ITCH/MoldUDP64 byte layouts; see `Architecture.md`. What the
+  feed publishes, when, and how it recovers is §13.
 - **Journalling and replay determinism.** See `docs/Verification.md`.
 - **Session scheduling.** `SessionScheduler` drives the trading-state transitions that §7
   assumes; it does not participate in matching. Its default clock reads the wall clock once
@@ -1751,3 +1783,106 @@ If you change a matching rule, change the rule here in the same commit. Two spec
 2. **Do not promote a defect to a rule.** §10 exists so that fixing a defect is a *correction*
    rather than a *breaking change*. Moving an entry from §10 into the rules because it has
    been there a long time is how a bug becomes a compatibility obligation.
+
+## 13. Market data (ITCH 5.0 over MoldUDP64)
+
+The order-level feed is `ItchVenueFeed` (`include/ItchVenueFeed.h`): one `ItchPublisher` per
+book (`include/ItchPublisher.h`), all of them on one MoldUDP64 session. These rules are pinned
+by `tests/ItchVenueFeedTest.cpp` and `tests/ItchPublisherTest.cpp`.
+
+### Rule 13.1 — The feed hears a book's events only once they are durable
+
+In `OrderEngine` the feed's per-book listener is that book's downstream listener on the
+gateway's event thread, never a listener on the book itself: the gateway releases a request's
+events only once the journal entry behind them is synced, so the feed never publishes a trade
+the journal may still refuse. Every feed method runs on that one thread (a setup thread may
+publish the start of day first and hand over with `releasePublishThread()`). The gateway's
+queue drops an event when it is full, so the live book can be ahead of what the feed has
+heard; the feed therefore never reads a book (Rule 13.5).
+
+### Rule 13.2 — One session and one sequence for the whole venue
+
+Every book's messages share one MoldUDP64 session, one sequence space and one packet journal,
+so a subscriber tracks one next-expected sequence for the venue. A book's stock locate is its
+symbol id + 1 (symbol 0 is locate 1): locate 0 is ITCH's system-wide locate, which the venue's
+own system events (`S` `O` and the like) carry and no security does. A symbol id of 65535 or
+more, or one added twice, is refused when the book is added. Each ITCH message is its own
+datagram.
+
+### Rule 13.3 — The start of day is the books as they stand, or nothing
+
+`publishStartOfDay` sends `S` `O` (start of messages), then for each book in the order given:
+`R` (stock directory), `H` with the snapshot's trading state, and an `A` for every displayed
+order in priority order. After a restart that continued an existing sequence (Rule 13.6), each
+book's `R` is followed instead by that book's resync (Rule 13.5: the resync marker, no `D`s
+since the feed has announced nothing yet, `H`, the `A`s), so a subscriber still holding the
+book from before the restart clears it rather than adding its orders twice. A first boot, or a
+feed without a sequence file, publishes no resync markers. It takes exactly one snapshot per
+book. If any order's price is
+negative or does not fit 32 bits, or its displayed shares do not fit 32 bits (MD-8), it
+publishes nothing and fails with an error naming the symbol and the order: the book refuses
+such orders at admission, but replay does not re-judge them, and the encoder would cut them
+short on the wire. The binary is expected to refuse to boot on that error.
+
+### Rule 13.4 — `H` says the state the book changed to
+
+Each trading-state change (`TradingStateUpdate`) is published as one `H` carrying the new
+state, mapped as follows; the feed does not read the book's state at publish time, which
+behind the gateway may already be a later one.
+
+| Engine state | ITCH trading state |
+|---|---|
+| `Continuous` | `T` (trading) |
+| `Halted`, `PostClose` | `H` (halted) |
+| `PreOpen`, `AuctionOpen`, `AuctionClose`, `VolatilityAuction` | `Q` (quotation only) |
+
+### Rule 13.5 — A feed that lost events resyncs from a delivered snapshot, never from the book
+
+A resync is published from a `BookSnapshotEvent` delivered in order with the book's other
+events: an `S` with the venue's resync code `R` (`ITCH_SE_RESYNC`, not in ITCH 5.0), a `D` for
+every order the feed had announced, an `H` with the snapshot's state, then an `A` for every
+snapshot entry in the snapshot's order. A subscriber that ignores the resync code still ends up
+with the snapshot's book and state.
+
+A publisher a library user attaches to a book directly, in its asynchronous mode, still
+resyncs itself after its ring overflows, by reading the book under the book's lock; a snapshot
+delivered in that mode only requests that resync. That is correct only for a publisher on the
+book itself, which is why a feed behind the gateway stays synchronous.
+
+### Rule 13.6 — The sequence never goes back, and a crash skips less than a block
+
+With a sequence file configured, the file holds a reservation: no number at or above it has
+been sent. Before sending the number the reservation reaches, the feed makes the next block
+(`seqReserveBlock` numbers, default 65536) durable — new file, sync, rename, directory sync —
+so it writes the file once per block, not once per message: the feed runs on the gateway's
+event thread, which also acknowledges orders. A restart continues from the file. An orderly
+stop records the exact next number, so an orderly restart leaves no gap; a crash skips fewer
+than a block of numbers (Rule 13.7 says what a subscriber asking for them gets). A number is
+never reused for a different message, which subscribers would drop as a duplicate without
+noticing. A missing file is a first boot, starting at 1. A file that cannot be read, is not in
+the feed's format, or names another session stops `start()` with an error naming the file; to
+begin a new session at 1, remove the file. If a reservation cannot be made durable, the feed
+halts before the packet that needed it and sends nothing more until a restart.
+
+### Rule 13.7 — A missed range is re-requested over SoupBinTCP, and an unavailable one is said to be
+
+With retransmission on, the feed serves re-requests from its own journal, which holds the last
+`retransmitCapacity` messages, on a SoupBinTCP port bound to loopback unless configured
+otherwise. A re-request names a start and a count (at most 1024 are served per request). The
+subscriber sees:
+
+- **The range is held:** one SoupBinTCP Sequenced Data packet per message, in sequence order,
+  each carrying the ITCH message byte for byte; the connection stays open for further requests.
+- **The range starts below what the journal holds** (evicted; from before a restart; or skipped
+  by the sequence reservation after a crash, Rule 13.6), **or the journal is empty:** the
+  messages the journal does hold from that range, in order, then End of Session (`Z`), and the
+  server closes the connection. Every number in the range below the first message received is
+  gone for good; asking again will not bring it back.
+- **The range is wholly above the journal** (not yet published): nothing; the live feed will
+  carry it.
+
+A subscriber treats an unavailable range as superseded by each symbol's next resync marker
+(Rule 13.5): that symbol's book is unreliable from the hole until that marker, and exact again
+after it. After a restart the start of day carries one for every symbol (Rule 13.3). A
+subscriber that falls further behind than the journal while the feed keeps running gets no
+resync of its own: it must wait for the next one, as the feed has no snapshot request today.

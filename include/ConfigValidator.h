@@ -21,6 +21,9 @@
 //
 //   worker_cores = 2,3,4,5                  # validateWorkerCores(), below
 //
+//   itch_dest = 239.1.1.1:26400             # validateItchFeed(), below; the
+//   itch_session, itch_seq_file, ...        # --itch-* flags win over these
+//
 // Validated invariants:
 //   * per symbol: both band keys, unless the band is waived (--no-price-band);
 //     0 < min_price < max_price; and the band fits a book's price map. Every
@@ -34,14 +37,17 @@
 
 #include "Config.h"
 #include "FlatPriceMap.h"
+#include "MoldUDP64.h"  // MOLD_SESSION_BYTES
 #include "Types.h"
 #include "Utils.h"
 
+#include <arpa/inet.h>  // inet_pton
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <string>
 #include <unistd.h>   // access(), W_OK
+#include <utility>
 #include <vector>
 
 namespace OrderMatcher {
@@ -249,6 +255,129 @@ inline std::vector<int> validateWorkerCores(const Config& cfg, size_t workers,
         return {};
     }
     return cores;
+}
+
+// ── ITCH market-data feed (--itch-*) ────────────────────────────────────
+//
+// Off unless a destination is set. Each value is the flag, then OB_ITCH_*,
+// then the itch_* config key; "" means unset. Every value is checked before
+// anything is replayed, and a bad one refuses to boot naming its flag. So does
+// a feed option without a feed: it would change nothing, and an ignored
+// setting looks exactly like one that took effect.
+struct ItchFeedFlags {
+    std::string dest;            // --itch-dest IPV4:PORT        (OB_ITCH_DEST)
+    std::string session;         // --itch-session S             (OB_ITCH_SESSION)
+    std::string seqFile;         // --itch-seq-file PATH         (OB_ITCH_SEQ_FILE)
+    std::string retransmitPort;  // --itch-retransmit-port P     (OB_ITCH_RETRANSMIT_PORT)
+    std::string retransmitBind;  // --itch-retransmit-bind ADDR  (OB_ITCH_RETRANSMIT_BIND)
+    std::string ttl;             // --itch-ttl N                 (OB_ITCH_TTL)
+};
+
+inline constexpr const char* kDefaultItchSession = "OBENGINE";
+
+// What the feed runs with, once validateItchFeed has passed it.
+struct ItchFeedSettings {
+    bool enabled = false;
+    std::string session = kDefaultItchSession;
+    std::string destIp;
+    uint16_t destPort = 0;
+    uint8_t ttl = 1;
+    std::string seqFile;                       // "" only with --no-journal
+    std::string retransmitBind = "127.0.0.1";  // loopback, like the admin port
+    uint16_t retransmitPort = 0;               // 0: no retransmission service
+};
+
+namespace detail {
+
+template <typename T>
+bool parseWhole(const std::string& text, T& out) {
+    const char* end = text.data() + text.size();
+    const auto [at, ec] = std::from_chars(text.data(), end, out);
+    return !text.empty() && ec == std::errc() && at == end;
+}
+
+inline bool isIpv4(const std::string& text) {
+    in_addr addr{};
+    return ::inet_pton(AF_INET, text.c_str(), &addr) == 1;
+}
+
+}  // namespace detail
+
+// Check the --itch-* values. `journalWaived` is --no-journal: only then may the
+// sequence file be left out, because only then does a restart begin from an
+// empty book anyway.
+inline ItchFeedSettings validateItchFeed(const ItchFeedFlags& f, bool journalWaived,
+                                         ConfigValidationResult& result) {
+    ItchFeedSettings s;
+    if (f.dest.empty()) {
+        const std::pair<const char*, const std::string*> options[] = {
+            {"--itch-session", &f.session}, {"--itch-seq-file", &f.seqFile},
+            {"--itch-retransmit-port", &f.retransmitPort},
+            {"--itch-retransmit-bind", &f.retransmitBind}, {"--itch-ttl", &f.ttl}};
+        for (const auto& [flag, value] : options) {
+            if (!value->empty()) {
+                result.fail(std::string(flag) + " is set but the ITCH feed is off: set "
+                            "--itch-dest IPV4:PORT (OB_ITCH_DEST), or remove it");
+            }
+        }
+        return s;
+    }
+    s.enabled = true;
+
+    const size_t colon = f.dest.rfind(':');
+    if (colon == std::string::npos || !detail::isIpv4(f.dest.substr(0, colon)) ||
+        !detail::parseWhole(f.dest.substr(colon + 1), s.destPort) || s.destPort == 0) {
+        result.fail("--itch-dest '" + f.dest + "': expected IPV4:PORT with a port from 1 to "
+                    "65535, e.g. 239.1.1.1:26400");
+    } else {
+        s.destIp = f.dest.substr(0, colon);
+    }
+
+    if (!f.session.empty()) {
+        const bool printable = std::all_of(f.session.begin(), f.session.end(),
+                                           [](char c) { return c > ' ' && c < 0x7F; });
+        if (f.session.size() > MOLD_SESSION_BYTES || !printable) {
+            result.fail("--itch-session '" + f.session + "': 1 to " +
+                        std::to_string(MOLD_SESSION_BYTES) + " printable characters with no "
+                        "spaces (the MoldUDP64 session field)");
+        } else {
+            s.session = f.session;
+        }
+    }
+
+    if (f.seqFile.empty()) {
+        if (!journalWaived) {
+            result.fail("--itch-seq-file: required with a journal. Without it a restarted feed "
+                        "starts its sequence at 1 again and subscribers drop every new message "
+                        "as a duplicate; set --itch-seq-file PATH (OB_ITCH_SEQ_FILE)");
+        }
+    } else if (!isJournalPathWritable(f.seqFile)) {
+        result.fail("--itch-seq-file '" + f.seqFile +
+                    "': parent directory does not exist or is not writable");
+    } else {
+        s.seqFile = f.seqFile;
+    }
+
+    if (!f.retransmitPort.empty() && !detail::parseWhole(f.retransmitPort, s.retransmitPort)) {
+        result.fail("--itch-retransmit-port '" + f.retransmitPort + "': not a number from 0 to "
+                    "65535 (0 runs no retransmission service)");
+    }
+    if (!f.retransmitBind.empty()) {
+        if (!detail::isIpv4(f.retransmitBind)) {
+            result.fail("--itch-retransmit-bind '" + f.retransmitBind +
+                        "': not an IPv4 address");
+        } else if (s.retransmitPort == 0) {
+            result.fail("--itch-retransmit-bind is set but there is no retransmission service: "
+                        "set --itch-retransmit-port, or remove it");
+        } else {
+            s.retransmitBind = f.retransmitBind;
+        }
+    }
+
+    if (!f.ttl.empty() && !detail::parseWhole(f.ttl, s.ttl)) {
+        result.fail("--itch-ttl '" + f.ttl + "': not a number from 0 to 255 (the multicast TTL)");
+    }
+    return s;
 }
 
 }  // namespace OrderMatcher

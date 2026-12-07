@@ -72,6 +72,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -105,6 +106,7 @@ struct ItchVenueFeedConfig {
     bool        moldRequest = false;            // run the UDP MoldUDP64 re-request server
     std::string moldRequestBind = "127.0.0.1";
     uint16_t    moldRequestPort = 0;            // 0 = ephemeral
+    uint64_t    heartbeatIntervalNs = 1'000'000'000;  // idle time before tick() heartbeats; 0 = never
 };
 
 class ItchVenueFeed {
@@ -238,25 +240,48 @@ public:
         if (started_) udp_.flush();
     }
 
-    // Sends the open datagram, so no message waits longer than one call. The
-    // binary calls it once per pass of the gateway's event loop (at least
-    // every 10 ms), on the publishing thread.
+    // Sends the open datagram, so no message waits longer than one call, and
+    // when nothing has gone out for heartbeatIntervalNs, a MoldUDP64 heartbeat
+    // carrying the next number: a subscriber that lost the last datagram
+    // before a quiet spell learns of the gap from it. The binary calls tick()
+    // once per pass of the gateway's event loop (at least every 10 ms), on the
+    // publishing thread. A halted feed sends neither.
     void tick() {
-        if (started_) udp_.flush();
+        tick(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count()));
+    }
+    // `nowNs`: any monotonic clock (tests pass their own), never 0.
+    void tick(uint64_t nowNs) {
+        if (!started_ || halted()) return;
+        udp_.flush();
+        const uint64_t sent = udp_.datagramsSent() + udp_.sendFailures();
+        if (sent != datagramsAtTick_ || lastSendNs_ == 0) {   // something went out
+            datagramsAtTick_ = sent;
+            lastSendNs_ = nowNs;
+            return;
+        }
+        if (cfg_.heartbeatIntervalNs == 0 || nowNs - lastSendNs_ < cfg_.heartbeatIntervalNs) return;
+        udp_.sendHeartbeat();
+        heartbeatsSent_.fetch_add(1, std::memory_order_relaxed);
+        datagramsAtTick_ = udp_.datagramsSent() + udp_.sendFailures();
+        lastSendNs_ = nowNs;
     }
 
     // The publishing thread gives the feed up; the next publish, on whichever
     // thread, claims it. See the header comment.
     void releasePublishThread() { udp_.releasePublishThread(); }
 
-    // Sends what is pending. Call it once the publishing thread has stopped
-    // publishing: stop() takes the publisher over (releasePublishThread).
+    // Sends what is pending, then MoldUDP64 End of Session (unless halted).
+    // Call it once the publishing thread has stopped publishing: stop() takes
+    // the publisher over (releasePublishThread).
     void stop() {
         if (!started_) return;
         snapshot_.reset();
         retransmit_.reset();
         moldRequest_.reset();
         udp_.releasePublishThread();
+        if (!halted()) udp_.sendEndOfSession();
         udp_.stop();
         started_ = false;
         // The exact next number, so an orderly restart leaves no gap. A halted
@@ -272,7 +297,9 @@ public:
     // Messages numbered and journaled; the last few may still be in the open
     // datagram until the next tick().
     uint64_t messagesSent()  const { return messagesSent_.load(std::memory_order_relaxed); }
+    // Every datagram, heartbeats and End of Session included.
     uint64_t datagramsSent() const { return udp_.datagramsSent(); }
+    uint64_t heartbeatsSent() const { return heartbeatsSent_.load(std::memory_order_relaxed); }
     uint64_t resyncs() const {
         uint64_t n = 0;
         for (const auto& [symbol, pub] : books_) n += pub->resyncsEmitted();
@@ -480,6 +507,9 @@ private:
     bool                   started_{false};
     uint16_t               tracking_{0};   // venue-wide messages' tracking number
     std::atomic<uint64_t>  messagesSent_{0};
+    std::atomic<uint64_t>  heartbeatsSent_{0};
+    uint64_t               lastSendNs_{0};        // tick()'s clock when a datagram last went out
+    uint64_t               datagramsAtTick_{0};   // datagrams (sent or refused) at that tick
     std::atomic<bool>      halted_{false};
     mutable std::atomic<uint64_t> seqPersists_{0};
     uint64_t               reserved_{0};   // first number the file does not cover

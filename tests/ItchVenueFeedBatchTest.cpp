@@ -10,7 +10,11 @@
 //   3. A reservation that cannot be made durable sends what is pending (every
 //      number of it is covered) and halts before the first number it does not
 //      cover.
-//   4. Measurement (printed): messages per datagram, datagrams, and the
+//   4. A subscriber that loses the last datagram before a quiet spell learns
+//      of the gap from the heartbeat the next idle tick sends, and recovers
+//      it; stop() ends with End of Session after 'C'; a halted feed sends
+//      neither.
+//   5. Measurement (printed): messages per datagram, datagrams, and the
 //      publishing thread's time per message for one burst of orders and fills.
 
 #include "ItchBookReplay.h"
@@ -236,6 +240,79 @@ void test_SystemEventAndStopSendWhatIsPending() {
         const std::vector<uint8_t>& last = sub.bySeq.rbegin()->second;
         CHECK(last[0] == ITCH_MT_SYSTEM_EVENT && last[11] == ITCH_SE_END_OF_MESSAGES);
         CHECK(sub.bySeq.at(6)[11] == ITCH_SE_END_OF_MARKET);
+        // Then End of Session, carrying the next number.
+        const std::vector<uint8_t> eos = udp.recv();
+        MoldHeader h{};
+        CHECK(moldReadHeader(eos.data(), eos.size(), h));
+        CHECK(h.messageCount == MOLD_END_OF_SESSION && h.sequenceNumber == 9);
+    } END
+}
+
+void test_HeartbeatRevealsALostLastDatagram() {
+    TEST(HeartbeatRevealsALostLastDatagram) {
+        constexpr uint64_t kSecond = 1'000'000'000;
+        RawUdp udp;
+        MatchingEngine engine;
+        engine.addSymbol(0);
+        engine.start();
+        ItchVenueFeedConfig cfg = configFor(udp.port);
+        cfg.heartbeatIntervalNs = kSecond;
+        cfg.moldRequest = true;
+        ItchVenueFeed feed(cfg);
+        feed.addBook(*engine.getOrderBook(0));
+        std::string err;
+        CHECK(feed.start(err));
+        BookSnapshotEvent s0;
+        s0.symbolId = 0;
+        CHECK(feed.publishStartOfDay({s0}, err));           // 1..3
+        uint64_t now = 5 * kSecond;                         // the test's clock
+        feed.tick(now);
+        engine.getOrderBook(0)->setEventListener(&feed.listener(0));
+        CHECK(engine.submitOrder(0, 1, 1, Side::Buy, 100, 5, OrderType::Limit).isAccepted());
+        CHECK(engine.submitOrder(0, 2, 2, Side::Buy, 101, 5, OrderType::Limit).isAccepted());
+        engine.getOrderBook(0)->setEventListener(nullptr);
+        feed.tick(now += 1000);                             // 4, 5: the last data before a lull
+        const uint64_t dataDatagrams = feed.datagramsSent();
+        feed.tick(now += kSecond / 2);                      // quiet, but not for long enough
+        feed.tick(now += kSecond / 2 - 1);
+        CHECK(feed.heartbeatsSent() == 0);
+        feed.tick(now += 1);                                // a second since the last datagram
+        CHECK(feed.heartbeatsSent() == 1);
+        feed.tick(now += kSecond - 1);
+        CHECK(feed.heartbeatsSent() == 1);                  // a heartbeat restarts the interval
+        feed.tick(now += 1);
+        CHECK(feed.heartbeatsSent() == 2);
+        CHECK(feed.datagramsSent() == dataDatagrams + 2);
+
+        // The subscriber loses the datagram carrying 4 and 5; the heartbeat
+        // says the next number is 6, so it knows, and re-requests.
+        Subscriber sub;
+        std::vector<std::pair<uint64_t, uint64_t>> gaps;
+        sub.mold.setOnGapDetected([&](uint64_t from, uint64_t to) { gaps.emplace_back(from, to); });
+        for (uint64_t i = 0; i < dataDatagrams + 1; ++i) {
+            const std::vector<uint8_t> pkt = udp.recv();
+            MoldHeader h{};
+            CHECK(moldReadHeader(pkt.data(), pkt.size(), h));
+            if (h.sequenceNumber == 4 && h.messageCount == 2) continue;   // lost
+            CHECK(sub.mold.feedPacket(pkt.data(), pkt.size()));
+        }
+        CHECK(sub.mold.heartbeatsReceived() == 1);
+        CHECK((gaps == std::vector<std::pair<uint64_t, uint64_t>>{{4, 6}}));
+
+        RawUdp requester;
+        uint8_t req[MOLD_HEADER_BYTES];
+        moldWriteHeader(req, "VENUE", 4, 2);
+        sockaddr_in to{};
+        to.sin_family = AF_INET;
+        to.sin_port = htons(feed.moldRequestServer()->boundPort());
+        to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(::sendto(requester.fd, req, sizeof req, 0, reinterpret_cast<sockaddr*>(&to),
+                       sizeof to) == static_cast<ssize_t>(sizeof req));
+        const std::vector<uint8_t> answer = requester.recv();
+        CHECK(sub.mold.feedPacket(answer.data(), answer.size()));
+        CHECK(sub.mold.nextExpectedSequence() == 6);
+        CHECK(sub.books[1].liveCount() == 2);
+        feed.stop();
     } END
 }
 
@@ -267,8 +344,9 @@ void test_HaltSendsWhatIsCoveredAndNothingElse() {
         CHECK(feed.halted());
         CHECK(feed.messagesSent() == 8);
         CHECK(feed.nextSequence() == 9);
-        feed.tick();
-        feed.stop();
+        feed.tick(1);
+        feed.tick(1 + 10'000'000'000ULL);                   // halted: no heartbeat
+        feed.stop();                                        // and no End of Session
 
         Subscriber sub;
         sub.read(udp, feed.datagramsSent());
@@ -338,6 +416,7 @@ int main() {
     test_BurstFillsDatagrams();
     test_SystemEventAndStopSendWhatIsPending();
     test_HaltSendsWhatIsCoveredAndNothingElse();
+    test_HeartbeatRevealsALostLastDatagram();
     measure();
     std::cout << tests_passed << " passed, " << tests_failed << " failed\n";
     return tests_failed == 0 ? 0 : 1;

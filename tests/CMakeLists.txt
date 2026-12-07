@@ -1895,3 +1895,19 @@ gtest_discover_tests(OrderEngineItchFeedTest
     DISCOVERY_TIMEOUT 60
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
     PROPERTIES LABELS "project\;integration\;protocol\;recovery" TIMEOUT 120)
+
+# Tier 2 of the binary's ITCH feed, end to end (OrderEngineItchTier2Test.cpp):
+# a late joiner from --itch-snapshot-port equals /book, --itch-store serves the
+# same bytes across a restart, dropped datagrams come back over
+# --itch-request-port alone, a burst shares datagrams, an idle feed heartbeats
+# and a stop sends 'C' then End of Session. Ports 32700-32759.
+add_executable(OrderEngineItchTier2Test OrderEngineItchTier2Test.cpp)
+target_link_libraries(OrderEngineItchTier2Test PRIVATE OrderMatcher gtest_main)
+target_compile_definitions(OrderEngineItchTier2Test PRIVATE
+    ORDER_ENGINE_BIN="$<TARGET_FILE:OrderEngine>")
+add_dependencies(OrderEngineItchTier2Test OrderEngine)
+enable_assertions(OrderEngineItchTier2Test)
+gtest_discover_tests(OrderEngineItchTier2Test
+    DISCOVERY_TIMEOUT 60
+    XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
+    PROPERTIES LABELS "project\;integration\;protocol\;recovery" TIMEOUT 120)

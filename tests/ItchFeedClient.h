@@ -27,6 +27,19 @@
 //     the start-of-day messages that follow rebuild them;
 //   * 'H': the symbol's trading state, kept as a history.
 //
+// Instead of SoupBinTCP it can recover over UDP (setRequestPort): a standard
+// 20-byte MoldUDP64 request (Rule 13.8) from a socket of its own, answered with
+// ordinary downstream packets that take the same dedup path. A request goes
+// out when the front sits below what has arrived, at most every 50 ms per
+// front, and with no negative answer a hole the server does not hold stays
+// open.
+//
+// A late joiner (Rule 13.11) starts deaf (setListening(false)), starts
+// buffering the live feed when it joins (setListening(true)), then
+// joinFromSnapshot(port): it applies the snapshot's books, steps its front to
+// the End of Snapshot number N, drops what it buffered below N and applies the
+// rest.
+//
 // A range the service no longer holds (MatchingRules Rule 13.7: the part it
 // holds, then End of Session 'Z') is lost for good. The client steps over it
 // and every symbol's book goes stale: their messages are not applied until
@@ -43,6 +56,7 @@
 #include "ItchBookReplay.h"
 #include "ItchProtocol.h"
 #include "ItchRetransmissionService.h"  // buildRetransmitRequest, ITCH_RETRANSMIT_*
+#include "ItchSnapshotService.h"        // ITCH_MT_END_OF_SNAPSHOT
 #include "MoldUDP64.h"
 #include "SoupBinTCP.h"
 #include "SoupBinTcpFramer.h"
@@ -50,6 +64,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -89,8 +104,19 @@ public:
         retransmitPort_ = port;
     }
 
+    // Recover over UDP from this MoldUDP64 re-request port instead (0: no).
+    void setRequestPort(uint16_t port) {
+        const std::lock_guard<std::mutex> lock(mu_);
+        requestPort_ = port;
+    }
+
+    // While false, live datagrams are discarded unseen: a subscriber that has
+    // not joined the group yet. True (the default) receives them.
+    void setListening(bool on) { listening_.store(on); }
+
     // Live datagrams carrying any sequence in `seqs` are discarded on arrival,
-    // as if the network lost them.
+    // as if the network lost them; each sequence is lost once, so what a
+    // re-request brings back is kept.
     void dropSequences(std::set<uint64_t> seqs) {
         const std::lock_guard<std::mutex> lock(mu_);
         drop_ = std::move(seqs);
@@ -116,6 +142,14 @@ public:
         socklen_t len = sizeof(addr);
         ::getsockname(fd_, reinterpret_cast<sockaddr*>(&addr), &len);
         port_ = ntohs(addr.sin_port);
+        reqFd_ = ::socket(AF_INET, SOCK_DGRAM, 0);   // UDP re-requests and their answers
+        sockaddr_in any{};
+        any.sin_family = AF_INET;
+        ::inet_pton(AF_INET, "127.0.0.1", &any.sin_addr);
+        if (reqFd_ < 0 || ::bind(reqFd_, reinterpret_cast<sockaddr*>(&any), sizeof(any)) != 0) {
+            stopSockets();
+            return false;
+        }
         running_.store(true);
         thread_ = std::thread([this] { recvLoop(); });
         return true;
@@ -124,8 +158,51 @@ public:
     void stop() {
         if (!running_.exchange(false)) return;
         if (thread_.joinable()) thread_.join();
-        ::close(fd_);
-        fd_ = -1;
+        stopSockets();
+    }
+
+    // Take a snapshot from the snapshot service on `port` and join from it:
+    // the snapshot's books, then the buffered and later live messages from its
+    // End of Snapshot number on. That number, or 0 (and error()) if no
+    // complete snapshot came.
+    uint64_t joinFromSnapshot(uint16_t port) {
+        const Fetched snap = fetch(port, nullptr);
+        const std::lock_guard<std::mutex> lock(mu_);
+        const std::vector<uint8_t>* g = snap.messages.empty() ? nullptr : &snap.messages.back();
+        if (!snap.ended || !g || g->size() != ITCH_SIZE_END_OF_SNAPSHOT ||
+            (*g)[0] != ITCH_MT_END_OF_SNAPSHOT) {
+            fail("snapshot: no complete snapshot from port " + std::to_string(port));
+            return 0;
+        }
+        const std::string digits(g->begin() + 1, g->end());
+        if (digits.find_first_not_of("0123456789") != std::string::npos) {
+            fail("snapshot: End of Snapshot '" + digits + "' is not a number");
+            return 0;
+        }
+        const uint64_t next = std::stoull(digits);
+        for (size_t k = 0; k + 1 < snap.messages.size(); ++k) apply(snap.messages[k]);
+        // Step the front to `next`: a placeholder for every number below it
+        // not yet buffered, then everything below it is dropped unapplied.
+        for (uint64_t seq = mold_.nextExpectedSequence(); seq < next; ++seq)
+            feedRecovered(seq, nullptr, 0);
+        pending_.erase(pending_.begin(), pending_.lower_bound(next));
+        applyContiguous();
+        return next;
+    }
+
+    // What the SoupBinTCP retransmission service on `port` answers for
+    // [from, from + count): the Sequenced Data payloads, and whether it ended
+    // the session ('Z': it no longer holds the part not sent).
+    struct Fetched {
+        std::vector<std::vector<uint8_t>> messages;
+        bool ended = false;
+        bool rejected = false;
+        bool connected = false;
+    };
+    static Fetched fetchRange(uint16_t port, uint64_t from, uint16_t count) {
+        uint8_t req[ITCH_RETRANSMIT_REQUEST_BYTES];
+        buildRetransmitRequest(req, from, count);
+        return fetch(port, req, count);
     }
 
     uint16_t port() const { return port_; }
@@ -171,6 +248,19 @@ public:
     uint64_t resyncs() const { return locked([&] { return resyncs_; }); }
     // Sequences the service no longer held (stepped over, never applied).
     uint64_t lostMessages() const { return locked([&] { return lost_; }); }
+    // MoldUDP64 heartbeats received in this session.
+    uint64_t heartbeats() const { return locked([&] { return heartbeats_; }); }
+    // Whether MoldUDP64 End of Session arrived, and the last 'S' event code
+    // applied when it did (0 if none).
+    bool endOfSession() const { return locked([&] { return endOfSession_; }); }
+    char lastEventAtEndOfSession() const { return locked([&] { return eventAtEnd_; }); }
+    // The bytes of message `seq` as applied, or empty if it was not.
+    std::vector<uint8_t> received(uint64_t seq) const {
+        return locked([&] {
+            const auto it = received_.find(seq);
+            return it == received_.end() ? std::vector<uint8_t>{} : it->second;
+        });
+    }
     // The first thing that went wrong (feed drift, a failed connection), or
     // the symbols a loss left stale, or "".
     std::string error() const {
@@ -200,15 +290,44 @@ public:
     }
 
 private:
+    void stopSockets() {
+        for (int* fd : {&fd_, &reqFd_}) {
+            if (*fd >= 0) ::close(*fd);
+            *fd = -1;
+        }
+    }
+
     void recvLoop() {
         std::vector<uint8_t> buf(64 * 1024);
         while (running_.load()) {
-            const ssize_t n = ::recv(fd_, buf.data(), buf.size(), 0);
-            if (n <= 0) continue;  // timeout: look at running_ again
+            pollfd fds[2] = {{fd_, POLLIN, 0}, {reqFd_, POLLIN, 0}};
+            ::poll(fds, 2, 100);  // a timeout looks at running_ again
+            if (fds[0].revents & POLLIN) {
+                const ssize_t n = ::recv(fd_, buf.data(), buf.size(), 0);
+                if (n > 0 && listening_.load()) {
+                    const std::lock_guard<std::mutex> lock(mu_);
+                    onDatagram(buf.data(), static_cast<size_t>(n));
+                    recoverIfBehind();
+                }
+            }
+            if (fds[1].revents & POLLIN) {
+                const ssize_t n = ::recv(reqFd_, buf.data(), buf.size(), 0);
+                const std::lock_guard<std::mutex> lock(mu_);
+                if (n > 0) onAnswer(buf.data(), static_cast<size_t>(n));
+            }
+            // A UDP request may be lost or throttled: ask again on every pass.
             const std::lock_guard<std::mutex> lock(mu_);
-            onDatagram(buf.data(), static_cast<size_t>(n));
-            recoverIfBehind();
+            if (requestPort_ != 0) requestIfBehind();
         }
+    }
+
+    // A re-request's answer: an ordinary downstream packet, fed like a live
+    // one but never dropped on purpose and never counted as an arrival.
+    void onAnswer(const uint8_t* data, size_t len) {
+        const size_t before = pending_.size();
+        mold_.feedPacket(data, len);
+        recovered_ += pending_.size() - before;
+        applyContiguous();
     }
 
     void onDatagram(const uint8_t* data, size_t len) {
@@ -219,12 +338,18 @@ private:
         }
         if (h.messageCount == MOLD_HEARTBEAT) {
             // Its sequence is the next one the publisher will use.
+            ++heartbeats_;
             if (h.sequenceNumber > 0) highest_ = std::max(highest_, h.sequenceNumber - 1);
-        } else if (h.messageCount != MOLD_END_OF_SESSION) {
+        } else if (h.messageCount == MOLD_END_OF_SESSION) {
+            endOfSession_ = true;
+            eventAtEnd_ = events_.empty() ? '\0' : events_.back();
+        } else {
             arrivals_.push_back(h.sequenceNumber);
             highest_ = std::max(highest_, h.sequenceNumber + h.messageCount - 1);
-            const auto hit = drop_.lower_bound(h.sequenceNumber);
-            if (hit != drop_.end() && *hit < h.sequenceNumber + h.messageCount) {
+            const auto from = drop_.lower_bound(h.sequenceNumber);
+            const auto to = drop_.lower_bound(h.sequenceNumber + h.messageCount);
+            if (from != to) {
+                drop_.erase(from, to);
                 ++dropped_;
                 return;
             }
@@ -238,7 +363,10 @@ private:
         const uint64_t front = mold_.nextExpectedSequence();
         while (!pending_.empty() && pending_.begin()->first < front) {
             apply(pending_.begin()->second);
-            pending_.erase(pending_.begin());
+            if (!pending_.begin()->second.empty())
+                received_.insert(pending_.extract(pending_.begin()));
+            else
+                pending_.erase(pending_.begin());
         }
     }
 
@@ -287,6 +415,10 @@ private:
 
     // A hole is open below what has arrived: fetch it.
     void recoverIfBehind() {
+        if (requestPort_ != 0) {
+            requestIfBehind();
+            return;
+        }
         if (retransmitPort_ == 0) return;
         for (uint64_t from = mold_.nextExpectedSequence(); from <= highest_;
              from = mold_.nextExpectedSequence()) {
@@ -296,6 +428,27 @@ private:
         }
     }
 
+    // One UDP request for the front's hole, unless the same front was asked
+    // for within the last 50 ms (the server throttles each source).
+    void requestIfBehind() {
+        const uint64_t from = mold_.nextExpectedSequence();
+        if (from > highest_) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (from == askedFrom_ && now - askedAt_ < std::chrono::milliseconds(50)) return;
+        askedFrom_ = from;
+        askedAt_ = now;
+        uint8_t req[MOLD_HEADER_BYTES];   // the request is a header: session, seq, count
+        moldWriteHeader(req, session_, from,
+                        static_cast<uint16_t>(std::min<uint64_t>(highest_ - from + 1, 256)));
+        sockaddr_in to{};
+        to.sin_family = AF_INET;
+        to.sin_port = htons(requestPort_);
+        ::inet_pton(AF_INET, "127.0.0.1", &to.sin_addr);
+        if (::sendto(reqFd_, req, sizeof(req), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to)) !=
+            static_cast<ssize_t>(sizeof(req)))
+            fail("re-request: sendto port " + std::to_string(requestPort_) + " failed");
+    }
+
     // One SoupBinTCP connection: log in, ask for [from, from + count), and feed
     // each SequencedData packet back as a one-message MoldUDP64 packet. A held
     // range comes back whole and the connection stays open. A range the service
@@ -303,29 +456,42 @@ private:
     // then End of Session: the numbers below that part are lost, and are fed as
     // empty placeholders so the front can pass them. False when nothing moved.
     bool recover(uint64_t from, uint16_t count) {
-        const int fd = connectLoopback(retransmitPort_);
-        if (fd < 0) return fail("retransmission: cannot connect to port " +
-                                std::to_string(retransmitPort_));
+        const Fetched f = fetchRange(retransmitPort_, from, count);
+        if (!f.connected) return fail("retransmission: cannot connect to port " +
+                                      std::to_string(retransmitPort_));
+        if (f.rejected) fail("retransmission: login rejected");
+        const uint64_t held = f.ended ? from + count - f.messages.size() : from;
+        for (uint64_t seq = from; seq < held; ++seq) feedRecovered(seq, nullptr, 0);
+        for (size_t k = 0; k < f.messages.size(); ++k) {
+            if (feedRecovered(held + k, f.messages[k].data(), f.messages[k].size())) ++recovered_;
+        }
+        return held > from || !f.messages.empty();
+    }
+
+    // Log in to a SoupBinTCP service on `port` with the current session, send
+    // `request` (an 11-byte 'R', or nothing for the snapshot service), and read
+    // Sequenced Data until End of Session, `count` payloads (0: no limit), a
+    // close or a 1 s silence.
+    static Fetched fetch(uint16_t port, const uint8_t* request, size_t count = 0) {
+        Fetched f;
+        const int fd = connectLoopback(port);
+        if (fd < 0) return f;
+        f.connected = true;
         uint8_t out[3 + SOUP_SIZE_LOGIN_REQUEST_PAYLOAD + 3 + ITCH_RETRANSMIT_REQUEST_BYTES];
         size_t n = soupWriteLoginRequest(out, "", "", "", 0);  // blank session = the current one
-        uint8_t req[ITCH_RETRANSMIT_REQUEST_BYTES];
-        buildRetransmitRequest(req, from, count);
-        n += soupWriteEnvelope(out + n, SOUP_PT_UNSEQUENCED_DATA, req, sizeof(req));
-        const bool sent = ::send(fd, out, n, MSG_NOSIGNAL) == static_cast<ssize_t>(n);
-
-        std::vector<std::vector<uint8_t>> got;
-        bool ended = false;
-        bool done = !sent;
+        if (request)
+            n += soupWriteEnvelope(out + n, SOUP_PT_UNSEQUENCED_DATA, request,
+                                   ITCH_RETRANSMIT_REQUEST_BYTES);
+        bool done = ::send(fd, out, n, MSG_NOSIGNAL) != static_cast<ssize_t>(n);
         SoupBinTcpFramer framer;
         framer.setOnPacket([&](const SoupPacket& pkt) {
             if (pkt.type == SOUP_PT_LOGIN_REJECTED) {
-                done = true;
-                fail("retransmission: login rejected");
+                done = f.rejected = true;
             } else if (pkt.type == SOUP_PT_END_OF_SESSION) {
-                done = ended = true;
+                done = f.ended = true;
             } else if (pkt.type == SOUP_PT_SEQUENCED_DATA) {
-                got.emplace_back(pkt.payload, pkt.payload + pkt.payloadLen);
-                if (got.size() == count) done = true;
+                f.messages.emplace_back(pkt.payload, pkt.payload + pkt.payloadLen);
+                if (f.messages.size() == count) done = true;
             }
         });
         char buf[4096];
@@ -334,12 +500,7 @@ private:
             if (r <= 0 || !framer.feed(buf, static_cast<size_t>(r))) break;  // timeout or close
         }
         ::close(fd);
-        const uint64_t held = ended ? from + count - got.size() : from;
-        for (uint64_t seq = from; seq < held; ++seq) feedRecovered(seq, nullptr, 0);
-        for (size_t k = 0; k < got.size(); ++k) {
-            if (feedRecovered(held + k, got[k].data(), got[k].size())) ++recovered_;
-        }
-        return held > from || !got.empty();
+        return f;
     }
 
     // True when the message was new to the subscriber.
@@ -381,8 +542,10 @@ private:
 
     const std::string session_;
     int fd_{-1};
+    int reqFd_{-1};
     uint16_t port_{0};
     std::atomic<bool> running_{false};
+    std::atomic<bool> listening_{true};
     std::thread thread_;
 
     mutable std::mutex mu_;  // everything below
@@ -396,6 +559,13 @@ private:
     std::vector<uint64_t> arrivals_;
     std::set<uint64_t> drop_;
     uint16_t retransmitPort_{0};
+    uint16_t requestPort_{0};
+    uint64_t askedFrom_{0};
+    std::chrono::steady_clock::time_point askedAt_{};
+    uint64_t heartbeats_{0};
+    bool endOfSession_{false};
+    char eventAtEnd_{'\0'};
+    std::map<uint64_t, std::vector<uint8_t>> received_;  // applied, by sequence
     uint64_t highest_{0};  // the highest sequence known to exist
     uint64_t dropped_{0};
     uint64_t recovered_{0};

@@ -652,6 +652,18 @@ int main(int argc, char* argv[]) {
         admin.addMetric("itchResyncs", [f] { return f->resyncs(); });
         admin.addMetric("itchSeqPersists", [f] { return f->seqPersists(); });
         admin.addMetric("itchHalted", [f] { return uint64_t{f->halted()}; });
+        admin.addMetric("itchHeartbeatsSent", [f] { return f->heartbeatsSent(); });
+        if (!itch.storeFile.empty())   // 1: the store stopped appending (disk full); Rule 13.7
+            admin.addMetric("itchStoreFailed", [f] { return uint64_t{f->journal().storeFailed()}; });
+        if (itch.snapshotPort != 0)
+            admin.addMetric("itchSnapshotsServed", [f] { return f->snapshotsServed(); });
+        if (const MoldRequestServer* r = f->moldRequestServer()) {
+            admin.addMetric("itchRequestsServed", [r] { return r->requestsServed(); });
+            admin.addMetric("itchRequestsIgnored", [r] { return r->requestsIgnored(); });
+            admin.addMetric("itchRequestsThrottled", [r] { return r->requestsThrottled(); });
+            admin.addMetric("itchRequestMessagesResent", [r] { return r->messagesResent(); });
+            admin.addMetric("itchRequestSendFailures", [r] { return r->sendFailures(); });
+        }
     }
     // Loopback unless widened. The Docker image sets OB_ADMIN_BIND=0.0.0.0: a
     // published port or a k8s probe arrives on the container's interface, not

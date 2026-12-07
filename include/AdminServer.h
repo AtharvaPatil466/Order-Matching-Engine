@@ -61,7 +61,8 @@ public:
     // /readyz returns 200 when ready, 503 otherwise.
     void setReady(bool r) { ready_.store(r, std::memory_order_release); }
 
-    // One more counter or gauge on /metrics, as "name":value, read on every
+    // One more counter or gauge on /metrics, as "name":value, and on
+    // /prometheus as an untyped sample of the same name, read on every
     // request from the admin thread (so `read` must be safe there: an atomic).
     // For what the engine does not own: the gateway's report queue, the ITCH
     // feed. Call before start().

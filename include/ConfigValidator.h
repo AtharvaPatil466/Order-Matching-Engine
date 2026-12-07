@@ -271,6 +271,12 @@ struct ItchFeedFlags {
     std::string retransmitPort;  // --itch-retransmit-port P     (OB_ITCH_RETRANSMIT_PORT)
     std::string retransmitBind;  // --itch-retransmit-bind ADDR  (OB_ITCH_RETRANSMIT_BIND)
     std::string ttl;             // --itch-ttl N                 (OB_ITCH_TTL)
+    std::string store;           // --itch-store PATH            (OB_ITCH_STORE)
+    std::string requestPort;     // --itch-request-port P        (OB_ITCH_REQUEST_PORT)
+    std::string requestBind;     // --itch-request-bind ADDR     (OB_ITCH_REQUEST_BIND)
+    std::string snapshotPort;    // --itch-snapshot-port P       (OB_ITCH_SNAPSHOT_PORT)
+    std::string snapshotBind;    // --itch-snapshot-bind ADDR    (OB_ITCH_SNAPSHOT_BIND)
+    std::string heartbeatMs;     // --itch-heartbeat-ms N        (OB_ITCH_HEARTBEAT_MS)
 };
 
 inline constexpr const char* kDefaultItchSession = "OBENGINE";
@@ -285,6 +291,12 @@ struct ItchFeedSettings {
     std::string seqFile;                       // "" only with --no-journal
     std::string retransmitBind = "127.0.0.1";  // loopback, like the admin port
     uint16_t retransmitPort = 0;               // 0: no retransmission service
+    std::string storeFile;                     // "": the re-request window is in memory only
+    std::string requestBind = "127.0.0.1";     // UDP MoldUDP64 re-request (Rule 13.8)
+    uint16_t requestPort = 0;                  // 0: no re-request server
+    std::string snapshotBind = "127.0.0.1";    // late-joiner snapshots (Rule 13.11)
+    uint16_t snapshotPort = 0;                 // 0: no snapshot service
+    uint32_t heartbeatMs = 1000;               // idle time before a heartbeat; 0: none
 };
 
 namespace detail {
@@ -301,6 +313,26 @@ inline bool isIpv4(const std::string& text) {
     return ::inet_pton(AF_INET, text.c_str(), &addr) == 1;
 }
 
+// One of the feed's listening services: a port where 0 runs none, and a bind
+// that is loopback unless set and refused without a service to bind.
+inline void checkItchService(const std::string& portText, const std::string& bindText,
+                             const char* portFlag, const char* bindFlag, const char* service,
+                             uint16_t& port, std::string& bind, ConfigValidationResult& result) {
+    if (!portText.empty() && !parseWhole(portText, port)) {
+        result.fail(std::string(portFlag) + " '" + portText + "': not a number from 0 to 65535 "
+                    "(0 runs no " + service + ")");
+    }
+    if (bindText.empty()) return;
+    if (!isIpv4(bindText)) {
+        result.fail(std::string(bindFlag) + " '" + bindText + "': not an IPv4 address");
+    } else if (port == 0) {
+        result.fail(std::string(bindFlag) + " is set but there is no " + service + ": set " +
+                    portFlag + ", or remove it");
+    } else {
+        bind = bindText;
+    }
+}
+
 }  // namespace detail
 
 // Check the --itch-* values. `journalWaived` is --no-journal: only then may the
@@ -313,7 +345,10 @@ inline ItchFeedSettings validateItchFeed(const ItchFeedFlags& f, bool journalWai
         const std::pair<const char*, const std::string*> options[] = {
             {"--itch-session", &f.session}, {"--itch-seq-file", &f.seqFile},
             {"--itch-retransmit-port", &f.retransmitPort},
-            {"--itch-retransmit-bind", &f.retransmitBind}, {"--itch-ttl", &f.ttl}};
+            {"--itch-retransmit-bind", &f.retransmitBind}, {"--itch-ttl", &f.ttl},
+            {"--itch-store", &f.store}, {"--itch-request-port", &f.requestPort},
+            {"--itch-request-bind", &f.requestBind}, {"--itch-snapshot-port", &f.snapshotPort},
+            {"--itch-snapshot-bind", &f.snapshotBind}, {"--itch-heartbeat-ms", &f.heartbeatMs}};
         for (const auto& [flag, value] : options) {
             if (!value->empty()) {
                 result.fail(std::string(flag) + " is set but the ITCH feed is off: set "
@@ -358,24 +393,47 @@ inline ItchFeedSettings validateItchFeed(const ItchFeedFlags& f, bool journalWai
         s.seqFile = f.seqFile;
     }
 
-    if (!f.retransmitPort.empty() && !detail::parseWhole(f.retransmitPort, s.retransmitPort)) {
-        result.fail("--itch-retransmit-port '" + f.retransmitPort + "': not a number from 0 to "
-                    "65535 (0 runs no retransmission service)");
-    }
-    if (!f.retransmitBind.empty()) {
-        if (!detail::isIpv4(f.retransmitBind)) {
-            result.fail("--itch-retransmit-bind '" + f.retransmitBind +
-                        "': not an IPv4 address");
-        } else if (s.retransmitPort == 0) {
-            result.fail("--itch-retransmit-bind is set but there is no retransmission service: "
-                        "set --itch-retransmit-port, or remove it");
+    // The store is numbered in the feed's session, which only the sequence
+    // file carries across a restart; without one a restart numbers from 1 into
+    // a store that already holds 1. A store without a sequence file refuses.
+    if (!f.store.empty()) {
+        if (f.seqFile.empty()) {
+            result.fail("--itch-store needs --itch-seq-file: the store is numbered in the feed's "
+                        "session, which only the sequence file carries across a restart; set "
+                        "--itch-seq-file PATH (OB_ITCH_SEQ_FILE), or remove --itch-store");
+        } else if (f.store == f.seqFile) {
+            result.fail("--itch-store is the sequence file '" + f.seqFile + "': give each its own "
+                        "path");
+        } else if (!isJournalPathWritable(f.store)) {
+            result.fail("--itch-store '" + f.store +
+                        "': parent directory does not exist or is not writable");
         } else {
-            s.retransmitBind = f.retransmitBind;
+            s.storeFile = f.store;
         }
     }
 
+    detail::checkItchService(f.retransmitPort, f.retransmitBind, "--itch-retransmit-port",
+                             "--itch-retransmit-bind", "retransmission service", s.retransmitPort,
+                             s.retransmitBind, result);
+    detail::checkItchService(f.requestPort, f.requestBind, "--itch-request-port",
+                             "--itch-request-bind", "UDP re-request server", s.requestPort,
+                             s.requestBind, result);
+    detail::checkItchService(f.snapshotPort, f.snapshotBind, "--itch-snapshot-port",
+                             "--itch-snapshot-bind", "snapshot service", s.snapshotPort,
+                             s.snapshotBind, result);
+
     if (!f.ttl.empty() && !detail::parseWhole(f.ttl, s.ttl)) {
         result.fail("--itch-ttl '" + f.ttl + "': not a number from 0 to 255 (the multicast TTL)");
+    }
+
+    // A subscriber learns of a lost last datagram only from the next
+    // heartbeat; past a minute that is no longer what a heartbeat is for.
+    constexpr uint32_t kMaxHeartbeatMs = 60000;
+    if (!f.heartbeatMs.empty() &&
+        (!detail::parseWhole(f.heartbeatMs, s.heartbeatMs) || s.heartbeatMs > kMaxHeartbeatMs)) {
+        result.fail("--itch-heartbeat-ms '" + f.heartbeatMs + "': not a number from 0 to " +
+                    std::to_string(kMaxHeartbeatMs) + " (milliseconds idle before a heartbeat; "
+                    "0 sends none)");
     }
     return s;
 }

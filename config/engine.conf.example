@@ -97,6 +97,19 @@ gateway_port    = 9001
 # itch_retransmit_port      = 26401
 # itch_retransmit_bind      = 127.0.0.1
 # itch_ttl                  = 1
+# Tier 2 (docs/MatchingRules.md Rules 13.7-13.11). The store keeps every
+# message on disk so re-requests reach back across restarts (it needs
+# itch_seq_file; without it only the last 65536 messages of this engine life
+# are held, in memory). The UDP re-request server answers standard 20-byte
+# MoldUDP64 requests; keep it on loopback unless the network in front of it
+# filters spoofed sources (Rule 13.8). The snapshot service gives a late joiner
+# the book. A port of 0 runs none.
+# itch_store                = /var/lib/orderengine/itch.store
+# itch_request_port         = 26402
+# itch_request_bind         = 127.0.0.1
+# itch_snapshot_port        = 26403
+# itch_snapshot_bind        = 127.0.0.1
+# itch_heartbeat_ms         = 1000
 
 # ── Journaling ───────────────────────────────────────────────────────────────
 # The journal is --journal / OB_JOURNAL_PATH, required unless --no-journal.

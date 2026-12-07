@@ -164,6 +164,21 @@ int main(int argc, char* argv[]) {
         {"--itch-retransmit-bind", "ADDR",
          "retransmission listen address (default 127.0.0.1) [OB_ITCH_RETRANSMIT_BIND]"},
         {"--itch-ttl", "N", "multicast TTL, 0 to 255 (default 1) [OB_ITCH_TTL]"},
+        {"--itch-store", "PATH",
+         "every message the feed sends, on disk, for re-requests across restarts; needs "
+         "--itch-seq-file (default: the last 65536 in memory) [OB_ITCH_STORE]"},
+        {"--itch-request-port", "P",
+         "UDP MoldUDP64 re-request port; 0 runs none (default 0) [OB_ITCH_REQUEST_PORT]"},
+        {"--itch-request-bind", "ADDR",
+         "re-request listen address (default 127.0.0.1) [OB_ITCH_REQUEST_BIND]"},
+        {"--itch-snapshot-port", "P",
+         "SoupBinTCP book snapshot port for late joiners; 0 runs none (default 0) "
+         "[OB_ITCH_SNAPSHOT_PORT]"},
+        {"--itch-snapshot-bind", "ADDR",
+         "snapshot listen address (default 127.0.0.1) [OB_ITCH_SNAPSHOT_BIND]"},
+        {"--itch-heartbeat-ms", "MS",
+         "heartbeat after this long with nothing sent, 0 to 60000; 0 sends none (default 1000) "
+         "[OB_ITCH_HEARTBEAT_MS]"},
         {"--role", "ROLE", "removed with replication; any value refuses to boot [OB_NODE_ROLE]"},
         {"--help", nullptr, "this message"},
     };
@@ -318,11 +333,18 @@ int main(int argc, char* argv[]) {
     {
         ConfigValidationResult vr;
         itch = validateItchFeed(
-            {setting("--itch-dest", "itch_dest", ""), setting("--itch-session", "itch_session", ""),
-             setting("--itch-seq-file", "itch_seq_file", ""),
-             setting("--itch-retransmit-port", "itch_retransmit_port", ""),
-             setting("--itch-retransmit-bind", "itch_retransmit_bind", ""),
-             setting("--itch-ttl", "itch_ttl", "")},
+            {.dest = setting("--itch-dest", "itch_dest", ""),
+             .session = setting("--itch-session", "itch_session", ""),
+             .seqFile = setting("--itch-seq-file", "itch_seq_file", ""),
+             .retransmitPort = setting("--itch-retransmit-port", "itch_retransmit_port", ""),
+             .retransmitBind = setting("--itch-retransmit-bind", "itch_retransmit_bind", ""),
+             .ttl = setting("--itch-ttl", "itch_ttl", ""),
+             .store = setting("--itch-store", "itch_store", ""),
+             .requestPort = setting("--itch-request-port", "itch_request_port", ""),
+             .requestBind = setting("--itch-request-bind", "itch_request_bind", ""),
+             .snapshotPort = setting("--itch-snapshot-port", "itch_snapshot_port", ""),
+             .snapshotBind = setting("--itch-snapshot-bind", "itch_snapshot_bind", ""),
+             .heartbeatMs = setting("--itch-heartbeat-ms", "itch_heartbeat_ms", "")},
             journalWaived, vr);
         if (!vr.ok) {
             std::cerr << "[ITCH] FATAL: refusing to start:\n";
@@ -525,11 +547,26 @@ int main(int argc, char* argv[]) {
     // call is on the gateway's event thread (pumpReports, TcpGateway.cpp);
     // main hands the publisher over before that thread starts.
     if (itch.enabled) {
+        // Named, so a field added to the config can never take another's value.
         itchFeed = std::make_unique<ItchVenueFeed>(ItchVenueFeedConfig{
-            itch.session, itch.destIp, itch.destPort, itch.ttl, itch.seqFile,
-            /*seqReserveBlock=*/65536, /*retransmitCapacity=*/size_t{1} << 16,
-            /*retransmit=*/itch.retransmitPort != 0, itch.retransmitBind, itch.retransmitPort,
-            /*retransmitStoreFile=*/std::string{}});
+            .session = itch.session,
+            .destIp = itch.destIp,
+            .destPort = itch.destPort,
+            .ttl = itch.ttl,
+            .seqFile = itch.seqFile,
+            .seqReserveBlock = 65536,
+            .retransmitCapacity = size_t{1} << 16,
+            .retransmit = itch.retransmitPort != 0,
+            .retransmitBind = itch.retransmitBind,
+            .retransmitPort = itch.retransmitPort,
+            .retransmitStoreFile = itch.storeFile,
+            .snapshot = itch.snapshotPort != 0,
+            .snapshotBind = itch.snapshotBind,
+            .snapshotPort = itch.snapshotPort,
+            .moldRequest = itch.requestPort != 0,
+            .moldRequestBind = itch.requestBind,
+            .moldRequestPort = itch.requestPort,
+            .heartbeatIntervalNs = uint64_t{itch.heartbeatMs} * 1'000'000});
         std::string err;
         std::vector<BookSnapshotEvent> startOfDay;
         try {
@@ -552,7 +589,18 @@ int main(int argc, char* argv[]) {
         if (itchFeed->retransmitPort() != 0)
             std::cout << "; retransmission on " << itch.retransmitBind << ":"
                       << itchFeed->retransmitPort();
-        std::cout << "\n";
+        if (const MoldRequestServer* r = itchFeed->moldRequestServer())
+            std::cout << "; UDP re-request on " << itch.requestBind << ":" << r->boundPort();
+        if (itchFeed->snapshotPort() != 0)
+            std::cout << "; snapshots on " << itch.snapshotBind << ":" << itchFeed->snapshotPort();
+        std::cout << "; "
+                  << (itch.storeFile.empty() ? "re-requests served from memory only"
+                                             : "re-requests served from the store " + itch.storeFile)
+                  << "; "
+                  << (itch.heartbeatMs == 0 ? std::string("no heartbeats")
+                                            : "heartbeat every " + std::to_string(itch.heartbeatMs) +
+                                                  " ms idle")
+                  << "\n";
         itchFeed->releasePublishThread();
     }
     for (size_t s = 0; s < numSymbols; ++s) {

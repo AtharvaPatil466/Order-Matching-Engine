@@ -550,10 +550,12 @@ void test_MissedRangeComesBackOverSoupBin() {
             const std::vector<uint8_t>& missed = packets[seq - 1];
             CHECK((message == std::vector<uint8_t>(missed.begin() + MOLD_HEADER_BYTES + 2, missed.end())));
             // Applied as the subscriber would: back through its sequencer.
-            std::vector<uint8_t> pkt(MOLD_HEADER_BYTES + 2 + message.size());
+            // Fixed-size header first, message appended: sizing the vector by
+            // message.size() trips GCC 13's -Werror=array-bounds (false positive).
+            std::vector<uint8_t> pkt(MOLD_HEADER_BYTES + 2);
             moldWriteHeader(pkt.data(), "VENUE", seq, 1);
             writeU16BE(pkt.data() + MOLD_HEADER_BYTES, static_cast<uint16_t>(message.size()));
-            std::copy(message.begin(), message.end(), pkt.begin() + MOLD_HEADER_BYTES + 2);
+            pkt.insert(pkt.end(), message.begin(), message.end());
             CHECK(sub.feedPacket(pkt.data(), pkt.size()));
         }
         CHECK(sub.nextExpectedSequence() == 7);

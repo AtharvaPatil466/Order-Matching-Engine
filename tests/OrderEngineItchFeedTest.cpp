@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
@@ -106,10 +107,38 @@ struct Files {
     }
 };
 
+// A file's bytes, and whether it existed, so a failed boot can be undone.
+struct Saved {
+    bool        existed = false;
+    std::string bytes;
+};
+
+Saved save(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    return {true, std::string(std::istreambuf_iterator<char>(in), {})};
+}
+
+void restore(const std::string& path, const Saved& s) {
+    if (!s.existed) {
+        std::remove(path.c_str());
+        return;
+    }
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << s.bytes;
+}
+
 // Boot on the first slot from `firstSlot` (five tries) whose ports are free.
+// An attempt that a taken port refuses may already have started the feed,
+// which reserves a sequence block in the seq file: the next slot must find the
+// files as this boot did, or a first boot resumes as a restart (a resync per
+// symbol, numbering past the reservation).
 void boot(Engine& e, const Files& files, const ItchFeedClient& client, int firstSlot,
           const std::vector<std::string>& extra = {}) {
+    const Saved seq = save(files.seq);
+    const Saved journal = save(files.journal);
     for (int slot = firstSlot; slot < firstSlot + 5; ++slot) {
+        restore(files.seq, seq);
+        restore(files.journal, journal);
         const Ports p{static_cast<uint16_t>(kFirstPort + slot),
                       static_cast<uint16_t>(kFirstPort + 30 + slot),
                       static_cast<uint16_t>(kFirstPort + 60 + slot)};

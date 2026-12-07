@@ -400,7 +400,12 @@ std::string AdminServer::buildHttpResponse(const std::string& body,
 }
 
 std::string AdminServer::generatePrometheusResponse() const {
-    return MetricsRegistry::instance().exportPrometheus();
+    std::string out = MetricsRegistry::instance().exportPrometheus();
+    // The addMetric values too, under their /metrics names. Some count, some
+    // are a state (itchHalted), so they go out untyped.
+    for (const auto& [name, read] : extraMetrics_)
+        out += "# TYPE " + name + " untyped\n" + name + " " + std::to_string(read()) + "\n";
+    return out;
 }
 
 std::string AdminServer::generateHealthResponse() const {

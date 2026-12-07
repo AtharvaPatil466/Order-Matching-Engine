@@ -247,6 +247,10 @@ set_tests_properties(NoFixedTmpPathsTest PROPERTIES TIMEOUT 30 LABELS "project")
 add_test(NAME NoTestSuppressionsTest
          COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/no_test_suppressions.sh ${CMAKE_SOURCE_DIR})
 set_tests_properties(NoTestSuppressionsTest PROPERTIES TIMEOUT 30 LABELS "project")
+add_test(NAME NoTestSuppressionsSelfTest
+         COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/no_test_suppressions_selftest.sh
+                 ${CMAKE_CURRENT_SOURCE_DIR})
+set_tests_properties(NoTestSuppressionsSelfTest PROPERTIES TIMEOUT 30 LABELS "project")
 
 add_test(NAME AdminBindsLoopbackTest
          COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/admin_binds_loopback.sh
@@ -1262,6 +1266,34 @@ enable_assertions(ItchVenueFeedTest)
 add_test(NAME ItchVenueFeedTest COMMAND ItchVenueFeedTest)
 set_tests_properties(ItchVenueFeedTest PROPERTIES TIMEOUT 60
                      LABELS "project;protocol;integration;recovery")
+# The file-backed retransmission store: re-requests answered from disk however
+# old, across a restart, a crash's sequence hole, a torn tail and a full disk.
+add_executable(MoldStoreTest MoldStoreTest.cpp)
+target_link_libraries(MoldStoreTest PRIVATE OrderMatcher)
+enable_assertions(MoldStoreTest)
+add_test(NAME MoldStoreTest COMMAND MoldStoreTest)
+set_tests_properties(MoldStoreTest PROPERTIES TIMEOUT 60
+                     LABELS "project;protocol;integration;recovery")
+
+# The standard MoldUDP64 re-request over UDP: a 20-byte request, downstream
+# packets back from the feed's journal; malformed requests ignored, the answer
+# capped and rate-limited (it is a UDP amplifier).
+add_executable(MoldRequestServerTest MoldRequestServerTest.cpp)
+target_link_libraries(MoldRequestServerTest PRIVATE OrderMatcher)
+enable_assertions(MoldRequestServerTest)
+add_test(NAME MoldRequestServerTest COMMAND MoldRequestServerTest)
+set_tests_properties(MoldRequestServerTest PROPERTIES TIMEOUT 60
+                     LABELS "project;protocol;integration;recovery")
+
+# The venue feed fills its datagrams: messages wait for the next tick() or a
+# full datagram, numbered and journaled at publish time; a system event and
+# stop() send what is pending; a halt sends only what the reservation covers.
+add_executable(ItchVenueFeedBatchTest ItchVenueFeedBatchTest.cpp)
+target_link_libraries(ItchVenueFeedBatchTest PRIVATE OrderMatcher)
+enable_assertions(ItchVenueFeedBatchTest)
+add_test(NAME ItchVenueFeedBatchTest COMMAND ItchVenueFeedBatchTest)
+set_tests_properties(ItchVenueFeedBatchTest PROPERTIES TIMEOUT 120
+                     LABELS "project;protocol;integration;recovery")
 # P3-1: ITCH publication decoupled from the matching thread (async ring +
 # dedicated publisher thread; matching thread only does a non-blocking push)
 add_executable(ItchPublisherAsyncTest ItchPublisherAsyncTest.cpp)
@@ -1828,6 +1860,17 @@ gtest_discover_tests(ItchFeedClientTest
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
     PROPERTIES LABELS "project\;protocol\;recovery" TIMEOUT 30)
 
+# A late joiner can get the book: the feed-side mirror built from the feed's
+# own messages, the SoupBinTCP snapshot service, and both through ItchVenueFeed.
+# Port 0, or 32600-32699 for a destination nobody binds.
+add_executable(ItchSnapshotTest ItchSnapshotTest.cpp)
+target_link_libraries(ItchSnapshotTest PRIVATE OrderMatcher gtest_main)
+enable_assertions(ItchSnapshotTest)
+gtest_discover_tests(ItchSnapshotTest
+    DISCOVERY_TIMEOUT 60
+    XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
+    PROPERTIES LABELS "project\;protocol\;recovery" TIMEOUT 60)
+
 # OrderEngine's --itch-* flags fail closed: validateItchFeed rule by rule, then
 # the binary refusing bad values from flags and the environment, naming the flag.
 add_executable(OrderEngineItchFlagsTest OrderEngineItchFlagsTest.cpp)
@@ -1853,6 +1896,22 @@ target_compile_definitions(OrderEngineItchFeedTest PRIVATE
 add_dependencies(OrderEngineItchFeedTest OrderEngine)
 enable_assertions(OrderEngineItchFeedTest)
 gtest_discover_tests(OrderEngineItchFeedTest
+    DISCOVERY_TIMEOUT 60
+    XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
+    PROPERTIES LABELS "project\;integration\;protocol\;recovery" TIMEOUT 120)
+
+# Tier 2 of the binary's ITCH feed, end to end (OrderEngineItchTier2Test.cpp):
+# a late joiner from --itch-snapshot-port equals /book, --itch-store serves the
+# same bytes across a restart, dropped datagrams come back over
+# --itch-request-port alone, a burst shares datagrams, an idle feed heartbeats
+# and a stop sends 'C' then End of Session. Ports 32700-32759.
+add_executable(OrderEngineItchTier2Test OrderEngineItchTier2Test.cpp)
+target_link_libraries(OrderEngineItchTier2Test PRIVATE OrderMatcher gtest_main)
+target_compile_definitions(OrderEngineItchTier2Test PRIVATE
+    ORDER_ENGINE_BIN="$<TARGET_FILE:OrderEngine>")
+add_dependencies(OrderEngineItchTier2Test OrderEngine)
+enable_assertions(OrderEngineItchTier2Test)
+gtest_discover_tests(OrderEngineItchTier2Test
     DISCOVERY_TIMEOUT 60
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
     PROPERTIES LABELS "project\;integration\;protocol\;recovery" TIMEOUT 120)

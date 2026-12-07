@@ -10,7 +10,7 @@
 
 ## 1. Summary
 
-The engine's core is an O(1) price-level array (`FlatPriceMap`), intrusive order lists, lock-free MPSC queues feeding thread-per-symbol workers, a CRC-32 journal replayed on boot, a session and auction state machine, self-trade prevention, a volatility breaker that checks every continuous print, and per-participant authentication on the order port. With `--itch-dest` it publishes an ITCH 5.0 / MoldUDP64 feed with SoupBinTCP retransmission. Around it sit library components that the binary does not switch on: pro-rata matching and market-maker roles, OCO links, hierarchical risk, fees, and a CAT trail. Those are tested as libraries and labelled as such below.
+The engine's core is an O(1) price-level array (`FlatPriceMap`), intrusive order lists, lock-free MPSC queues feeding thread-per-symbol workers, a CRC-32 journal replayed on boot, a session and auction state machine, self-trade prevention, a volatility breaker that checks every continuous print, and per-participant authentication on the order port. With `--itch-dest` it publishes an ITCH 5.0 / MoldUDP64 feed with SoupBinTCP and standard UDP re-requests, an on-disk retransmission store, late-joiner snapshots and heartbeats. Around it sit library components that the binary does not switch on: pro-rata matching and market-maker roles, OCO links, hierarchical risk, fees, and a CAT trail. Those are tested as libraries and labelled as such below.
 
 Compared with `main` before this round (`adc7b5b`), this branch **deleted** the second binary (`GatewayServer`), the FIX, OUCH and SBE codecs, the DPDK path, primary/backup replication, `JournalFollower`, `EpochStore`, LULD and wash-trade detection. Of the protocols, only the native binary protocol remains served. Replication was deleted rather than finished: it split the brain when a backup was merely slow, and a promoted backup kept applying the old primary's stream. Asking for a role (`--role`, `OB_NODE_ROLE`) now refuses to boot. <!-- claim:repl-refuses-role -->
 
@@ -40,13 +40,14 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 | Sessions, auctions, closing cross | Only with `--session-schedule` | `SessionSchedulerTest`, `EngineSessionScheduleConfigTest`, `UncrossOracleTest` · `src/SessionScheduler.cpp` |
 | MOC / LOC | Execute only with `--session-schedule`; without it nothing refuses them and nothing reaches the close (read from code, not tested) | `MocLocTest` · `src/OrderBook.cpp` |
 | GTD / DAY expiry | Yes: a sweep every second plus a maker-side check; DAY needs a schedule or an expiry | `EngineExpiresGtdTest`, `GatewayExpiresGtdTest`, `AdmissionTifTest` · MatchingRules §8 |
-| Shared-memory L2 feed `/orderbook_md` | Yes, published from the order port's event thread after durability | `MarketDataGapTest`, `GatewayMarketDataThreadTest` · `include/MarketDataPublisher.h` |
+| Shared-memory L2 feed `/orderbook_md` | Yes, published from the order port's event thread after durability; every entry names its symbol, and a book is republished from the gateway's snapshot after a dropped report <!-- claim:md-shm-resync --> | `MarketDataGapTest`, `GatewayMarketDataThreadTest`, `GatewayFeedResyncTest` · `include/MarketDataPublisher.h` |
 | Admin HTTP port | Yes, loopback by default, bearer token required | `AdminAuthTest`, `AdminBindsLoopbackTest` · `src/AdminServer.cpp` |
 | Webhook alerts | Plain HTTP only; `CapacityMonitor` can fire, the graduated switch cannot be engaged | `AlertDispatcherTest` · `src/main.cpp` |
 | Pro-rata matching, LMM/DMM roles | Library | `ProRataLevelTest`, `LmmDmmTest` · `src/OrderBook.cpp` |
 | OCO links | Library: no gateway message or admin route registers one | `OcoScopeTest` · `include/ContingencyManager.h` |
 | Hierarchical risk, fees, CAT trail, queue backpressure | Library; their admin endpoints were deleted because they always answered zero | `include/HierarchicalRiskManager.h`, `include/FeeEngine.h`, `include/CatReporter.h` |
-| ITCH 5.0 over MoldUDP64, SoupBinTCP retransmission | Yes, with `--itch-dest` (retransmission with `--itch-retransmit-port`); published from the order port's event thread after durability, counters on `/metrics` <!-- claim:itch-feed-binary --> | `OrderEngineItchFeedTest`, `OrderEngineItchFlagsTest`, `ItchVenueFeedTest` · `include/ItchVenueFeed.h`, `src/main.cpp` |
+| ITCH 5.0 over MoldUDP64, SoupBinTCP retransmission | Yes, with `--itch-dest` (retransmission with `--itch-retransmit-port`); published from the order port's event thread after durability, counters on `/metrics` and `/prometheus` <!-- claim:itch-feed-binary --> | `OrderEngineItchFeedTest`, `OrderEngineItchFlagsTest`, `ItchVenueFeedTest` · `include/ItchVenueFeed.h`, `src/main.cpp` |
+| ITCH tier 2: store, UDP re-request, snapshots, batching, heartbeats | Yes: `--itch-store` (re-requests across restarts), `--itch-request-port` (standard MoldUDP64 request over UDP), `--itch-snapshot-port` (late joiners), `--itch-heartbeat-ms`; messages share datagrams <!-- claim:itch-tier2-binary --> | `OrderEngineItchTier2Test`, `MoldStoreTest`, `MoldRequestServerTest`, `ItchSnapshotTest`, `ItchVenueFeedBatchTest` · `include/MoldPacketJournal.h`, `include/MoldRequestServer.h`, `include/ItchSnapshotService.h` |
 | Replication, FIX, OUCH, SBE, DPDK, `GatewayServer` | Deleted | `EngineRefusesReplicationRoleTest` (a role refuses to boot) |
 
 ### Codebase
@@ -303,12 +304,12 @@ Open on this commit.
 - Kill-switch throttle credit is not persisted.
 
 **Market data (ITCH)**
-- No snapshot request channel: a subscriber that joins late, or loses a range the retransmission service no longer holds, waits for a symbol's next resync marker or the next start of day (MatchingRules Rule 13.7).
-- The retransmission window is the last 65536 messages, in memory only, and is lost on restart.
-- One ITCH message per datagram: no batching, so a burst costs one `sendto` per message.
-- The re-request is a custom 11-byte SoupBinTCP UnsequencedData payload (`R`, start, count), not a standard MoldUDP64 request packet over UDP.
-- `/orderbook_md` still loses events silently when the gateway drops a report: it has no `onBookSnapshot` handling, so only the ITCH feed resyncs.
+- No A/B line redundancy: one MoldUDP64 stream, so a loss is recovered only by re-request.
+- No conflated (top-of-book) feed.
+- The UDP re-request server answers whatever source address a request carries, so on a routable address it is an amplifier unless the network filters spoofed sources (MatchingRules Rule 13.8); it binds loopback by default. It has no "unavailable" answer: a range it does not hold gets nothing.
+- Without `--itch-store` the re-request window is the last 65536 messages of the engine life, in memory; with it the store is never trimmed (it grows with every message; Runbook §8) and starting a new session means removing it with the sequence file.
 - No venue-wide `S` `Q`/`M`/`E` for the session's phases; each symbol gets an `H`.
+- `/orderbook_md` republishes a book only after the gateway dropped one of its reports: a reader lapped by the ring has no snapshot to ask for, and a republished snapshot carries no last trade.
 - The scheduled-transition case of `OrderEngineItchFeedTest` skips on a UTC weekend and in 00:00–00:05 (the binary has no clock seam); on this branch it has only been seen skipped.
 - A halted feed (sequence file not writable) is not covered by a binary-level test: its `[ITCH] HALTED` line and `itchHalted` gauge are read from code.
 

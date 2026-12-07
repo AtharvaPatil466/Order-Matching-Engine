@@ -1788,7 +1788,8 @@ If you change a matching rule, change the rule here in the same commit. Two spec
 
 The order-level feed is `ItchVenueFeed` (`include/ItchVenueFeed.h`): one `ItchPublisher` per
 book (`include/ItchPublisher.h`), all of them on one MoldUDP64 session. These rules are pinned
-by `tests/ItchVenueFeedTest.cpp` and `tests/ItchPublisherTest.cpp`.
+by `tests/ItchVenueFeedTest.cpp` and `tests/ItchPublisherTest.cpp`; Rules 13.8 to 13.10 by
+`tests/MoldRequestServerTest.cpp` and `tests/ItchVenueFeedBatchTest.cpp`; Rule 13.11 by `tests/ItchSnapshotTest.cpp`.
 
 ### Rule 13.1 — The feed hears a book's events only once they are durable
 
@@ -1806,8 +1807,8 @@ Every book's messages share one MoldUDP64 session, one sequence space and one pa
 so a subscriber tracks one next-expected sequence for the venue. A book's stock locate is its
 symbol id + 1 (symbol 0 is locate 1): locate 0 is ITCH's system-wide locate, which the venue's
 own system events (`S` `O` and the like) carry and no security does. A symbol id of 65535 or
-more, or one added twice, is refused when the book is added. Each ITCH message is its own
-datagram.
+more, or one added twice, is refused when the book is added. Messages share datagrams
+(Rule 13.9).
 
 ### Rule 13.3 — The start of day is the books as they stand, or nothing
 
@@ -1866,23 +1867,165 @@ halts before the packet that needed it and sends nothing more until a restart.
 
 ### Rule 13.7 — A missed range is re-requested over SoupBinTCP, and an unavailable one is said to be
 
-With retransmission on, the feed serves re-requests from its own journal, which holds the last
-`retransmitCapacity` messages, on a SoupBinTCP port bound to loopback unless configured
-otherwise. A re-request names a start and a count (at most 1024 are served per request). The
-subscriber sees:
+With retransmission on, the feed serves re-requests from its own journal, on a SoupBinTCP port
+bound to loopback unless configured otherwise. What the journal holds:
 
-- **The range is held:** one SoupBinTCP Sequenced Data packet per message, in sequence order,
-  each carrying the ITCH message byte for byte; the connection stays open for further requests.
-- **The range starts below what the journal holds** (evicted; from before a restart; or skipped
-  by the sequence reservation after a crash, Rule 13.6), **or the journal is empty:** the
-  messages the journal does hold from that range, in order, then End of Session (`Z`), and the
+- **In memory** (the default): the last `retransmitCapacity` messages of this engine life.
+- **With a retransmission store** (`retransmitStoreFile`, which needs the sequence file): every
+  message of the session since the store was created, across restarts, until the store is
+  removed. A datagram's messages are written to it in one `write(2)` immediately before the
+  datagram leaves, whatever sends it (a full datagram, `tick()`, a system event, the end of the
+  start of day, stop, the flush before a halt), so every number on the wire is in the store
+  first. It does not hold the numbers a crash skipped (Rule 13.6), numbers sent before the
+  store existed, the unflushed tail an operating-system crash can lose (the store never syncs:
+  a process crash loses nothing that was sent, and syncing on the thread that acknowledges
+  orders is what Rule 13.6 avoids), or numbers sent after the store failed to write.
+
+A re-request names a start and a count (at most 1024 are served per request). A SoupBinTCP
+Sequenced Data packet carries no sequence number, so the subscriber places each message by its
+position, and every answer is one run of consecutive numbers:
+
+- **The start is held:** one Sequenced Data packet per message, in sequence order, each carrying
+  the ITCH message byte for byte, from the start to the end of the range or to the first number
+  not held, whichever comes first; the connection stays open for further requests. An answer
+  shorter than the count stopped at a number not held (or not yet published): ask again from
+  the first number not received.
+- **The start is not held but is below the newest number sent** (evicted; from before a
+  restart without a store; skipped after a crash; lost from the store), **or the journal is
+  empty:** the held run
+  that ends the range, if the end of the range is held, then End of Session (`Z`), and the
   server closes the connection. Every number in the range below the first message received is
-  gone for good; asking again will not bring it back.
-- **The range is wholly above the journal** (not yet published): nothing; the live feed will
-  carry it.
+  gone for good; asking again will not bring it back. A range wholly inside a hole gets `Z`
+  alone, at once: a hole is never "not yet published", so a subscriber is never left waiting
+  for numbers that were never sent.
+- **The range is wholly above the newest number sent:** nothing; the live feed will carry it.
+  With a store, a number still waiting in the open datagram (Rule 13.9) is above the newest
+  number sent and is answered the same way until its datagram leaves; a subscriber only learns
+  of a number from a datagram or heartbeat that has left, so it never needs one.
+
+The store refuses to open, and the feed's `start()` fails naming the file, when the file belongs
+to another session, when a damaged record has whole records after it, when its numbers are out
+of order, when it holds a number the feed would send next or later (the sequence file was
+removed and the store was not), or when no sequence file is configured. Damaged or partial bytes
+after the last good record are a torn tail from a crash mid-write: cut back to the last whole
+record, logged (`mold_store_torn_tail`), and not an error. If a write fails later (a full
+disk), the part written is cut, the store appends nothing more until a restart (logged once as
+`mold_store_failed`), and the feed keeps publishing, that datagram included: the numbers it
+could not store are answered as unavailable. The feed halts on the sequence file (Rule 13.6) because a reused number would
+corrupt every subscriber silently; a store that cannot write only makes some numbers
+unavailable, which this rule already answers, so stopping the live feed for everyone would
+trade a recovery aid for the feed itself.
 
 A subscriber treats an unavailable range as superseded by each symbol's next resync marker
 (Rule 13.5): that symbol's book is unreliable from the hole until that marker, and exact again
 after it. After a restart the start of day carries one for every symbol (Rule 13.3). A
 subscriber that falls further behind than the journal while the feed keeps running gets no
-resync of its own: it must wait for the next one, as the feed has no snapshot request today.
+resync of its own: it waits for the next one or, where the venue runs the snapshot service,
+takes a snapshot (Rule 13.11).
+
+The MoldUDP64 re-request server (Rule 13.8) answers from the same journal but, like every
+MoldUDP64 request server, has no negative acknowledgement: it sends what it holds of the range
+and nothing for the rest. A subscriber that gets nothing back for a number below the feed's
+next sequence (or gets the range's later numbers and not its first) cannot tell a lost answer
+from an unavailable range; it asks the SoupBinTCP service, which says unavailable with `Z`, or
+treats the range as unavailable and waits for each symbol's next resync marker, as above.
+
+### Rule 13.8 — A missed range can also be re-requested with the standard MoldUDP64 request, over UDP
+
+With `moldRequest` on, the feed runs a MoldUDP64 request server (`include/MoldRequestServer.h`)
+on its journal, bound to loopback and an ephemeral port unless configured otherwise. A request
+is one UDP datagram of exactly 20 bytes, the downstream header's shape: the session (10 ASCII,
+space-padded), the first sequence number wanted (8 bytes, big-endian) and a message count
+(2 bytes, big-endian). The answer goes to the request's source address and port as ordinary
+MoldUDP64 downstream packets of the feed's session, each no larger than the MTU (1472 bytes),
+whose header number is its first message's: what the journal holds of the range, in sequence
+order, a new packet wherever the journal skips a number. Per request, at most 256 messages are
+answered; a subscriber that needs more asks again from the first number it still lacks.
+
+- A datagram that is not 20 bytes, names another session, or asks for 0 messages is ignored
+  and counted (`requestsIgnored`), never answered.
+- The server is a UDP amplifier: a 20-byte request with a forged source sends up to 256
+  messages (about six full datagrams) at whoever the source names. It therefore drops, without
+  answering, requests over a token bucket per source address (20 per second, bursts of 40) or
+  over one for the whole server (200 per second, bursts of 400), counted in
+  `requestsThrottled`. Before binding it to a routable address an operator must make sure
+  forged sources cannot reach it: only subscriber networks routed to it, ingress filtering of
+  spoofed addresses (BCP 38) on those networks, and a firewall rule admitting only the
+  subscribers' addresses to the port. Otherwise leave it on loopback and serve remote
+  subscribers through the SoupBinTCP service, whose TCP handshake proves the address.
+- The server answers on its own thread and socket, never on the publishing thread; a send that
+  would block is dropped and counted (`sendFailures`), and the subscriber asks again.
+
+### Rule 13.9 — Messages share a datagram, and none waits longer than one tick
+
+A message is numbered and journaled when it is published and joins the open datagram (with a
+retransmission store, it is written to the store immediately before that datagram leaves, Rule
+13.7). The
+datagram goes out when the next message would not fit within the MTU (1472 bytes of UDP
+payload, so one 1500-byte Ethernet frame), at the feed's next `tick()` (the binary calls it at
+the end of every pass of the gateway's event loop, at least every 10 ms), with every venue-wide
+system event (which therefore goes out at once, after whatever was pending), at the end of the
+start of day, and at stop. A subscriber therefore sees a message at most one event-loop pass
+after the gateway released it. `nextSequence()` is the number the next message will carry,
+pending messages included, and `messagesSent()` counts messages numbered, pending included.
+Every number is covered by the durable reservation before it is assigned (Rule 13.6); when a
+reservation cannot be made durable, the open datagram, all of it covered, is sent and the feed
+halts before the number it could not cover. A number is never sent twice or under another
+message.
+
+### Rule 13.10 — An idle feed heartbeats, and an orderly stop ends the session
+
+When nothing has gone out for `heartbeatIntervalNs` (1 s by default; 0 disables it), the next
+`tick()` sends a MoldUDP64 heartbeat (message count 0) carrying the next sequence number, and
+again after each further interval of silence. A heartbeat consumes no number. A subscriber
+whose next expected number is below a heartbeat's has lost the messages in between, even if no
+later data arrived, and recovers them as from any gap. An orderly stop sends what is pending
+(so `S` `C`, when the binary sends it, is the last message) and then MoldUDP64 End of Session
+(message count 0xFFFF) carrying the next number. A halted feed sends neither. A restart with
+the sequence file continues the same session after its End of Session (Rule 13.6), so a
+subscriber that stops listening at End of Session must rejoin when the venue restarts.
+
+### Rule 13.11 — A late joiner gets the book from a snapshot, consistent with one sequence number
+
+With the snapshot service on (`ItchVenueFeedConfig::snapshot`; `include/ItchSnapshotService.h`),
+the feed applies every message it sends, with its sequence number, to a mirror of the books
+(`include/ItchBookMirror.h`): per stock locate the last `R`, the last `H` and the resting orders
+a subscriber that saw every message holds, in time priority within each price level. The
+mirror is built from the feed's own messages only, never from a book (Rule 13.5): an `A` joins
+the back of its level, `E`/`C`/`X` reduce an order in place, `D` removes it, an ITCH `U`
+replacement is a new order at the back, a symbol's resync marker clears that symbol's orders
+and `S` `O` clears every book. An order executed or cancelled to zero shares leaves at once.
+Pinned by `tests/ItchSnapshotTest.cpp`.
+
+A subscriber connects over TCP (loopback and an ephemeral port unless configured otherwise) and
+logs in with SoupBinTCP, naming the feed's session or none; another session is refused (`J`
+`S`). It is sent, each message as SoupBinTCP Sequenced Data:
+
+1. `S` `O` (start of messages, stock locate 0): clear every book;
+2. for each stock locate in ascending order: its last `R`, its last `H`, then an `A` per
+   resting order in time priority, with the order's current shares (and the tracking number
+   and timestamp of the `A` or `U` that put it there);
+3. End of Snapshot, GLIMPSE-style: `G` followed by 20 ASCII digits, zero-padded — the
+   sequence number of the first live message the snapshot does **not** contain;
+
+then End of Session (`Z`), and the service closes the connection.
+
+**Consistency.** The snapshot is the mirror at one message boundary: every message numbered
+below the End of Snapshot number is in it, none at or above it is. A subscriber that applies
+the snapshot, then every live message numbered at or above that number (and none below it),
+holds exactly the books of a subscriber that saw every message. A `D` for an order the
+subscriber does not hold is ignored: an order executed to zero is not in the snapshot, and its
+`D` may follow on the live feed. The live messages at or above the number come from the
+multicast feed (buffered while the snapshot loads) or, if missed, from re-requests (Rule 13.7).
+
+**The cut costs the publisher one copy.** The mirror's lock is taken by the publishing thread
+per message and by the service for one copy of the books; it is never held across a send.
+Measured (Release, Apple M-series): 25 ns per message; a copy of 10,000 resting orders,
+45-60 µs median and under 130 µs worst, once per snapshot.
+
+**Limits.** At most 8 connections at once; a peer address may connect 4 times in a burst and
+once a second after that; a connection must log in within 5 s and receive everything within
+10 s of logging in. A connection over a limit is closed at once, and one that misses a time
+limit is dropped: a subscriber that stops reading never holds up the publisher or another
+subscriber. The kernel's send buffer is capped at 256 KiB per connection. There is no login
+authentication beyond the session name; bind the service to the venue's recovery interface.

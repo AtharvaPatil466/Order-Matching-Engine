@@ -123,12 +123,13 @@ public:
 };
 
 // Singleton accessor. Default is NullSink.
+// The pointer starts at the fallback in its (thread-safe) static initializer:
+// a lazy `if (!p) p = ...` here was a write on whichever thread logged first,
+// racing every other thread's read (TSan: ItchSnapshotService's accept and
+// client threads logging their first events at the same time).
 inline StructuredSink*& obSinkPtr() {
-    static StructuredSink* p = nullptr;
-    if (!p) {
-        static NullSink fallback;
-        p = &fallback;
-    }
+    static NullSink fallback;
+    static StructuredSink* p = &fallback;
     return p;
 }
 

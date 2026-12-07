@@ -18,6 +18,10 @@
 //      the engine's displayed book for every symbol, with drops and snapshots
 //      observed. The resync of the last losses comes from the expiry sweep's
 //      step ends: a quiet book is not left wrong.
+//      The shared-memory feed (/orderbook_md's MarketDataPublisher) rides the
+//      same flood: a reader of its ring rebuilds every symbol's L2 depth from
+//      the incremental entries and the snapshots it republishes, and holds the
+//      engine's displayed depth at every level.
 //   3. A request whose journal write is refused shows nothing: neither its
 //      state change nor a snapshot of the book it left needing one.
 //
@@ -25,7 +29,9 @@
 // after each pass's pumpReports: while held, nothing leaves the queue, so the
 // workers overflow it deterministically.
 
+#include "MarketDataPublisher.h"
 #include "MatchingEngine.h"
+#include "MultiplexListener.h"
 #include "OrderBook.h"
 #include "TcpGateway.h"
 #include "TempPath.h"
@@ -116,6 +122,51 @@ struct RebuiltFeed : EventListener {
     }
 };
 
+// What a reader of the shared-memory ring holds: per symbol, price -> shown
+// shares per side. A Snapshot entry replaces the symbol's book with its levels;
+// an incremental entry sets or removes one level.
+struct ShmDepth {
+    using Side2 = std::map<Price, Quantity>;
+    std::map<SymbolId, Side2> bids, asks;
+    int snapshots = 0;
+
+    // Read everything the ring holds; false if the reader lost entries.
+    bool drain(MarketDataSubscriber& sub) {
+        ShmEntry e{};
+        for (;;) {
+            const PollResult r = sub.poll(e);
+            if (r == PollResult::Empty) return true;
+            if (r != PollResult::Entry) return false;
+            apply(e);
+        }
+    }
+    void apply(const ShmEntry& e) {
+        if (e.type == ShmEntry::Type::Snapshot) {
+            Side2& b = bids[e.symbolId] = {};
+            Side2& a = asks[e.symbolId] = {};
+            for (uint32_t i = 0; i < e.bidCount; ++i)
+                b[e.bidLevels[i].price] = e.bidLevels[i].totalQuantity;
+            for (uint32_t i = 0; i < e.askCount; ++i)
+                a[e.askLevels[i].price] = e.askLevels[i].totalQuantity;
+            ++snapshots;
+            return;
+        }
+        Side2& side = (e.update.side == Side::Buy ? bids : asks)[e.symbolId];
+        if (e.update.action == MarketDataUpdate::Action::Delete || e.update.level.totalQuantity == 0)
+            side.erase(e.update.level.price);
+        else
+            side[e.update.level.price] = e.update.level.totalQuantity;
+    }
+};
+
+// The engine's displayed depth of one side, price -> shares.
+std::map<Price, Quantity> displayedDepth(const OrderBook& book, Side side) {
+    std::map<Price, Quantity> depth;
+    for (const auto& o : book.displayedSnapshot().orders)
+        if (o.side == side) depth[o.price] += o.displayed;
+    return depth;
+}
+
 // Holds the gateway's event thread in its tick handler on request, and counts
 // its passes. Set before gateway.start().
 struct EventThreadHold {
@@ -201,12 +252,19 @@ void lossIsRepairedBySnapshot() {
     constexpr int kRounds = 6;
     constexpr int kRequestsPerRound = 300;
 
+    MarketDataPublisher shm("obmd_resync_" + std::to_string(::getpid()), 1 << 16);
+    assert(shm.start());
     MatchingEngine engine;
     std::vector<std::unique_ptr<RebuiltFeed>> feeds;
+    std::vector<std::unique_ptr<MarketDataPublisher::MdListener>> shmFeeds;
+    std::vector<MultiplexListener> both(kSymbols);
     for (SymbolId s = 0; s < kSymbols; ++s) {
         engine.addSymbol(s);
         feeds.push_back(std::make_unique<RebuiltFeed>());
-        engine.getOrderBook(s)->setEventListener(feeds.back().get());
+        shmFeeds.push_back(shm.createListener(s));
+        both[s].add(feeds.back().get());
+        both[s].add(shmFeeds.back().get());
+        engine.getOrderBook(s)->setEventListener(&both[s]);
     }
     TcpGateway gateway(engine);
     EventThreadHold thread;
@@ -266,9 +324,25 @@ void lossIsRepairedBySnapshot() {
     assert(gateway.booksAwaitingResync() == 0 && "a book that lost events was never resynced");
     assert(gateway.snapshotsQueued() > 0);
     assert(snapshots > 0 && "no snapshot reached a feed");
-    std::printf("  %llu reports dropped, %llu snapshots queued, %d delivered; every book matches\n",
+
+    MarketDataSubscriber reader(shm.shmName().substr(1));
+    ShmDepth depth;
+    assert(reader.connect() && depth.drain(reader) && "the ring lapped its reader");
+    for (SymbolId s = 0; s < kSymbols; ++s) {
+        const OrderBook& book = *engine.getOrderBook(s);
+        if (depth.bids[s] != displayedDepth(book, Side::Buy) ||
+            depth.asks[s] != displayedDepth(book, Side::Sell)) {
+            std::printf("  symbol %u: the shared-memory reader's depth is not the engine's\n",
+                        static_cast<unsigned>(s));
+            assert(false && "the shared-memory feed disagrees with the book after quiescing");
+        }
+    }
+    assert(depth.snapshots > 0 && "the shared-memory feed republished no snapshot");
+    std::printf("  %llu reports dropped, %llu snapshots queued, %d delivered (%d on shared "
+                "memory); every book and every shared-memory depth matches\n",
                 static_cast<unsigned long long>(gateway.reportsDropped()),
-                static_cast<unsigned long long>(gateway.snapshotsQueued()), snapshots);
+                static_cast<unsigned long long>(gateway.snapshotsQueued()), snapshots,
+                depth.snapshots);
     gateway.stop();
     engine.stopAsync();
 }

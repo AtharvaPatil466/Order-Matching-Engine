@@ -41,19 +41,49 @@
 // With retransmit set, the feed runs an ItchRetransmissionService on its own
 // journal (the last retransmitCapacity messages), listening on
 // retransmitBind:retransmitPort (loopback and an ephemeral port by default),
-// so a subscriber that misses a range re-requests it over SoupBinTCP.
+// so a subscriber that misses a range re-requests it over SoupBinTCP. With
+// retransmitStoreFile set (it needs seqFile), the journal is that file: every
+// message the session sent, across restarts (MoldPacketJournal.h). start()
+// fails, naming the file, on another session's store or a corrupt one; a write
+// that fails later stops the store, not the feed.
+//
+// With snapshot set, every message sent is also applied to an ItchBookMirror
+// (the books a subscriber that saw every message holds, built from those
+// messages only: MD-9), and an ItchSnapshotService on snapshotBind:snapshotPort
+// gives a late joiner that book and the sequence number to resume the live
+// feed from (MatchingRules Rule 13.11).
+//
+// With moldRequest set, the feed also runs the standard MoldUDP64 re-request server
+// (MoldRequestServer.h) on the same journal, on moldRequestBind:moldRequestPort
+// (loopback and an ephemeral port by default): an off-the-shelf client sends
+// it a 20-byte request over UDP and gets ordinary downstream packets back.
+//
+// Datagrams (Rules 13.9, 13.10): messages share the open datagram, which goes
+// out when the next message would not fit the MTU, at tick(), with a system
+// event, at the start of day's end and at stop(). A message is journaled when
+// it is numbered, so a re-request can return it before its live datagram
+// leaves (the subscriber drops the later copy as a duplicate) — except with a
+// store, which writes a datagram's messages in one write(2) immediately before
+// it leaves (setBeforeSend), so a pending number is not yet available there
+// and a stored one was never sent ahead of its record. tick() also
+// sends a heartbeat after heartbeatIntervalNs with nothing sent, and stop()
+// ends with End of Session.
 
 #include "EventListener.h"
+#include "ItchBookMirror.h"
 #include "ItchProtocol.h"
 #include "ItchPublisher.h"
 #include "ItchRetransmissionService.h"
+#include "ItchSnapshotService.h"
 #include "ItchUdpTransport.h"
 #include "MoldPacketJournal.h"
+#include "MoldRequestServer.h"
 #include "OrderBook.h"
 #include "StructuredLog.h"
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -80,6 +110,14 @@ struct ItchVenueFeedConfig {
     bool        retransmit = false;             // run the re-request service
     std::string retransmitBind = "127.0.0.1";
     uint16_t    retransmitPort = 0;             // 0 = ephemeral
+    std::string retransmitStoreFile;            // every message on disk; empty = memory only
+    bool        snapshot = false;               // run the snapshot service (late joiners)
+    std::string snapshotBind = "127.0.0.1";
+    uint16_t    snapshotPort = 0;               // 0 = ephemeral
+    bool        moldRequest = false;            // run the UDP MoldUDP64 re-request server
+    std::string moldRequestBind = "127.0.0.1";
+    uint16_t    moldRequestPort = 0;            // 0 = ephemeral
+    uint64_t    heartbeatIntervalNs = 1'000'000'000;  // idle time before tick() heartbeats; 0 = never
 };
 
 class ItchVenueFeed {
@@ -125,20 +163,37 @@ public:
             if (!loadSeq(next, resumed_, error) || !reserveFrom(next, error)) return false;
             udp_.setNextSequence(next);
         }
+        if (!cfg_.retransmitStoreFile.empty() && !openStore(error)) return false;
         if (!udp_.start(cfg_.destIp, cfg_.destPort, cfg_.ttl)) {
-            error = "ITCH feed: cannot open UDP toward " + cfg_.destIp + ":" +
-                    std::to_string(cfg_.destPort);
-            return false;
+            return abandonStart(error, "ITCH feed: cannot open UDP toward " + cfg_.destIp + ":" +
+                                           std::to_string(cfg_.destPort));
         }
         if (cfg_.retransmit) {
             retransmit_ = std::make_unique<ItchRetransmissionService>(journal_, cfg_.session);
             retransmit_->setBindAddress(cfg_.retransmitBind);
             if (!retransmit_->start(cfg_.retransmitPort)) {
-                retransmit_.reset();
-                udp_.stop();
-                error = "ITCH feed: the re-request service cannot listen on " +
-                        cfg_.retransmitBind + ":" + std::to_string(cfg_.retransmitPort);
-                return false;
+                return abandonStart(error, "ITCH feed: the re-request service cannot listen on " +
+                                               cfg_.retransmitBind + ":" +
+                                               std::to_string(cfg_.retransmitPort));
+            }
+        }
+        if (cfg_.moldRequest) {
+            moldRequest_ = std::make_unique<MoldRequestServer>(journal_, cfg_.session);
+            moldRequest_->setBindAddress(cfg_.moldRequestBind);
+            if (!moldRequest_->start(cfg_.moldRequestPort)) {
+                return abandonStart(error, "ITCH feed: the MoldUDP64 re-request server cannot bind " +
+                                               cfg_.moldRequestBind + ":" +
+                                               std::to_string(cfg_.moldRequestPort));
+            }
+        }
+        if (cfg_.snapshot) {
+            mirror_.reset(udp_.nextSequence());
+            snapshot_ = std::make_unique<ItchSnapshotService>(mirror_, cfg_.session);
+            snapshot_->setBindAddress(cfg_.snapshotBind);
+            if (!snapshot_->start(cfg_.snapshotPort)) {
+                return abandonStart(error, "ITCH feed: the snapshot service cannot listen on " +
+                                               cfg_.snapshotBind + ":" +
+                                               std::to_string(cfg_.snapshotPort));
             }
         }
         started_ = true;
@@ -183,23 +238,61 @@ public:
                                    o.price, o.displayed, s.timestamp, 0});
             }
         }
+        udp_.flush();   // the start of day is on the wire before anything else runs
         return true;
     }
 
-    // A venue-wide 'S' (stock locate 0).
+    // A venue-wide 'S' (stock locate 0), sent at once with whatever was
+    // pending before it.
     void publishSystemEvent(char code) {
         uint8_t buf[ITCH_SIZE_SYSTEM_EVENT];
         publishFrame({reinterpret_cast<const char*>(buf),
                       encodeSystemEvent(buf, 0, tracking_++, itchTimeOfDayNs(), code)});
+        if (started_) udp_.flush();
+    }
+
+    // Sends the open datagram, so no message waits longer than one call, and
+    // when nothing has gone out for heartbeatIntervalNs, a MoldUDP64 heartbeat
+    // carrying the next number: a subscriber that lost the last datagram
+    // before a quiet spell learns of the gap from it. The binary calls tick()
+    // once per pass of the gateway's event loop (at least every 10 ms), on the
+    // publishing thread. A halted feed sends neither.
+    void tick() {
+        tick(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count()));
+    }
+    // `nowNs`: any monotonic clock (tests pass their own), never 0.
+    void tick(uint64_t nowNs) {
+        if (!started_ || halted()) return;
+        udp_.flush();
+        const uint64_t sent = udp_.datagramsSent() + udp_.sendFailures();
+        if (sent != datagramsAtTick_ || lastSendNs_ == 0) {   // something went out
+            datagramsAtTick_ = sent;
+            lastSendNs_ = nowNs;
+            return;
+        }
+        if (cfg_.heartbeatIntervalNs == 0 || nowNs - lastSendNs_ < cfg_.heartbeatIntervalNs) return;
+        udp_.sendHeartbeat();
+        heartbeatsSent_.fetch_add(1, std::memory_order_relaxed);
+        datagramsAtTick_ = udp_.datagramsSent() + udp_.sendFailures();
+        lastSendNs_ = nowNs;
     }
 
     // The publishing thread gives the feed up; the next publish, on whichever
     // thread, claims it. See the header comment.
     void releasePublishThread() { udp_.releasePublishThread(); }
 
+    // Sends what is pending, then MoldUDP64 End of Session (unless halted).
+    // Call it once the publishing thread has stopped publishing: stop() takes
+    // the publisher over (releasePublishThread).
     void stop() {
         if (!started_) return;
+        snapshot_.reset();
         retransmit_.reset();
+        moldRequest_.reset();
+        udp_.releasePublishThread();
+        if (!halted()) udp_.sendEndOfSession();
         udp_.stop();
         started_ = false;
         // The exact next number, so an orderly restart leaves no gap. A halted
@@ -209,25 +302,68 @@ public:
         if (!cfg_.seqFile.empty() && !halted() && !storeSeq(udp_.nextSequence(), error)) {
             obSink().log(obEvent("itch_feed_seq_not_recorded", LogSeverity::Warn).kv("reason", error));
         }
+        journal_.closeStore();   // after the last message stop() publishes
     }
 
+    // Messages numbered and journaled; the last few may still be in the open
+    // datagram until the next tick().
     uint64_t messagesSent()  const { return messagesSent_.load(std::memory_order_relaxed); }
+    // Every datagram, heartbeats and End of Session included.
     uint64_t datagramsSent() const { return udp_.datagramsSent(); }
+    uint64_t heartbeatsSent() const { return heartbeatsSent_.load(std::memory_order_relaxed); }
     uint64_t resyncs() const {
         uint64_t n = 0;
         for (const auto& [symbol, pub] : books_) n += pub->resyncsEmitted();
         return n;
     }
-    uint64_t nextSequence() const { return udp_.nextSequence(); }
+    // The number the next message will carry. Messages below it may still be
+    // in the open datagram (pending) until the next tick().
+    uint64_t nextSequence() const { return udp_.nextSequence() + udp_.pendingCount(); }
     MoldPacketJournal& journal() { return journal_; }
     // The re-request service's bound port; 0 when it is not running.
     uint16_t retransmitPort() const { return retransmit_ ? retransmit_->boundPort() : 0; }
+    // The snapshot service's bound port and snapshots served; 0 when it is not running.
+    uint16_t snapshotPort() const { return snapshot_ ? snapshot_->boundPort() : 0; }
+    uint64_t snapshotsServed() const { return snapshot_ ? snapshot_->snapshotsServed() : 0; }
+    // The UDP re-request server, for its port and counters; null when it is
+    // not running.
+    const MoldRequestServer* moldRequestServer() const { return moldRequest_.get(); }
     uint64_t seqPersists() const { return seqPersists_.load(std::memory_order_relaxed); }
     bool halted() const { return halted_.load(std::memory_order_relaxed); }
     // Publishing thread only.
     const std::string& haltReason() const { return haltReason_; }
 
 private:
+    // Undo a start() that failed part way: every service, the socket and the
+    // store, whichever of them it had opened (each tolerates never having
+    // started). Returns false so a failure path is one line.
+    bool abandonStart(std::string& error, std::string why) {
+        snapshot_.reset();
+        moldRequest_.reset();
+        retransmit_.reset();
+        udp_.stop();
+        journal_.closeStore();
+        error = std::move(why);
+        return false;
+    }
+
+    // The store continues the sequence the seq file continues: without one a
+    // restart begins again at 1 and would send the store's numbers twice.
+    bool openStore(std::string& error) {
+        if (cfg_.seqFile.empty()) {
+            error = "ITCH feed: retransmitStoreFile needs seqFile; without it a restart "
+                    "sends the stored numbers again";
+            return false;
+        }
+        if (!journal_.openStore(cfg_.retransmitStoreFile, cfg_.session, udp_.nextSequence(), error)) {
+            error = "ITCH feed: " + error;
+            return false;
+        }
+        // One write(2) per datagram, before it leaves: whatever sends it.
+        udp_.setBeforeSend([this] { journal_.flushStore(); });
+        return true;
+    }
+
     bool checkStartOfDay(const std::vector<BookSnapshotEvent>& snapshots,
                          std::string& error) const {
         std::map<SymbolId, int> seen;
@@ -264,23 +400,26 @@ private:
         return true;
     }
 
-    // The flush policy, in one place: every ITCH message is its own MoldUDP64
-    // packet, journaled under its sequence number for re-requests, and sent
-    // only under a durable reservation.
-    // ponytail: one message per datagram; batch here when the packet rate
-    // matters.
+    // The flush policy, in one place. Each ITCH message is numbered and
+    // journaled under that number when it is published, only under a durable
+    // reservation, and joins the open datagram, which goes out when the next
+    // message would not fit within the MTU, at the next tick(), with a system
+    // event, at the start of day's end or at stop(). A reservation that cannot
+    // be made durable sends the open datagram (every number in it is covered)
+    // and halts before the number it could not cover.
     void publishFrame(std::string_view frame) {
         if (!started_ || halted()) return;
-        const uint64_t seq = udp_.nextSequence();
+        const uint64_t seq = nextSequence();
         if (!cfg_.seqFile.empty() && seq >= reserved_ && !reserveFrom(seq, haltReason_)) {
+            udp_.flush();
             halted_.store(true, std::memory_order_relaxed);
             obSink().log(obEvent("itch_feed_halted", LogSeverity::Error).kv("reason", haltReason_));
             return;
         }
         const auto len = static_cast<uint16_t>(frame.size());
-        udp_.publish(frame.data(), len);
+        udp_.publish(frame.data(), len);   // sends the open datagram first if this would not fit
         journal_.record(seq, frame.data(), len);
-        udp_.flush();
+        if (cfg_.snapshot) mirror_.apply(seq, reinterpret_cast<const uint8_t*>(frame.data()), len);
         messagesSent_.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -376,9 +515,15 @@ private:
     MoldPacketJournal      journal_;
     ItchUdpPublisher       udp_;
     std::unique_ptr<ItchRetransmissionService> retransmit_;   // reads journal_
+    ItchBookMirror         mirror_;                            // fed only with cfg_.snapshot
+    std::unique_ptr<ItchSnapshotService> snapshot_;           // reads mirror_
+    std::unique_ptr<MoldRequestServer> moldRequest_;          // reads journal_
     bool                   started_{false};
     uint16_t               tracking_{0};   // venue-wide messages' tracking number
     std::atomic<uint64_t>  messagesSent_{0};
+    std::atomic<uint64_t>  heartbeatsSent_{0};
+    uint64_t               lastSendNs_{0};        // tick()'s clock when a datagram last went out
+    uint64_t               datagramsAtTick_{0};   // datagrams (sent or refused) at that tick
     std::atomic<bool>      halted_{false};
     mutable std::atomic<uint64_t> seqPersists_{0};
     uint64_t               reserved_{0};   // first number the file does not cover

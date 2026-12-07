@@ -27,6 +27,8 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <atomic>
+#include <thread>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -363,11 +365,15 @@ void test_HaltSendsWhatIsCoveredAndNothingElse() {
 void measure() {
     constexpr int kSymbols = 4;
     constexpr int kOrders  = 20000;
-    auto run = [&](bool withFeed, uint64_t& messages, uint64_t& datagrams) {
+    // `flood`: a thread sends MoldUDP64 requests for 256 messages as fast as
+    // it can to the feed's request server for the whole burst.
+    auto run = [&](bool withFeed, uint64_t& messages, uint64_t& datagrams, bool flood = false) {
         MatchingEngine engine;
         for (int s = 0; s < kSymbols; ++s) engine.addSymbol(static_cast<SymbolId>(s));
         engine.start();
-        ItchVenueFeed feed(configFor(kNoListenerPort));
+        ItchVenueFeedConfig cfg = configFor(kNoListenerPort);
+        cfg.moldRequest = flood;
+        ItchVenueFeed feed(cfg);
         std::vector<BookSnapshotEvent> sod;
         for (int s = 0; s < kSymbols; ++s) {
             feed.addBook(*engine.getOrderBook(static_cast<SymbolId>(s)));
@@ -382,12 +388,39 @@ void measure() {
                 engine.getOrderBook(static_cast<SymbolId>(s))->setEventListener(
                     &feed.listener(static_cast<SymbolId>(s)));
         }
+        std::atomic<bool> flooding{flood};
+        uint64_t floodRequests = 0;
+        std::thread flooder([&] {
+            if (!flood) return;
+            RawUdp src;
+            sockaddr_in to{};
+            to.sin_family = AF_INET;
+            to.sin_port = htons(feed.moldRequestServer()->boundPort());
+            to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            uint8_t req[MOLD_HEADER_BYTES];
+            moldWriteHeader(req, "VENUE", 1, 256);
+            while (flooding.load()) {
+                if (::sendto(src.fd, req, sizeof req, 0, reinterpret_cast<sockaddr*>(&to),
+                             sizeof to) == static_cast<ssize_t>(sizeof req)) {
+                    ++floodRequests;
+                }
+            }
+        });
         const uint64_t m0 = feed.messagesSent(), d0 = feed.datagramsSent();
         const auto t0 = std::chrono::steady_clock::now();
         burst(engine, kSymbols, kOrders, 11);
         feed.tick();
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - t0).count();
+        flooding.store(false);
+        flooder.join();
+        if (flood) {
+            const MoldRequestServer& srv = *feed.moldRequestServer();
+            std::printf("  [measure] flood: %llu requests sent, %llu answered, %llu throttled\n",
+                        static_cast<unsigned long long>(floodRequests),
+                        static_cast<unsigned long long>(srv.requestsServed()),
+                        static_cast<unsigned long long>(srv.requestsThrottled()));
+        }
         messages  = feed.messagesSent() - m0;
         datagrams = feed.datagramsSent() - d0;
         for (int s = 0; s < kSymbols; ++s)
@@ -395,13 +428,18 @@ void measure() {
         return static_cast<double>(ns);
     };
     uint64_t messages = 0, datagrams = 0, unused = 0;
-    double withNs = 0, withoutNs = 0;
+    double withNs = 0, withoutNs = 0, floodNs = 0;
     for (int rep = 0; rep < 3; ++rep) {   // best of three, each way
         const double w = run(true, messages, datagrams);
         const double wo = run(false, unused, unused);
+        const double f = run(true, unused, unused, true);
         withNs    = rep == 0 ? w : std::min(withNs, w);
         withoutNs = rep == 0 ? wo : std::min(withoutNs, wo);
+        floodNs   = rep == 0 ? f : std::min(floodNs, f);
     }
+    std::printf("  [measure] under a request flood: %.0f ns/message (%.0f ns/order)\n",
+                messages ? (floodNs - withoutNs) / static_cast<double>(messages) : 0.0,
+                floodNs / kOrders);
     std::printf("  [measure] %d orders, %d symbols: %llu messages in %llu datagrams "
                 "(%.1f per datagram); feed cost on the publishing thread %.0f ns/message "
                 "(%.0f ns/order with the feed, %.0f without)\n",

@@ -27,12 +27,19 @@
 // ponytail: fixed stride wastes about half the bytes on short messages;
 // variable records plus a sparse index if disk matters more than simplicity.
 //
-// Durability: one write(2) per message, never an fsync. record() runs on the
-// gateway's event thread, which also acks orders. A write that returned is in
-// the page cache and survives a process crash; an OS crash can lose the
-// unflushed tail. Lost tail and the numbers the sequence lease skips after a
-// crash are one hole either way, answered as unavailable (Rule 13.7), and the
-// restart's start of day resyncs every book.
+// Durability: one write(2) per datagram, never an fsync. record() runs on the
+// gateway's event thread, which also acks orders, so it only buffers the
+// record; flushStore() writes everything buffered in one write(2), and the
+// feed calls it immediately before each datagram leaves (ItchUdpPublisher's
+// setBeforeSend). So a number is in the page cache before any datagram
+// carrying it is sent, and a process crash loses only numbers never sent; an
+// OS crash can lose the unflushed tail. Lost tail and the numbers the sequence
+// lease skips after a crash are one hole either way, answered as unavailable
+// (Rule 13.7), and the restart's start of day resyncs every book. A buffered
+// number is not yet published as far as readers go: replayRange, contains,
+// size, lowestSeq and highestSeq see it only once it is written. The buffer is
+// also written once it holds MOLD_STORE_MAX_BUFFERED records, so a caller that
+// never flushes cannot grow it without bound.
 //
 // Gaps: numbers the store does not hold (the crash hole, a lost tail,
 // anything after a write failure) are never "not yet published". lowestSeq()
@@ -52,9 +59,10 @@
 // newest number at or above the feed's next one refuse to open. Damaged or
 // partial bytes after the last good record are a torn tail (a crash
 // mid-write): cut, logged, not an error. A write that fails later (disk full)
-// is cut back to the last whole record, logged, and the store appends nothing
-// more until it is reopened: the feed keeps publishing, and the numbers it
-// could not write are answered as unavailable.
+// is cut back to the end of the last good write, logged, and the store
+// appends nothing more until it is reopened: the feed keeps publishing (the
+// datagram still goes out), and the numbers it could not write, that write's
+// included, are answered as unavailable.
 //
 // Concurrency: one internal mutex guards every public method, so record() on
 // the publishing thread and replayRange() on the services' connection threads
@@ -91,6 +99,9 @@ constexpr size_t MOLD_STORE_HEADER_BYTES = 64;
 constexpr size_t MOLD_STORE_RECORD_BYTES = 64;
 constexpr size_t MOLD_STORE_RECORD_PREFIX = 14;   // CRC, sequence, length
 constexpr size_t MOLD_STORE_MAX_PAYLOAD = MOLD_STORE_RECORD_BYTES - MOLD_STORE_RECORD_PREFIX;
+// Records buffered before record() writes them itself (a full datagram holds
+// at most about 100).
+constexpr size_t MOLD_STORE_MAX_BUFFERED = 256;
 
 class MoldPacketJournal {
 public:
@@ -101,11 +112,12 @@ public:
     // Sequence numbers should be monotonically increasing. In memory,
     // duplicate or out-of-order writes are silently appended (the service
     // would surface them as duplicates on replay); a store refuses them
-    // and stops appending, as it does on a write failure.
+    // and stops appending, as it does on a write failure. With a store the
+    // record is buffered until flushStore().
     void record(uint64_t seq, const void* payload, uint16_t len) {
         std::lock_guard<std::mutex> lock(mu_);
         if (store_) {
-            appendToStore(seq, payload, len);
+            bufferForStore(seq, payload, len);
             return;
         }
         Entry e;
@@ -175,19 +187,38 @@ public:
         storeEnd_ = scan.end;
         stored_ = scan.count;
         newest_ = scan.newest;
+        bufferedNewest_ = 0;
+        storeWrites_ = 0;
         storeFailed_ = false;
         return true;
     }
 
-    // Back to memory only (empty). The file closes once no request is
-    // reading it.
+    // Writes what record() buffered since the last call, in one write(2).
+    // The feed calls it immediately before each datagram leaves. A no-op
+    // without a store or with nothing buffered.
+    void flushStore() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (store_) writeBuffered();
+    }
+
+    // write(2) calls made on the store since it was opened.
+    uint64_t storeWrites() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return storeWrites_;
+    }
+
+    // Writes what is buffered, then back to memory only (empty). The file
+    // closes once no request is reading it.
     void closeStore() {
         std::lock_guard<std::mutex> lock(mu_);
+        if (store_) writeBuffered();
         store_.reset();
         segments_.clear();
         storeEnd_ = 0;
         stored_ = 0;
         newest_ = 0;
+        bufferedNewest_ = 0;
+        storeWrites_ = 0;
         storeFailed_ = false;
     }
 
@@ -221,7 +252,8 @@ public:
         return entries_.empty() ? 0 : entries_.front().seq;
     }
 
-    // The newest number recorded (with a store, held or not); 0 when empty.
+    // The newest number recorded (with a store, written or found unwritable,
+    // held or not; a buffered one is not yet); 0 when empty.
     uint64_t highestSeq() const {
         std::lock_guard<std::mutex> lock(mu_);
         if (store_) return newest_;
@@ -399,9 +431,9 @@ private:
     }
 
     // Caller holds mu_.
-    void appendToStore(uint64_t seq, const void* payload, uint16_t len) {
-        const uint64_t previous = newest_;
-        newest_ = std::max(newest_, seq);
+    void bufferForStore(uint64_t seq, const void* payload, uint16_t len) {
+        const uint64_t previous = std::max(newest_, bufferedNewest_);
+        bufferedNewest_ = std::max(bufferedNewest_, seq);
         if (storeFailed_) return;
         if (len > MOLD_STORE_MAX_PAYLOAD) return failStore("a message longer than a record", 0);
         if (seq <= previous) return failStore("a number out of order", 0);
@@ -411,17 +443,32 @@ private:
         std::memcpy(rec + MOLD_STORE_RECORD_PREFIX, payload, len);
         const uint32_t crc = computeCRC32(rec + 4, sizeof rec - 4);
         std::memcpy(rec, &crc, sizeof crc);
-        const ssize_t n = ::pwrite(store_->fd, rec, sizeof rec, storeEnd_);
-        if (n != static_cast<ssize_t>(sizeof rec)) {
+        buffered_.insert(buffered_.end(), rec, rec + sizeof rec);
+        if (buffered_.size() >= MOLD_STORE_MAX_BUFFERED * MOLD_STORE_RECORD_BYTES) writeBuffered();
+    }
+
+    // Everything buffered, in one write(2); from here readers see those
+    // numbers (written or, after a failure, unavailable). Caller holds mu_.
+    void writeBuffered() {
+        newest_ = std::max(newest_, bufferedNewest_);
+        if (buffered_.empty()) return;
+        if (storeFailed_) return buffered_.clear();
+        const ssize_t n = ::pwrite(store_->fd, buffered_.data(), buffered_.size(), storeEnd_);
+        ++storeWrites_;
+        if (n != static_cast<ssize_t>(buffered_.size())) {
             const int err = n < 0 ? errno : ENOSPC;
+            buffered_.clear();
             // A part-written record left in place would sit in front of the
             // next store's records: a corrupt file, not a torn tail.
             const bool cut = n <= 0 || ::ftruncate(store_->fd, storeEnd_) == 0;
             return failStore(cut ? "cannot write" : "cannot write, or cut the part written", err);
         }
-        extend(segments_, seq, storeEnd_);
-        storeEnd_ += static_cast<off_t>(sizeof rec);
-        ++stored_;
+        for (size_t at = 0; at < buffered_.size(); at += MOLD_STORE_RECORD_BYTES) {
+            extend(segments_, readU64BE(buffered_.data() + at + 4), storeEnd_ + static_cast<off_t>(at));
+            ++stored_;
+        }
+        storeEnd_ += static_cast<off_t>(buffered_.size());
+        buffered_.clear();
     }
 
     // Caller holds mu_.
@@ -498,7 +545,10 @@ private:
     std::vector<Segment>   segments_;
     off_t                  storeEnd_{0};
     size_t                 stored_{0};
-    uint64_t               newest_{0};      // the newest number recorded, held or not
+    uint64_t               newest_{0};      // the newest number written (or unwritable), held or not
+    std::vector<uint8_t>   buffered_;       // records not yet written: pending numbers
+    uint64_t               bufferedNewest_{0};
+    uint64_t               storeWrites_{0};
     bool                   storeFailed_{false};
 };
 

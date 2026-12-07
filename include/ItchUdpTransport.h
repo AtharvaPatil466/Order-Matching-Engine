@@ -87,6 +87,7 @@ public:
         mold_.reset(new MoldUDP64Publisher(
             session_,
             [this](std::string_view bytes) {
+                if (beforeSend_) beforeSend_();
                 const ssize_t n = ::sendto(fd_, bytes.data(), bytes.size(), 0,
                                            reinterpret_cast<sockaddr*>(&dest_), sizeof(dest_));
                 auto& counter = (n == static_cast<ssize_t>(bytes.size())) ? datagramsSent_
@@ -130,6 +131,12 @@ public:
     }
     void releasePublishThread() { if (mold_) mold_->releasePublishThread(); }
 
+    // Before start(): called on the publishing thread immediately before
+    // every datagram this publisher sends (data, heartbeat, End of Session),
+    // whatever sends it. The venue feed writes its retransmission store here,
+    // so every number a datagram carries is stored before it leaves.
+    void setBeforeSend(std::function<void()> hook) { beforeSend_ = std::move(hook); }
+
     void flush()             { if (mold_) mold_->flush(); }
     void sendHeartbeat()     { if (mold_) mold_->sendHeartbeat(); }
     void sendEndOfSession()  { if (mold_) mold_->sendEndOfSession(); }
@@ -151,6 +158,7 @@ private:
     sockaddr_in                              dest_{};
     std::atomic<bool>                        running_{false};
     std::unique_ptr<MoldUDP64Publisher>      mold_;
+    std::function<void()>                    beforeSend_;   // set before start()
     uint64_t                                 resumeSeq_{1};  // next seq after a restart
     std::atomic<uint64_t>                    datagramsSent_{0};
     std::atomic<uint64_t>                    sendFailures_{0};

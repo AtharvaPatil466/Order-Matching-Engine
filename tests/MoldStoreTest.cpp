@@ -18,10 +18,15 @@
 //      answered as unavailable.
 //   5. The cost of record() on the publishing thread, in memory and with the
 //      store (printed, not gated).
+//   6. The feed writes the store once per datagram, immediately before it
+//      leaves: every number on the wire is stored, a number still in the open
+//      datagram is not yet available, and a store that cannot write does not
+//      stop a datagram. Measured on wire's burst (printed).
 
 #include "ItchProtocol.h"
 #include "ItchRetransmissionService.h"
 #include "ItchVenueFeed.h"
+#include "MatchingEngine.h"
 #include "MoldPacketJournal.h"
 #include "MoldUDP64.h"
 #include "SoupBinTCP.h"
@@ -42,6 +47,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -84,11 +90,14 @@ std::string messageFor(uint64_t seq) {
     return m;
 }
 
+// Records [from, to] and writes them, as the feed does before the datagram
+// carrying them leaves.
 void recordAll(MoldPacketJournal& j, uint64_t from, uint64_t to) {
     for (uint64_t seq = from; seq <= to; ++seq) {
         const std::string m = messageFor(seq);
         j.record(seq, m.data(), static_cast<uint16_t>(m.size()));
     }
+    j.flushStore();
 }
 
 // What replayRange delivered, in order.
@@ -260,6 +269,46 @@ std::vector<std::string> messagesIn(const std::map<uint64_t, std::string>& wire,
     return v;
 }
 
+// Wire's burst (ItchVenueFeedBatchTest): orders and fills across `symbols`
+// books, resting orders on both sides around 1000, a third of them marketable.
+void burst(MatchingEngine& engine, int symbols, int orders, uint32_t seed) {
+    std::mt19937 rng(seed);
+    for (int i = 0; i < orders; ++i) {
+        const auto sym = static_cast<SymbolId>(rng() % static_cast<uint32_t>(symbols));
+        const Side side = rng() % 2 ? Side::Buy : Side::Sell;
+        const bool cross = rng() % 3 == 0;
+        const Price px = side == Side::Buy ? (cross ? 1005 : 990 + Price(rng() % 10))
+                                           : (cross ? 995 : 1001 + Price(rng() % 10));
+        engine.submitOrder(sym, static_cast<OrderId>(i + 1), static_cast<ParticipantId>(1 + i % 1000),
+                           side, px, 1 + Quantity(rng() % 20), OrderType::Limit);
+    }
+}
+
+// An engine whose `symbols` books publish through one feed.
+struct Venue {
+    MatchingEngine engine;
+    ItchVenueFeed  feed;
+    int            symbols;
+    Venue(const ItchVenueFeedConfig& cfg, int n) : feed(cfg), symbols(n) {
+        for (int s = 0; s < n; ++s) engine.addSymbol(static_cast<SymbolId>(s));
+        engine.start();
+        for (int s = 0; s < n; ++s) feed.addBook(*engine.getOrderBook(static_cast<SymbolId>(s)));
+    }
+    ~Venue() { listen(false); }
+    void startOfDay() {
+        std::vector<BookSnapshotEvent> sod(static_cast<size_t>(symbols));
+        for (int s = 0; s < symbols; ++s) sod[static_cast<size_t>(s)].symbolId = static_cast<SymbolId>(s);
+        std::string err;
+        if (!feed.start(err) || !feed.publishStartOfDay(sod, err)) throw std::runtime_error(err);
+    }
+    void listen(bool on) {
+        for (int s = 0; s < symbols; ++s) {
+            const auto sym = static_cast<SymbolId>(s);
+            engine.getOrderBook(sym)->setEventListener(on ? &feed.listener(sym) : nullptr);
+        }
+    }
+};
+
 }  // namespace
 
 void test_StoreServesBeyondMemoryCapacity() {
@@ -416,8 +465,8 @@ void test_HoleAfterCrashIsUnavailableNotPending() {
     } END
 }
 
-// The file size limit makes write(2) fail the way a full disk does: the
-// record that crosses it is written in part, every later one not at all.
+// The file size limit makes write(2) fail the way a full disk does: the write
+// that crosses it is refused or written in part, every later one not at all.
 void test_UnwritableStoreAnswersUnavailable() {
     TEST(UnwritableStoreAnswersUnavailable) {
         const std::string path = freshPath("mold_store_full");
@@ -430,7 +479,8 @@ void test_UnwritableStoreAnswersUnavailable() {
         rlimit cap = old;
         cap.rlim_cur = kHeaderBytes + 10 * kRecordBytes + 30;
         CHECK(::setrlimit(RLIMIT_FSIZE, &cap) == 0);
-        recordAll(j, 1, 20);                       // 11 is cut short, 12..20 fail
+        recordAll(j, 1, 10);                       // one write, within the limit
+        recordAll(j, 11, 20);                      // crosses it: cut back, the store stops
         CHECK(::setrlimit(RLIMIT_FSIZE, &old) == 0);
         std::signal(SIGXFSZ, SIG_DFL);
 
@@ -438,7 +488,7 @@ void test_UnwritableStoreAnswersUnavailable() {
         CHECK(fileSize(path) == static_cast<off_t>(kHeaderBytes + 10 * kRecordBytes));
         recordAll(j, 21, 25);                      // the disk is back: still not appended
         CHECK(fileSize(path) == static_cast<off_t>(kHeaderBytes + 10 * kRecordBytes));
-        CHECK(j.size() == 10 && j.highestSeq() == 25);
+        CHECK(j.size() == 10 && j.highestSeq() == 25 && j.storeWrites() == 2);
         CHECK(replay(j, 1, 10).seqs == range(1, 10));
         CHECK(replay(j, 12, 5).seqs.empty());
         CHECK(j.lowestSeq() > 12);                 // so the service answers 'Z'
@@ -559,10 +609,12 @@ void test_FeedRefusesStoreItCannotUse() {
     } END
 }
 
-// Not a gate: prints what record() costs the publishing thread.
+// Not a gate: prints what record() costs the publishing thread, with one
+// flushStore() per 44 records, wire's mean datagram.
 void test_RecordCost() {
     TEST(RecordCost) {
         constexpr uint64_t kN = 200000;
+        constexpr uint64_t kPerDatagram = 44;
         std::vector<std::string> msgs;
         for (uint64_t s = 1; s <= 64; ++s) msgs.push_back(messageFor(s));
         auto timeRecords = [&](MoldPacketJournal& j) {
@@ -570,7 +622,9 @@ void test_RecordCost() {
             for (uint64_t seq = 1; seq <= kN; ++seq) {
                 const std::string& m = msgs[seq % msgs.size()];
                 j.record(seq, m.data(), static_cast<uint16_t>(m.size()));
+                if (seq % kPerDatagram == 0) j.flushStore();
             }
+            j.flushStore();
             const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - t0).count();
             return static_cast<double>(ns) / kN;
@@ -590,6 +644,127 @@ void test_RecordCost() {
     } END
 }
 
+// Every datagram's numbers are written in one write(2) just before it leaves:
+// on the wire means stored, and still pending means not yet available.
+void test_FeedWritesStoreOncePerDatagram() {
+    TEST(FeedWritesStoreOncePerDatagram) {
+        WireCapture wire;
+        CHECK(wire.port != 0);
+        const ItchVenueFeedConfig cfg = storeConfig("feed_store_batch", wire.port);
+        Venue v(cfg, 3);
+        v.startOfDay();
+        const MoldPacketJournal& j = v.feed.journal();
+        const uint64_t startOfDay = v.feed.nextSequence() - 1;
+        CHECK(j.highestSeq() == startOfDay);                  // on the wire, so stored
+        CHECK(j.storeWrites() == v.feed.datagramsSent());     // one write per datagram ('S' 'O', then the rest)
+        const uint64_t writes0 = j.storeWrites(), datagrams0 = v.feed.datagramsSent();
+        v.listen(true);
+        burst(v.engine, 3, 300, 7);
+        const uint64_t sent = j.highestSeq();                 // what full datagrams carried
+        CHECK(sent > startOfDay && sent < v.feed.nextSequence() - 1);
+        CHECK(!j.contains(sent + 1));                         // pending: not yet available
+        CHECK(j.storeWrites() - writes0 == v.feed.datagramsSent() - datagrams0);
+        std::map<uint64_t, std::string> onWire = wire.take(sent);
+        CHECK(onWire.size() == sent && onWire.rbegin()->first == sent);
+        v.feed.tick();
+        v.listen(false);
+        const uint64_t messages = v.feed.nextSequence() - 1;
+        const uint64_t datagrams = v.feed.datagramsSent() - datagrams0;
+        CHECK(j.highestSeq() == messages && j.size() == messages);
+        CHECK(j.storeWrites() - writes0 == datagrams && datagrams < (messages - startOfDay) / 10);
+        CHECK(fileSize(cfg.retransmitStoreFile) ==
+              static_cast<off_t>(kHeaderBytes + messages * kRecordBytes));
+        const std::map<uint64_t, std::string> rest = wire.take(messages - sent);
+        onWire.insert(rest.begin(), rest.end());
+        CHECK(onWire.size() == messages && messages <= ITCH_RETRANSMIT_MAX_REPLAY);
+        SoupClient soup(v.feed.retransmitPort());             // after the datagrams left
+        CHECK(soup.fd >= 0);
+        CHECK(soup.request(1, static_cast<uint16_t>(messages)));
+        CHECK(soup.expectMessages(messagesIn(onWire, 1, messages)));
+        v.feed.stop();
+        std::remove(cfg.seqFile.c_str());
+        std::remove(cfg.retransmitStoreFile.c_str());
+    } END
+}
+
+void test_FeedKeepsSendingWhenStoreCannotWrite() {
+    TEST(FeedKeepsSendingWhenStoreCannotWrite) {
+        WireCapture wire;
+        CHECK(wire.port != 0);
+        ItchVenueFeedConfig cfg = storeConfig("feed_store_full", wire.port);
+        cfg.retransmit = false;
+        ItchVenueFeed feed(cfg);
+        std::string err;
+        CHECK(feed.start(err));
+        for (int i = 0; i < 5; ++i) feed.publishSystemEvent(ITCH_SE_START_OF_MARKET);
+        std::signal(SIGXFSZ, SIG_IGN);
+        rlimit old{};
+        CHECK(::getrlimit(RLIMIT_FSIZE, &old) == 0);
+        rlimit cap = old;
+        cap.rlim_cur = kHeaderBytes + 5 * kRecordBytes;     // the disk is full now
+        CHECK(::setrlimit(RLIMIT_FSIZE, &cap) == 0);
+        for (int i = 0; i < 5; ++i) feed.publishSystemEvent(ITCH_SE_START_OF_MARKET);
+        CHECK(::setrlimit(RLIMIT_FSIZE, &old) == 0);
+        std::signal(SIGXFSZ, SIG_DFL);
+        const MoldPacketJournal& j = feed.journal();
+        CHECK(j.storeFailed() && !feed.halted());
+        CHECK(wire.take(10).size() == 10);                    // every datagram still left
+        CHECK(j.size() == 5 && j.highestSeq() == 10 && j.lowestSeq() > 6);
+        feed.stop();
+        std::remove(cfg.seqFile.c_str());
+        std::remove(cfg.retransmitStoreFile.c_str());
+    } END
+}
+
+// Not a gate: wire's measured burst (20000 orders on 4 symbols, best of three)
+// with no feed listening, the feed without a store and the feed with one. The
+// difference from the first is the feed's cost on the publishing thread.
+void measureStoreBurst() {
+    constexpr int kSymbols = 4;
+    constexpr int kOrders  = 20000;
+    struct Run { double ns = 0; uint64_t messages = 0, datagrams = 0, writes = 0; };
+    auto run = [&](bool listening, bool store) {
+        ItchVenueFeedConfig cfg = storeConfig("feed_store_measure", kNoListenerPort);
+        cfg.retransmit = false;
+        cfg.seqReserveBlock = 1 << 16;                    // the binary's: no reservation mid-burst
+        if (!store) cfg.retransmitStoreFile.clear();
+        Run r;
+        {
+            Venue v(cfg, kSymbols);
+            v.startOfDay();
+            v.listen(listening);
+            const uint64_t m0 = v.feed.nextSequence(), d0 = v.feed.datagramsSent();
+            const uint64_t w0 = v.feed.journal().storeWrites();
+            const auto t0 = std::chrono::steady_clock::now();
+            burst(v.engine, kSymbols, kOrders, 11);
+            v.feed.tick();
+            r.ns = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                           std::chrono::steady_clock::now() - t0).count());
+            r.messages = v.feed.nextSequence() - m0;
+            r.datagrams = v.feed.datagramsSent() - d0;
+            r.writes = v.feed.journal().storeWrites() - w0;
+        }
+        std::remove(cfg.seqFile.c_str());
+        std::remove(cfg.retransmitStoreFile.c_str());
+        return r;
+    };
+    Run none, feed, stored;
+    for (int rep = 0; rep < 3; ++rep) {
+        const Run n = run(false, false), f = run(true, false), s = run(true, true);
+        if (rep == 0 || n.ns < none.ns) none = n;
+        if (rep == 0 || f.ns < feed.ns) feed = f;
+        if (rep == 0 || s.ns < stored.ns) stored = s;
+    }
+    const double perMessage = static_cast<double>(stored.messages);
+    std::printf("  [measure] %d orders, %d symbols: %llu messages in %llu datagrams, %llu store "
+                "writes; feed cost on the publishing thread %.0f ns/message without a store, "
+                "%.0f ns/message with one\n",
+                kOrders, kSymbols, static_cast<unsigned long long>(stored.messages),
+                static_cast<unsigned long long>(stored.datagrams),
+                static_cast<unsigned long long>(stored.writes), (feed.ns - none.ns) / perMessage,
+                (stored.ns - none.ns) / perMessage);
+}
+
 int main() {
     std::cout << "Running MoldStoreTest\n";
     test_StoreServesBeyondMemoryCapacity();
@@ -602,6 +777,9 @@ int main() {
     test_FeedCrashHoleAnsweredWithEndOfSession();
     test_FeedRefusesStoreItCannotUse();
     test_RecordCost();
+    test_FeedWritesStoreOncePerDatagram();
+    test_FeedKeepsSendingWhenStoreCannotWrite();
+    measureStoreBurst();
     std::cout << "\n" << tests_passed << " passed, " << tests_failed << " failed\n";
     return tests_failed > 0 ? 1 : 0;
 }

@@ -62,7 +62,10 @@
 // out when the next message would not fit the MTU, at tick(), with a system
 // event, at the start of day's end and at stop(). A message is journaled when
 // it is numbered, so a re-request can return it before its live datagram
-// leaves (the subscriber drops the later copy as a duplicate). tick() also
+// leaves (the subscriber drops the later copy as a duplicate) — except with a
+// store, which writes a datagram's messages in one write(2) immediately before
+// it leaves (setBeforeSend), so a pending number is not yet available there
+// and a stored one was never sent ahead of its record. tick() also
 // sends a heartbeat after heartbeatIntervalNs with nothing sent, and stop()
 // ends with End of Session.
 
@@ -352,10 +355,13 @@ private:
                     "sends the stored numbers again";
             return false;
         }
-        if (journal_.openStore(cfg_.retransmitStoreFile, cfg_.session, udp_.nextSequence(), error))
-            return true;
-        error = "ITCH feed: " + error;
-        return false;
+        if (!journal_.openStore(cfg_.retransmitStoreFile, cfg_.session, udp_.nextSequence(), error)) {
+            error = "ITCH feed: " + error;
+            return false;
+        }
+        // One write(2) per datagram, before it leaves: whatever sends it.
+        udp_.setBeforeSend([this] { journal_.flushStore(); });
+        return true;
     }
 
     bool checkStartOfDay(const std::vector<BookSnapshotEvent>& snapshots,

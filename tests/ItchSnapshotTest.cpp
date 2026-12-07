@@ -272,8 +272,9 @@ TEST(ItchSnapshotServiceTest, AClientThatStopsReadingIsDroppedWhileOthersAreServ
     // Only while the send time cannot have run out: under ASan the other
     // client's 50,000-order snapshot alone takes longer than 3 s.
     const uint64_t droppedSoFar = service.clientsDropped();
-    if (std::chrono::steady_clock::now() - loginSent < std::chrono::milliseconds(limits.sendTimeoutMs))
+    if (std::chrono::steady_clock::now() - loginSent < std::chrono::milliseconds(limits.sendTimeoutMs)) {
         EXPECT_EQ(droppedSoFar, 0u) << "the stalled client is still within its send time";
+    }
 
     EXPECT_TRUE(waitUntil([&] { return service.clientsDropped() == 1; }));
     EXPECT_TRUE(waitUntil([&] { return service.snapshotsServed() == 1; }));

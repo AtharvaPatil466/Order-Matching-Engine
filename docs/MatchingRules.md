@@ -1873,11 +1873,13 @@ bound to loopback unless configured otherwise. What the journal holds:
 - **In memory** (the default): the last `retransmitCapacity` messages of this engine life.
 - **With a retransmission store** (`retransmitStoreFile`, which needs the sequence file): every
   message of the session since the store was created, across restarts, until the store is
-  removed. It does not hold the numbers a crash skipped (Rule 13.6), numbers sent before the
-  store existed, the unflushed tail an operating-system crash can lose (the store writes every
-  message but never syncs: a process crash loses nothing, and syncing on the thread that
-  acknowledges orders is what Rule 13.6 avoids), or numbers sent after the store failed to
-  write.
+  removed. A datagram's messages are written to it in one `write(2)` immediately before the
+  datagram leaves, whatever sends it (a full datagram, `tick()`, a system event, the end of the
+  start of day, stop, the flush before a halt), so every number on the wire is in the store
+  first. It does not hold the numbers a crash skipped (Rule 13.6), numbers sent before the
+  store existed, the unflushed tail an operating-system crash can lose (the store never syncs:
+  a process crash loses nothing that was sent, and syncing on the thread that acknowledges
+  orders is what Rule 13.6 avoids), or numbers sent after the store failed to write.
 
 A re-request names a start and a count (at most 1024 are served per request). A SoupBinTCP
 Sequenced Data packet carries no sequence number, so the subscriber places each message by its
@@ -1897,6 +1899,9 @@ position, and every answer is one run of consecutive numbers:
   alone, at once: a hole is never "not yet published", so a subscriber is never left waiting
   for numbers that were never sent.
 - **The range is wholly above the newest number sent:** nothing; the live feed will carry it.
+  With a store, a number still waiting in the open datagram (Rule 13.9) is above the newest
+  number sent and is answered the same way until its datagram leaves; a subscriber only learns
+  of a number from a datagram or heartbeat that has left, so it never needs one.
 
 The store refuses to open, and the feed's `start()` fails naming the file, when the file belongs
 to another session, when a damaged record has whole records after it, when its numbers are out
@@ -1905,8 +1910,8 @@ removed and the store was not), or when no sequence file is configured. Damaged 
 after the last good record are a torn tail from a crash mid-write: cut back to the last whole
 record, logged (`mold_store_torn_tail`), and not an error. If a write fails later (a full
 disk), the part written is cut, the store appends nothing more until a restart (logged once as
-`mold_store_failed`), and the feed keeps publishing: the numbers it could not store are answered
-as unavailable. The feed halts on the sequence file (Rule 13.6) because a reused number would
+`mold_store_failed`), and the feed keeps publishing, that datagram included: the numbers it
+could not store are answered as unavailable. The feed halts on the sequence file (Rule 13.6) because a reused number would
 corrupt every subscriber silently; a store that cannot write only makes some numbers
 unavailable, which this rule already answers, so stopping the live feed for everyone would
 trade a recovery aid for the feed itself.
@@ -1953,7 +1958,9 @@ answered; a subscriber that needs more asks again from the first number it still
 
 ### Rule 13.9 — Messages share a datagram, and none waits longer than one tick
 
-A message is numbered and journaled when it is published and joins the open datagram. The
+A message is numbered and journaled when it is published and joins the open datagram (with a
+retransmission store, it is written to the store immediately before that datagram leaves, Rule
+13.7). The
 datagram goes out when the next message would not fit within the MTU (1472 bytes of UDP
 payload, so one 1500-byte Ethernet frame), at the feed's next `tick()` (the binary calls it at
 the end of every pass of the gateway's event loop, at least every 10 ms), with every venue-wide

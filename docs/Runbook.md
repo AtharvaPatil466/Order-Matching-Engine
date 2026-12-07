@@ -714,8 +714,10 @@ sends is also written to it, and re-requests are answered from it however old.
 Keep it next to the sequence file, on a local disk the engine can write. It
 grows by 64 bytes a message, 64 MB per million (a 64-byte header, then one
 fixed record per message), for the life of the session: it is never trimmed.
-It is written once per message and never synced, so it costs the order port's
-thread one `write(2)` a message and no disk flush. The store and the sequence
+It is written once per datagram, immediately before the datagram leaves, and
+never synced, so it costs the order port's thread one `write(2)` a datagram
+(about 44 messages in a burst) and no disk flush, and every number on the wire
+is in the store first. The store and the sequence
 file are one session: to start a new session at 1, remove both. A store
 without its sequence file refuses to boot (the restarted sequence would send
 its numbers again), as does a store of another session or one with a damaged

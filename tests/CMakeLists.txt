@@ -1836,6 +1836,17 @@ gtest_discover_tests(ItchFeedClientTest
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
     PROPERTIES LABELS "project\;protocol\;recovery" TIMEOUT 30)
 
+# A late joiner can get the book: the feed-side mirror built from the feed's
+# own messages, the SoupBinTCP snapshot service, and both through ItchVenueFeed.
+# Port 0, or 32600-32699 for a destination nobody binds.
+add_executable(ItchSnapshotTest ItchSnapshotTest.cpp)
+target_link_libraries(ItchSnapshotTest PRIVATE OrderMatcher gtest_main)
+enable_assertions(ItchSnapshotTest)
+gtest_discover_tests(ItchSnapshotTest
+    DISCOVERY_TIMEOUT 60
+    XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
+    PROPERTIES LABELS "project\;protocol\;recovery" TIMEOUT 60)
+
 # OrderEngine's --itch-* flags fail closed: validateItchFeed rule by rule, then
 # the binary refusing bad values from flags and the environment, naming the flag.
 add_executable(OrderEngineItchFlagsTest OrderEngineItchFlagsTest.cpp)

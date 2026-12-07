@@ -1866,20 +1866,49 @@ halts before the packet that needed it and sends nothing more until a restart.
 
 ### Rule 13.7 — A missed range is re-requested over SoupBinTCP, and an unavailable one is said to be
 
-With retransmission on, the feed serves re-requests from its own journal, which holds the last
-`retransmitCapacity` messages, on a SoupBinTCP port bound to loopback unless configured
-otherwise. A re-request names a start and a count (at most 1024 are served per request). The
-subscriber sees:
+With retransmission on, the feed serves re-requests from its own journal, on a SoupBinTCP port
+bound to loopback unless configured otherwise. What the journal holds:
 
-- **The range is held:** one SoupBinTCP Sequenced Data packet per message, in sequence order,
-  each carrying the ITCH message byte for byte; the connection stays open for further requests.
-- **The range starts below what the journal holds** (evicted; from before a restart; or skipped
-  by the sequence reservation after a crash, Rule 13.6), **or the journal is empty:** the
-  messages the journal does hold from that range, in order, then End of Session (`Z`), and the
+- **In memory** (the default): the last `retransmitCapacity` messages of this engine life.
+- **With a retransmission store** (`retransmitStoreFile`, which needs the sequence file): every
+  message of the session since the store was created, across restarts, until the store is
+  removed. It does not hold the numbers a crash skipped (Rule 13.6), numbers sent before the
+  store existed, the unflushed tail an operating-system crash can lose (the store writes every
+  message but never syncs: a process crash loses nothing, and syncing on the thread that
+  acknowledges orders is what Rule 13.6 avoids), or numbers sent after the store failed to
+  write.
+
+A re-request names a start and a count (at most 1024 are served per request). A SoupBinTCP
+Sequenced Data packet carries no sequence number, so the subscriber places each message by its
+position, and every answer is one run of consecutive numbers:
+
+- **The start is held:** one Sequenced Data packet per message, in sequence order, each carrying
+  the ITCH message byte for byte, from the start to the end of the range or to the first number
+  not held, whichever comes first; the connection stays open for further requests. An answer
+  shorter than the count stopped at a number not held (or not yet published): ask again from
+  the first number not received.
+- **The start is not held but is below the newest number sent** (evicted; from before a
+  restart without a store; skipped after a crash; lost from the store), **or the journal is
+  empty:** the held run
+  that ends the range, if the end of the range is held, then End of Session (`Z`), and the
   server closes the connection. Every number in the range below the first message received is
-  gone for good; asking again will not bring it back.
-- **The range is wholly above the journal** (not yet published): nothing; the live feed will
-  carry it.
+  gone for good; asking again will not bring it back. A range wholly inside a hole gets `Z`
+  alone, at once: a hole is never "not yet published", so a subscriber is never left waiting
+  for numbers that were never sent.
+- **The range is wholly above the newest number sent:** nothing; the live feed will carry it.
+
+The store refuses to open, and the feed's `start()` fails naming the file, when the file belongs
+to another session, when a damaged record has whole records after it, when its numbers are out
+of order, when it holds a number the feed would send next or later (the sequence file was
+removed and the store was not), or when no sequence file is configured. Damaged or partial bytes
+after the last good record are a torn tail from a crash mid-write: cut back to the last whole
+record, logged (`mold_store_torn_tail`), and not an error. If a write fails later (a full
+disk), the part written is cut, the store appends nothing more until a restart (logged once as
+`mold_store_failed`), and the feed keeps publishing: the numbers it could not store are answered
+as unavailable. The feed halts on the sequence file (Rule 13.6) because a reused number would
+corrupt every subscriber silently; a store that cannot write only makes some numbers
+unavailable, which this rule already answers, so stopping the live feed for everyone would
+trade a recovery aid for the feed itself.
 
 A subscriber treats an unavailable range as superseded by each symbol's next resync marker
 (Rule 13.5): that symbol's book is unreliable from the hole until that marker, and exact again

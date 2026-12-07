@@ -676,11 +676,33 @@ which the retransmission service answers as unavailable. The new life's `S`
 `O` means clear every book, and each symbol's `R` is followed by its resync
 marker: the messages that follow are the book the journal replayed. A
 subscriber that kept running applies them in sequence like anything else.
-Messages from before the restart are gone from the retransmission service,
-which starts empty. Under `--no-journal` without a
+Without a retransmission store, messages from before the restart are gone
+from the retransmission service, which starts empty. With one, the service
+answers for every number the session sent and stored, before the restart as
+after it; the numbers a crash skipped, and an unsynced tail an operating-system
+crash lost, are answered with `Z` at once (MatchingRules Rule 13.7). Under
+`--no-journal` without a
 sequence file every boot starts at 1 again under the same session, and a
 running subscriber drops the new messages as duplicates: give each boot a new
 `--itch-session`, or restart the subscribers with the engine.
+
+**The retransmission store.** With a store file configured (the feed's
+`retransmitStoreFile`; it requires the sequence file), every message the feed
+sends is also written to it, and re-requests are answered from it however old.
+Keep it next to the sequence file, on a local disk the engine can write. It
+grows by 64 bytes a message, 64 MB per million (a 64-byte header, then one
+fixed record per message), for the life of the session: it is never trimmed.
+It is written once per message and never synced, so it costs the order port's
+thread one `write(2)` a message and no disk flush. The store and the sequence
+file are one session: to start a new session at 1, remove both. A store
+without its sequence file refuses to boot (the restarted sequence would send
+its numbers again), as does a store of another session or one with a damaged
+record before its end; the error names the file. A store that is moved aside
+alone starts empty under the same session, and the numbers it held are then
+answered as unavailable. A torn tail from a crash mid-write is cut at boot and
+logged as `mold_store_torn_tail`. If the disk fills, the feed logs
+`mold_store_failed` once, stops writing the store and keeps publishing; the
+numbers after that are answered as unavailable until a restart reopens it.
 
 ---
 

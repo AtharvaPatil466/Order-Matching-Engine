@@ -1262,6 +1262,14 @@ enable_assertions(ItchVenueFeedTest)
 add_test(NAME ItchVenueFeedTest COMMAND ItchVenueFeedTest)
 set_tests_properties(ItchVenueFeedTest PROPERTIES TIMEOUT 60
                      LABELS "project;protocol;integration;recovery")
+# The file-backed retransmission store: re-requests answered from disk however
+# old, across a restart, a crash's sequence hole, a torn tail and a full disk.
+add_executable(MoldStoreTest MoldStoreTest.cpp)
+target_link_libraries(MoldStoreTest PRIVATE OrderMatcher)
+enable_assertions(MoldStoreTest)
+add_test(NAME MoldStoreTest COMMAND MoldStoreTest)
+set_tests_properties(MoldStoreTest PROPERTIES TIMEOUT 60
+                     LABELS "project;protocol;integration;recovery")
 # P3-1: ITCH publication decoupled from the matching thread (async ring +
 # dedicated publisher thread; matching thread only does a non-blocking push)
 add_executable(ItchPublisherAsyncTest ItchPublisherAsyncTest.cpp)

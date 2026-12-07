@@ -528,7 +528,8 @@ int main(int argc, char* argv[]) {
         itchFeed = std::make_unique<ItchVenueFeed>(ItchVenueFeedConfig{
             itch.session, itch.destIp, itch.destPort, itch.ttl, itch.seqFile,
             /*seqReserveBlock=*/65536, /*retransmitCapacity=*/size_t{1} << 16,
-            /*retransmit=*/itch.retransmitPort != 0, itch.retransmitBind, itch.retransmitPort});
+            /*retransmit=*/itch.retransmitPort != 0, itch.retransmitBind, itch.retransmitPort,
+            /*retransmitStoreFile=*/std::string{}});
         std::string err;
         std::vector<BookSnapshotEvent> startOfDay;
         try {

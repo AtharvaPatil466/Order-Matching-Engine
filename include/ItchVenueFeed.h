@@ -41,7 +41,11 @@
 // With retransmit set, the feed runs an ItchRetransmissionService on its own
 // journal (the last retransmitCapacity messages), listening on
 // retransmitBind:retransmitPort (loopback and an ephemeral port by default),
-// so a subscriber that misses a range re-requests it over SoupBinTCP.
+// so a subscriber that misses a range re-requests it over SoupBinTCP. With
+// retransmitStoreFile set (it needs seqFile), the journal is that file: every
+// message the session sent, across restarts (MoldPacketJournal.h). start()
+// fails, naming the file, on another session's store or a corrupt one; a write
+// that fails later stops the store, not the feed.
 
 #include "EventListener.h"
 #include "ItchProtocol.h"
@@ -80,6 +84,7 @@ struct ItchVenueFeedConfig {
     bool        retransmit = false;             // run the re-request service
     std::string retransmitBind = "127.0.0.1";
     uint16_t    retransmitPort = 0;             // 0 = ephemeral
+    std::string retransmitStoreFile;            // every message on disk; empty = memory only
 };
 
 class ItchVenueFeed {
@@ -125,7 +130,9 @@ public:
             if (!loadSeq(next, resumed_, error) || !reserveFrom(next, error)) return false;
             udp_.setNextSequence(next);
         }
+        if (!cfg_.retransmitStoreFile.empty() && !openStore(error)) return false;
         if (!udp_.start(cfg_.destIp, cfg_.destPort, cfg_.ttl)) {
+            journal_.closeStore();
             error = "ITCH feed: cannot open UDP toward " + cfg_.destIp + ":" +
                     std::to_string(cfg_.destPort);
             return false;
@@ -136,6 +143,7 @@ public:
             if (!retransmit_->start(cfg_.retransmitPort)) {
                 retransmit_.reset();
                 udp_.stop();
+                journal_.closeStore();
                 error = "ITCH feed: the re-request service cannot listen on " +
                         cfg_.retransmitBind + ":" + std::to_string(cfg_.retransmitPort);
                 return false;
@@ -209,6 +217,7 @@ public:
         if (!cfg_.seqFile.empty() && !halted() && !storeSeq(udp_.nextSequence(), error)) {
             obSink().log(obEvent("itch_feed_seq_not_recorded", LogSeverity::Warn).kv("reason", error));
         }
+        journal_.closeStore();   // after the last message stop() publishes
     }
 
     uint64_t messagesSent()  const { return messagesSent_.load(std::memory_order_relaxed); }
@@ -228,6 +237,20 @@ public:
     const std::string& haltReason() const { return haltReason_; }
 
 private:
+    // The store continues the sequence the seq file continues: without one a
+    // restart begins again at 1 and would send the store's numbers twice.
+    bool openStore(std::string& error) {
+        if (cfg_.seqFile.empty()) {
+            error = "ITCH feed: retransmitStoreFile needs seqFile; without it a restart "
+                    "sends the stored numbers again";
+            return false;
+        }
+        if (journal_.openStore(cfg_.retransmitStoreFile, cfg_.session, udp_.nextSequence(), error))
+            return true;
+        error = "ITCH feed: " + error;
+        return false;
+    }
+
     bool checkStartOfDay(const std::vector<BookSnapshotEvent>& snapshots,
                          std::string& error) const {
         std::map<SymbolId, int> seen;

@@ -51,7 +51,7 @@
 // (the books a subscriber that saw every message holds, built from those
 // messages only: MD-9), and an ItchSnapshotService on snapshotBind:snapshotPort
 // gives a late joiner that book and the sequence number to resume the live
-// feed from (MatchingRules Rule 13.8).
+// feed from (MatchingRules Rule 13.11).
 //
 // With moldRequest set, the feed also runs the standard MoldUDP64 re-request server
 // (MoldRequestServer.h) on the same journal, on moldRequestBind:moldRequestPort

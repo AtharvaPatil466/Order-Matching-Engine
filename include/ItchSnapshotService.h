@@ -16,7 +16,7 @@
 // (buffered meanwhile; lower numbers are already in the snapshot) and holds
 // exactly the book of a subscriber that saw every message. An order executed
 // to zero is not in the snapshot; the 'D' that follows it on the live feed
-// finds nothing, which a subscriber ignores. (MatchingRules Rule 13.8.)
+// finds nothing, which a subscriber ignores. (MatchingRules Rule 13.11.)
 //
 // The cut: the mirror's lock, which the publishing thread takes per message,
 // is held for one copy of the books and never across a send, so a snapshot

@@ -1788,8 +1788,8 @@ If you change a matching rule, change the rule here in the same commit. Two spec
 
 The order-level feed is `ItchVenueFeed` (`include/ItchVenueFeed.h`): one `ItchPublisher` per
 book (`include/ItchPublisher.h`), all of them on one MoldUDP64 session. These rules are pinned
-by `tests/ItchVenueFeedTest.cpp`, `tests/ItchPublisherTest.cpp` and (Rule 13.8)
-`tests/ItchSnapshotTest.cpp`.
+by `tests/ItchVenueFeedTest.cpp` and `tests/ItchPublisherTest.cpp`; Rules 13.8 to 13.10 by
+`tests/MoldRequestServerTest.cpp` and `tests/ItchVenueFeedBatchTest.cpp`; Rule 13.11 by `tests/ItchSnapshotTest.cpp`.
 
 ### Rule 13.1 — The feed hears a book's events only once they are durable
 
@@ -1807,8 +1807,8 @@ Every book's messages share one MoldUDP64 session, one sequence space and one pa
 so a subscriber tracks one next-expected sequence for the venue. A book's stock locate is its
 symbol id + 1 (symbol 0 is locate 1): locate 0 is ITCH's system-wide locate, which the venue's
 own system events (`S` `O` and the like) carry and no security does. A symbol id of 65535 or
-more, or one added twice, is refused when the book is added. Each ITCH message is its own
-datagram.
+more, or one added twice, is refused when the book is added. Messages share datagrams
+(Rule 13.9).
 
 ### Rule 13.3 — The start of day is the books as they stand, or nothing
 
@@ -1916,9 +1916,69 @@ A subscriber treats an unavailable range as superseded by each symbol's next res
 after it. After a restart the start of day carries one for every symbol (Rule 13.3). A
 subscriber that falls further behind than the journal while the feed keeps running gets no
 resync of its own: it waits for the next one or, where the venue runs the snapshot service,
-takes a snapshot (Rule 13.8).
+takes a snapshot (Rule 13.11).
 
-### Rule 13.8 — A late joiner gets the book from a snapshot, consistent with one sequence number
+The MoldUDP64 re-request server (Rule 13.8) answers from the same journal but, like every
+MoldUDP64 request server, has no negative acknowledgement: it sends what it holds of the range
+and nothing for the rest. A subscriber that gets nothing back for a number below the feed's
+next sequence (or gets the range's later numbers and not its first) cannot tell a lost answer
+from an unavailable range; it asks the SoupBinTCP service, which says unavailable with `Z`, or
+treats the range as unavailable and waits for each symbol's next resync marker, as above.
+
+### Rule 13.8 — A missed range can also be re-requested with the standard MoldUDP64 request, over UDP
+
+With `moldRequest` on, the feed runs a MoldUDP64 request server (`include/MoldRequestServer.h`)
+on its journal, bound to loopback and an ephemeral port unless configured otherwise. A request
+is one UDP datagram of exactly 20 bytes, the downstream header's shape: the session (10 ASCII,
+space-padded), the first sequence number wanted (8 bytes, big-endian) and a message count
+(2 bytes, big-endian). The answer goes to the request's source address and port as ordinary
+MoldUDP64 downstream packets of the feed's session, each no larger than the MTU (1472 bytes),
+whose header number is its first message's: what the journal holds of the range, in sequence
+order, a new packet wherever the journal skips a number. Per request, at most 256 messages are
+answered; a subscriber that needs more asks again from the first number it still lacks.
+
+- A datagram that is not 20 bytes, names another session, or asks for 0 messages is ignored
+  and counted (`requestsIgnored`), never answered.
+- The server is a UDP amplifier: a 20-byte request with a forged source sends up to 256
+  messages (about six full datagrams) at whoever the source names. It therefore drops, without
+  answering, requests over a token bucket per source address (20 per second, bursts of 40) or
+  over one for the whole server (200 per second, bursts of 400), counted in
+  `requestsThrottled`. Before binding it to a routable address an operator must make sure
+  forged sources cannot reach it: only subscriber networks routed to it, ingress filtering of
+  spoofed addresses (BCP 38) on those networks, and a firewall rule admitting only the
+  subscribers' addresses to the port. Otherwise leave it on loopback and serve remote
+  subscribers through the SoupBinTCP service, whose TCP handshake proves the address.
+- The server answers on its own thread and socket, never on the publishing thread; a send that
+  would block is dropped and counted (`sendFailures`), and the subscriber asks again.
+
+### Rule 13.9 — Messages share a datagram, and none waits longer than one tick
+
+A message is numbered and journaled when it is published and joins the open datagram. The
+datagram goes out when the next message would not fit within the MTU (1472 bytes of UDP
+payload, so one 1500-byte Ethernet frame), at the feed's next `tick()` (the binary calls it at
+the end of every pass of the gateway's event loop, at least every 10 ms), with every venue-wide
+system event (which therefore goes out at once, after whatever was pending), at the end of the
+start of day, and at stop. A subscriber therefore sees a message at most one event-loop pass
+after the gateway released it. `nextSequence()` is the number the next message will carry,
+pending messages included, and `messagesSent()` counts messages numbered, pending included.
+Every number is covered by the durable reservation before it is assigned (Rule 13.6); when a
+reservation cannot be made durable, the open datagram, all of it covered, is sent and the feed
+halts before the number it could not cover. A number is never sent twice or under another
+message.
+
+### Rule 13.10 — An idle feed heartbeats, and an orderly stop ends the session
+
+When nothing has gone out for `heartbeatIntervalNs` (1 s by default; 0 disables it), the next
+`tick()` sends a MoldUDP64 heartbeat (message count 0) carrying the next sequence number, and
+again after each further interval of silence. A heartbeat consumes no number. A subscriber
+whose next expected number is below a heartbeat's has lost the messages in between, even if no
+later data arrived, and recovers them as from any gap. An orderly stop sends what is pending
+(so `S` `C`, when the binary sends it, is the last message) and then MoldUDP64 End of Session
+(message count 0xFFFF) carrying the next number. A halted feed sends neither. A restart with
+the sequence file continues the same session after its End of Session (Rule 13.6), so a
+subscriber that stops listening at End of Session must rejoin when the venue restarts.
+
+### Rule 13.11 — A late joiner gets the book from a snapshot, consistent with one sequence number
 
 With the snapshot service on (`ItchVenueFeedConfig::snapshot`; `include/ItchSnapshotService.h`),
 the feed applies every message it sends, with its sequence number, to a mirror of the books

@@ -623,7 +623,11 @@ flag and the environment. Any bad value refuses to boot, and so does an
 
 **What is on the wire.** One MoldUDP64 session carries every symbol; a
 message's stock locate is its symbol id + 1, and locate 0 carries only the
-venue's own `S` events. One ITCH message per datagram. The
+venue's own `S` events. Messages share datagrams of at most 1472 bytes; each
+datagram goes out when full or at the end of the order port's event-loop pass
+(at least every 10 ms), and after 1 s with nothing else sent the feed sends a
+heartbeat (MatchingRules Rules 13.9, 13.10). An orderly stop ends with
+MoldUDP64 End of Session. The
 feed is published from the order port's thread, behind the execution reports:
 an update leaves only once the journal entry behind it is synced, so the feed
 never shows a trade the journal could still refuse. An engine life starts with
@@ -646,18 +650,36 @@ turns 1, and nothing more is sent until a restart. Orders still trade. Fix the
 file's directory and restart; subscribers recover from the new start of day.
 
 **On a gap.** Track the next expected sequence. A datagram whose first
-sequence is above it means messages were lost: apply nothing past the hole
-(hold what arrived ahead of it), and ask the retransmission port for the
-missing range. Over SoupBinTCP, log in with a blank session (the current one),
+sequence is above it means messages were lost, and so does a heartbeat
+(message count 0) whose sequence is above it: the heartbeat carries the next
+number the feed will use, so it reveals a loss at the tail that no later data
+would. Apply nothing past the hole (hold what arrived ahead of it), and ask
+for the missing range.
+
+An off-the-shelf MoldUDP64 client asks the feed's MoldUDP64 request port, when
+OrderEngine runs one (the flags table above lists it): send
+it one UDP datagram of 20 bytes (the session, space-padded to 10; the first
+missing sequence, 8 bytes big-endian; the count, 2 bytes big-endian), and the
+answer comes back to the address and port you sent from, as ordinary
+downstream packets of the same session: feed them through the same sequencer
+as the live feed. At most 256 messages are answered per request (ask again
+from the first number still missing), and a source sending more than 20
+requests a second is ignored. The port is on loopback unless the operator
+widens it (MatchingRules Rule 13.8 says what must be in place first), so a
+client on another host normally uses the SoupBinTCP port below. MoldUDP64 has
+no "unavailable" answer: if nothing comes back for a number below the feed's
+next sequence, ask the SoupBinTCP port, which says unavailable with `Z`, or
+treat the range as unavailable (below).
+
+Over SoupBinTCP, log in with a blank session (the current one),
 then send UnsequencedData with an 11-byte payload: `R`, the first missing
 sequence (8 bytes, big-endian) and a count (2 bytes, big-endian; at most 1024
 are served per request, 0 asks for 1024). The service sends each message back
 as SequencedData, in order: the k-th is the first sequence plus k. Apply them,
-then what you held. A heartbeat (message count 0) carries the next sequence,
-so it reveals a loss at the tail. The service holds the last 65536 messages
-of this engine life, in memory only. A range that starts below what it holds
-is answered with the part it does hold, then End of Session (`Z`), and the
-connection closes (MatchingRules Rule 13.7): every number below the first one
+then what you held. Both ports serve the same journal, which holds the last 65536 messages
+of this engine life, in memory only. Over SoupBinTCP, a range that starts below
+what it holds is answered with the part it does hold, then End of Session
+(`Z`), and the connection closes (MatchingRules Rule 13.7): every number below the first one
 received is gone for good. Step over it, and treat every symbol's book as
 unreliable until that symbol's next resync marker, or until the next `S` `O`,
 or join again as a late joiner (below) where the snapshot service runs.
@@ -707,7 +729,7 @@ numbers after that are answered as unavailable until a restart reopens it.
 **Joining late.** A subscriber that starts mid-session sees executions and
 deletes for orders it never saw added. Where the venue runs the snapshot
 service (the feed's `snapshot` setting; loopback and an ephemeral port unless
-configured otherwise), it gets the book instead (MatchingRules Rule 13.8):
+configured otherwise), it gets the book instead (MatchingRules Rule 13.11):
 
 1. Join the multicast feed first and buffer every message with its sequence
    number; apply nothing yet.

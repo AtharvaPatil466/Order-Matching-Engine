@@ -202,6 +202,12 @@ grep -F "Order Gateway listening on 0.0.0.0:9001" /var/lib/orderengine/engine.lo
 | `--itch-retransmit-port P` | `OB_ITCH_RETRANSMIT_PORT` | 0 | SoupBinTCP retransmission port; 0 runs none. Also `itch_retransmit_port` |
 | `--itch-retransmit-bind ADDR` | `OB_ITCH_RETRANSMIT_BIND` | 127.0.0.1 | Retransmission listen address (IPv4). Also `itch_retransmit_bind` |
 | `--itch-ttl N` | `OB_ITCH_TTL` | 1 | Multicast TTL. Also `itch_ttl` |
+| `--itch-store PATH` | `OB_ITCH_STORE` | — | Every message the feed sends, on disk, so re-requests reach back across restarts; needs `--itch-seq-file`. Also `itch_store` |
+| `--itch-request-port P` | `OB_ITCH_REQUEST_PORT` | 0 | UDP MoldUDP64 re-request port; 0 runs none. Also `itch_request_port` |
+| `--itch-request-bind ADDR` | `OB_ITCH_REQUEST_BIND` | 127.0.0.1 | Re-request listen address (IPv4). Also `itch_request_bind` |
+| `--itch-snapshot-port P` | `OB_ITCH_SNAPSHOT_PORT` | 0 | SoupBinTCP book snapshots for late joiners; 0 runs none. Also `itch_snapshot_port` |
+| `--itch-snapshot-bind ADDR` | `OB_ITCH_SNAPSHOT_BIND` | 127.0.0.1 | Snapshot listen address (IPv4). Also `itch_snapshot_bind` |
+| `--itch-heartbeat-ms MS` | `OB_ITCH_HEARTBEAT_MS` | 1000 | Heartbeat after this long with nothing sent, 0 to 60000; 0 sends none. Also `itch_heartbeat_ms` |
 | `--role ROLE` | `OB_NODE_ROLE` | — | Removed with replication; any value refuses to boot (§10) |
 | `--help` | — | — | Print the flags and exit |
 
@@ -272,7 +278,7 @@ for your replay time.
 | `GET /health` | none | `{"status":"ok"}` |
 | `GET /readyz` | none | 200 `{"status":"ready"}`, or 503 before the engine is ready |
 | `GET /metrics` | token | JSON: `submitted`, `processed`, `rateLimited`, `backpressureRejected`, `queueDropped`, `pendingOrders`, the order port's `gatewayReportsDropped`, `gatewaySnapshotsQueued`, `gatewayBooksAwaitingResync`, with `--itch-dest` the ITCH feed's counters (§8), and `e2eLatency` percentiles in ns |
-| `GET /prometheus` | token | Text exposition of the metrics registry |
+| `GET /prometheus` | token | Text exposition of the metrics registry, then every counter `/metrics` lists by name (the order port's and the ITCH feed's), untyped, under the same name |
 | `GET /book?symbolId=N` | token | 10 levels per side and the last trade; 503 `journal_halted` while the journal is halted (§7) |
 | `GET /auction?symbolId=N` | token | Trading state and indicative auction price, paired and imbalance quantity; 503 while halted |
 | `GET /audit?symbolId=N` | token | Best bid/ask, spread, 5 levels; 503 while halted |
@@ -590,16 +596,22 @@ participant's resting orders. Each cancel is journaled. It is a one-shot sweep,
 not a halt: the participant can send new orders straight away.
 
 Market data goes to the shared-memory segment `orderbook_md`, written from the
-order port's thread once the journal entry behind each update is synced. There are no L2 snapshots on it, so a subscriber that falls a
-lap behind (`[GAP]` in `MdSubscriber`) has nothing to resync from until it
-restarts.
+order port's thread once the journal entry behind each update is synced. Every
+entry names its book in `symbolId`. When the order port's report queue drops
+an update (`gatewayReportsDropped`), the gateway's snapshot of that book is
+republished on it: a Snapshot entry with the best five levels a side, which a
+reader takes as the symbol's whole book, then an Add entry for each deeper
+level; the reader is right again from there. A subscriber that falls a lap
+behind the ring (`[GAP]` in `MdSubscriber`) gets no snapshot on demand: it has
+nothing to resync from until the next such snapshot or a restart.
 
 ### ITCH market-data feed
 
 Order-level market data, off unless `--itch-dest` is set. The rules the feed
 keeps are MatchingRules §13; what follows is how to run it and what a
 subscriber does. `tests/ItchFeedClient.h` is a subscriber that follows them,
-and `OrderEngineItchFeedTest` runs it against the binary.
+and `OrderEngineItchFeedTest` and `OrderEngineItchTier2Test` run it against
+the binary.
 
 | Flag | Environment | Default | Meaning |
 |---|---|---|---|
@@ -609,6 +621,12 @@ and `OrderEngineItchFeedTest` runs it against the binary.
 | `--itch-retransmit-port P` | `OB_ITCH_RETRANSMIT_PORT` | 0 | The SoupBinTCP retransmission service; 0 runs none, and a lost datagram is then gone |
 | `--itch-retransmit-bind ADDR` | `OB_ITCH_RETRANSMIT_BIND` | 127.0.0.1 | The service's listen address, loopback like the admin port; only with a port |
 | `--itch-ttl N` | `OB_ITCH_TTL` | 1 | Multicast TTL, 0 to 255 |
+| `--itch-store PATH` | `OB_ITCH_STORE` | — | The retransmission store: every message the feed sends, on disk, so both re-request ports answer for the whole session across restarts (below). Needs `--itch-seq-file`, a path of its own and a writable directory. Without it they hold the last 65536 messages of this engine life, in memory |
+| `--itch-request-port P` | `OB_ITCH_REQUEST_PORT` | 0 | The UDP MoldUDP64 re-request server (standard 20-byte requests); 0 runs none |
+| `--itch-request-bind ADDR` | `OB_ITCH_REQUEST_BIND` | 127.0.0.1 | Its listen address; only with a port. Read MatchingRules Rule 13.8 before widening it |
+| `--itch-snapshot-port P` | `OB_ITCH_SNAPSHOT_PORT` | 0 | The SoupBinTCP snapshot service for late joiners; 0 runs none |
+| `--itch-snapshot-bind ADDR` | `OB_ITCH_SNAPSHOT_BIND` | 127.0.0.1 | Its listen address; only with a port |
+| `--itch-heartbeat-ms MS` | `OB_ITCH_HEARTBEAT_MS` | 1000 | A heartbeat after this long with nothing sent, 0 to 60000; 0 sends none, and a subscriber that lost the last datagram before a quiet spell learns of it only from the next data |
 
 Each is also a config key (`itch_dest`, `itch_session`, ...), read after the
 flag and the environment. Any bad value refuses to boot, and so does an
@@ -620,6 +638,24 @@ flag and the environment. Any bad value refuses to boot, and so does an
   - --itch-ttl '300': not a number from 0 to 255 (the multicast TTL)
   - --itch-seq-file: required with a journal. Without it a restarted feed starts its sequence at 1 again and subscribers drop every new message as a duplicate; set --itch-seq-file PATH (OB_ITCH_SEQ_FILE)
 ```
+
+**Which port is for what.** Subscribers take the live feed at `--itch-dest`.
+An off-the-shelf MoldUDP64 client re-requests a gap at `--itch-request-port`
+(UDP); keep it on loopback, or behind the filtering Rule 13.8 lists, because a
+spoofed request makes it send to someone else. A subscriber on another host
+re-requests at `--itch-retransmit-port` (SoupBinTCP, which also says when a
+range is gone). A subscriber that starts mid-session takes the book at
+`--itch-snapshot-port`. Boot prints each one that runs, where re-requests are
+served from and the heartbeat:
+
+<!-- runbook-smoke: skip — sample output, not a command -->
+```text
+[ITCH] Publishing ITCH 5.0 over MoldUDP64 to 239.1.1.1:26400, session OBENGINE, start of day sent (9 messages, next sequence 10); retransmission on 127.0.0.1:26401; UDP re-request on 127.0.0.1:26402; snapshots on 127.0.0.1:26403; re-requests served from the store /var/lib/orderengine/itch.store; heartbeat every 1000 ms idle
+```
+
+A feed with a sequence file and no store boots, and serves re-requests only
+from the last 65536 messages of the current engine life; production sets
+`--itch-store` next to the sequence file.
 
 **What is on the wire.** One MoldUDP64 session carries every symbol; a
 message's stock locate is its symbol id + 1, and locate 0 carries only the
@@ -640,7 +676,13 @@ shutdown ends with `S` code `C`; events the order port had not yet sent when it
 stopped are not sent, and the next start of day resyncs every symbol.
 
 **Watching it.** `/metrics` (§4) carries `itchMessagesSent`,
-`itchDatagramsSent`, `itchResyncs`, `itchSeqPersists` and `itchHalted`, and
+`itchDatagramsSent` (heartbeats and End of Session included),
+`itchHeartbeatsSent`, `itchResyncs`, `itchSeqPersists` and `itchHalted`; with
+`--itch-store` `itchStoreFailed` (1: the disk filled and the store stopped,
+below); with `--itch-snapshot-port` `itchSnapshotsServed`; with
+`--itch-request-port` `itchRequestsServed`, `itchRequestsIgnored` (malformed or
+another session), `itchRequestsThrottled`, `itchRequestMessagesResent` and
+`itchRequestSendFailures`. `/prometheus` carries the same names. Also on both:
 the order port's `gatewayReportsDropped`, `gatewaySnapshotsQueued` and
 `gatewayBooksAwaitingResync`: a dropped report is an event the feeds missed,
 and the ITCH feed resyncs that symbol at its next durable step. If the
@@ -676,8 +718,8 @@ then send UnsequencedData with an 11-byte payload: `R`, the first missing
 sequence (8 bytes, big-endian) and a count (2 bytes, big-endian; at most 1024
 are served per request, 0 asks for 1024). The service sends each message back
 as SequencedData, in order: the k-th is the first sequence plus k. Apply them,
-then what you held. Both ports serve the same journal, which holds the last 65536 messages
-of this engine life, in memory only. Over SoupBinTCP, a range that starts below
+then what you held. Both ports serve the same journal: the last 65536 messages of this engine
+life, in memory, or with `--itch-store` every message of the session (below). Over SoupBinTCP, a range that starts below
 what it holds is answered with the part it does hold, then End of Session
 (`Z`), and the connection closes (MatchingRules Rule 13.7): every number below the first one
 received is gone for good. Step over it, and treat every symbol's book as
@@ -708,8 +750,8 @@ sequence file every boot starts at 1 again under the same session, and a
 running subscriber drops the new messages as duplicates: give each boot a new
 `--itch-session`, or restart the subscribers with the engine.
 
-**The retransmission store.** With a store file configured (the feed's
-`retransmitStoreFile`; it requires the sequence file), every message the feed
+**The retransmission store.** With `--itch-store PATH` (it requires
+`--itch-seq-file`), every message the feed
 sends is also written to it, and re-requests are answered from it however old.
 Keep it next to the sequence file, on a local disk the engine can write. It
 grows by 64 bytes a message, 64 MB per million (a 64-byte header, then one
@@ -730,8 +772,8 @@ numbers after that are answered as unavailable until a restart reopens it.
 
 **Joining late.** A subscriber that starts mid-session sees executions and
 deletes for orders it never saw added. Where the venue runs the snapshot
-service (the feed's `snapshot` setting; loopback and an ephemeral port unless
-configured otherwise), it gets the book instead (MatchingRules Rule 13.11):
+service (`--itch-snapshot-port`, on loopback unless `--itch-snapshot-bind`
+widens it), it gets the book instead (MatchingRules Rule 13.11):
 
 1. Join the multicast feed first and buffer every message with its sequence
    number; apply nothing yet.
@@ -767,7 +809,7 @@ feed published it, never the engine's live book, which can be ahead.
 | `[Journal] REFUSING TO APPEND` | The repair line in the message | §7; keep a copy of the file before truncating |
 | Webhook alerts never arrive | Startup `[Alert]` line | Only `http://` is delivered; check the sidecar |
 | A client keeps trading after a kill message | Nothing is wrong | The kill is a one-shot cancel, not a halt (§8) |
-| An ITCH subscriber stays behind a gap | Its retransmission requests | No `--itch-retransmit-port` means no recovery; an End of Session (`Z`) answer means the rest of the range is gone, and the books wait for their resync markers (§8, "ITCH market-data feed") |
+| An ITCH subscriber stays behind a gap | Its retransmission requests, `itchRequestsThrottled` | No `--itch-retransmit-port` or `--itch-request-port` means no recovery; a UDP request for a range not held gets no answer; an End of Session (`Z`) answer means the rest of the range is gone, and the books wait for their resync markers (§8, "ITCH market-data feed") |
 | `[ITCH] HALTED:` on stderr, `itchHalted` 1 on `/metrics` | The `--itch-seq-file` directory | Fix it and restart; the feed sends nothing until then (§8) |
 
 Trading behaviour (STP, the circuit breaker, auctions, order types) is in

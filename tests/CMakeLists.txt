@@ -247,6 +247,10 @@ set_tests_properties(NoFixedTmpPathsTest PROPERTIES TIMEOUT 30 LABELS "project")
 add_test(NAME NoTestSuppressionsTest
          COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/no_test_suppressions.sh ${CMAKE_SOURCE_DIR})
 set_tests_properties(NoTestSuppressionsTest PROPERTIES TIMEOUT 30 LABELS "project")
+add_test(NAME NoTestSuppressionsSelfTest
+         COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/no_test_suppressions_selftest.sh
+                 ${CMAKE_CURRENT_SOURCE_DIR})
+set_tests_properties(NoTestSuppressionsSelfTest PROPERTIES TIMEOUT 30 LABELS "project")
 
 add_test(NAME AdminBindsLoopbackTest
          COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/admin_binds_loopback.sh

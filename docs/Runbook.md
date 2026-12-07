@@ -685,7 +685,8 @@ another session), `itchRequestsThrottled`, `itchRequestMessagesResent` and
 `itchRequestSendFailures`. `/prometheus` carries the same names. Also on both:
 the order port's `gatewayReportsDropped`, `gatewaySnapshotsQueued` and
 `gatewayBooksAwaitingResync`: a dropped report is an event the feeds missed,
-and the ITCH feed resyncs that symbol at its next durable step. If the
+and both the ITCH feed and `/orderbook_md` resync that symbol at its next
+durable step. If the
 sequence file cannot be written when the feed needs its next block of
 numbers, the feed halts: stderr gets one `[ITCH] HALTED:` line, `itchHalted`
 turns 1, and nothing more is sent until a restart. Orders still trade. Fix the

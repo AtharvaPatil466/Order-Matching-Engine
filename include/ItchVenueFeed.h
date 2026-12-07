@@ -52,6 +52,11 @@
 // messages only: MD-9), and an ItchSnapshotService on snapshotBind:snapshotPort
 // gives a late joiner that book and the sequence number to resume the live
 // feed from (MatchingRules Rule 13.8).
+//
+// With moldRequest set, the feed also runs the standard MoldUDP64 re-request server
+// (MoldRequestServer.h) on the same journal, on moldRequestBind:moldRequestPort
+// (loopback and an ephemeral port by default): an off-the-shelf client sends
+// it a 20-byte request over UDP and gets ordinary downstream packets back.
 
 #include "EventListener.h"
 #include "ItchBookMirror.h"
@@ -61,6 +66,7 @@
 #include "ItchSnapshotService.h"
 #include "ItchUdpTransport.h"
 #include "MoldPacketJournal.h"
+#include "MoldRequestServer.h"
 #include "OrderBook.h"
 #include "StructuredLog.h"
 
@@ -96,6 +102,9 @@ struct ItchVenueFeedConfig {
     bool        snapshot = false;               // run the snapshot service (late joiners)
     std::string snapshotBind = "127.0.0.1";
     uint16_t    snapshotPort = 0;               // 0 = ephemeral
+    bool        moldRequest = false;            // run the UDP MoldUDP64 re-request server
+    std::string moldRequestBind = "127.0.0.1";
+    uint16_t    moldRequestPort = 0;            // 0 = ephemeral
 };
 
 class ItchVenueFeed {
@@ -143,21 +152,25 @@ public:
         }
         if (!cfg_.retransmitStoreFile.empty() && !openStore(error)) return false;
         if (!udp_.start(cfg_.destIp, cfg_.destPort, cfg_.ttl)) {
-            journal_.closeStore();
-            error = "ITCH feed: cannot open UDP toward " + cfg_.destIp + ":" +
-                    std::to_string(cfg_.destPort);
-            return false;
+            return abandonStart(error, "ITCH feed: cannot open UDP toward " + cfg_.destIp + ":" +
+                                           std::to_string(cfg_.destPort));
         }
         if (cfg_.retransmit) {
             retransmit_ = std::make_unique<ItchRetransmissionService>(journal_, cfg_.session);
             retransmit_->setBindAddress(cfg_.retransmitBind);
             if (!retransmit_->start(cfg_.retransmitPort)) {
-                retransmit_.reset();
-                udp_.stop();
-                journal_.closeStore();
-                error = "ITCH feed: the re-request service cannot listen on " +
-                        cfg_.retransmitBind + ":" + std::to_string(cfg_.retransmitPort);
-                return false;
+                return abandonStart(error, "ITCH feed: the re-request service cannot listen on " +
+                                               cfg_.retransmitBind + ":" +
+                                               std::to_string(cfg_.retransmitPort));
+            }
+        }
+        if (cfg_.moldRequest) {
+            moldRequest_ = std::make_unique<MoldRequestServer>(journal_, cfg_.session);
+            moldRequest_->setBindAddress(cfg_.moldRequestBind);
+            if (!moldRequest_->start(cfg_.moldRequestPort)) {
+                return abandonStart(error, "ITCH feed: the MoldUDP64 re-request server cannot bind " +
+                                               cfg_.moldRequestBind + ":" +
+                                               std::to_string(cfg_.moldRequestPort));
             }
         }
         if (cfg_.snapshot) {
@@ -165,13 +178,9 @@ public:
             snapshot_ = std::make_unique<ItchSnapshotService>(mirror_, cfg_.session);
             snapshot_->setBindAddress(cfg_.snapshotBind);
             if (!snapshot_->start(cfg_.snapshotPort)) {
-                snapshot_.reset();
-                retransmit_.reset();
-                udp_.stop();
-                journal_.closeStore();
-                error = "ITCH feed: the snapshot service cannot listen on " + cfg_.snapshotBind + ":" +
-                        std::to_string(cfg_.snapshotPort);
-                return false;
+                return abandonStart(error, "ITCH feed: the snapshot service cannot listen on " +
+                                               cfg_.snapshotBind + ":" +
+                                               std::to_string(cfg_.snapshotPort));
             }
         }
         started_ = true;
@@ -234,6 +243,7 @@ public:
         if (!started_) return;
         snapshot_.reset();
         retransmit_.reset();
+        moldRequest_.reset();
         udp_.stop();
         started_ = false;
         // The exact next number, so an orderly restart leaves no gap. A halted
@@ -260,12 +270,28 @@ public:
     // The snapshot service's bound port and snapshots served; 0 when it is not running.
     uint16_t snapshotPort() const { return snapshot_ ? snapshot_->boundPort() : 0; }
     uint64_t snapshotsServed() const { return snapshot_ ? snapshot_->snapshotsServed() : 0; }
+    // The UDP re-request server, for its port and counters; null when it is
+    // not running.
+    const MoldRequestServer* moldRequestServer() const { return moldRequest_.get(); }
     uint64_t seqPersists() const { return seqPersists_.load(std::memory_order_relaxed); }
     bool halted() const { return halted_.load(std::memory_order_relaxed); }
     // Publishing thread only.
     const std::string& haltReason() const { return haltReason_; }
 
 private:
+    // Undo a start() that failed part way: every service, the socket and the
+    // store, whichever of them it had opened (each tolerates never having
+    // started). Returns false so a failure path is one line.
+    bool abandonStart(std::string& error, std::string why) {
+        snapshot_.reset();
+        moldRequest_.reset();
+        retransmit_.reset();
+        udp_.stop();
+        journal_.closeStore();
+        error = std::move(why);
+        return false;
+    }
+
     // The store continues the sequence the seq file continues: without one a
     // restart begins again at 1 and would send the store's numbers twice.
     bool openStore(std::string& error) {
@@ -431,6 +457,7 @@ private:
     std::unique_ptr<ItchRetransmissionService> retransmit_;   // reads journal_
     ItchBookMirror         mirror_;                            // fed only with cfg_.snapshot
     std::unique_ptr<ItchSnapshotService> snapshot_;           // reads mirror_
+    std::unique_ptr<MoldRequestServer> moldRequest_;          // reads journal_
     bool                   started_{false};
     uint16_t               tracking_{0};   // venue-wide messages' tracking number
     std::atomic<uint64_t>  messagesSent_{0};

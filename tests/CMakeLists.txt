@@ -1269,6 +1269,15 @@ target_link_libraries(MoldStoreTest PRIVATE OrderMatcher)
 enable_assertions(MoldStoreTest)
 add_test(NAME MoldStoreTest COMMAND MoldStoreTest)
 set_tests_properties(MoldStoreTest PROPERTIES TIMEOUT 60
+
+# The standard MoldUDP64 re-request over UDP: a 20-byte request, downstream
+# packets back from the feed's journal; malformed requests ignored, the answer
+# capped and rate-limited (it is a UDP amplifier).
+add_executable(MoldRequestServerTest MoldRequestServerTest.cpp)
+target_link_libraries(MoldRequestServerTest PRIVATE OrderMatcher)
+enable_assertions(MoldRequestServerTest)
+add_test(NAME MoldRequestServerTest COMMAND MoldRequestServerTest)
+set_tests_properties(MoldRequestServerTest PROPERTIES TIMEOUT 60
                      LABELS "project;protocol;integration;recovery")
 # P3-1: ITCH publication decoupled from the matching thread (async ring +
 # dedicated publisher thread; matching thread only does a non-blocking push)

@@ -3165,6 +3165,10 @@ size_t MatchingEngine::replayEntries(const std::vector<JournalEntry>& entries) {
 }
 
 void MatchingEngine::setReplayModeAllBooks(bool replay) {
+    // A book's mode, read by its worker at every event: not while they run
+    // (in async mode only the owning worker mutates a book).
+    if (async_)
+        throw std::logic_error("setReplayModeAllBooks: before startAsync, not while the workers run");
     // Iterate symbolIds_ under bookMutex_, like every other off-hot-path reader.
     std::lock_guard<std::mutex> lock(bookMutex_);
     for (SymbolId symbolId : symbolIds_) {

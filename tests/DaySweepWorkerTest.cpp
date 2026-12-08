@@ -20,8 +20,8 @@
 //            gracefulShutdown(true) and expireOrders (public, and swept on the
 //            caller's thread too); the counts and the per-order
 //            day_order_cancelled_at_shutdown line are as before.
-//   replay:  replay refuses to run while the workers do (it would drive their
-//            books from the caller's thread).
+//   replay:  replay, and the replay mode it toggles, refuse while the workers
+//            run (they would change the workers' books from the caller's thread).
 //   durable: under GroupCommit a DAY-sweep cancel is never released to the
 //            gateway's downstream before its record is synced. Deterministic:
 //            a seam (TcpGatewayTestAccess) holds a step end between its sync
@@ -177,14 +177,19 @@ void replayRefusedWhileWorkersRun() {
     MatchingEngine engine;
     engine.addSymbol(0);
     engine.startAsync(1);
-    bool refused = false;
+    int refused = 0;
     try {
         (void)engine.replayEntries({});
     } catch (const std::logic_error&) {
-        refused = true;
+        ++refused;
+    }
+    try {
+        engine.setReplayModeAllBooks(true);
+    } catch (const std::logic_error&) {
+        ++refused;
     }
     engine.stopAsync();
-    assert(refused && "replay ran on a book its worker owns");
+    assert(refused == 2 && "replay ran on, or changed the mode of, a book its worker owns");
     std::puts("replayRefusedWhileWorkersRun passed");
 }
 

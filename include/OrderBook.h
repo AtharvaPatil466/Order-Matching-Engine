@@ -902,8 +902,11 @@ public:
 
     // Emit a rejection notification for an order the engine declined before
     // it ever reached the book (e.g. a hierarchical pre-trade risk breach).
-    // Touches no book state; just notifies listeners so the reject is
-    // observable on the same path as in-book rejects.
+    // Touches no order; notifies listeners so the reject is observable on the
+    // same path as in-book rejects. It draws the book's sequence number
+    // without bookLock_: safe by ownership, as the engine calls it only from
+    // the book's worker, and in async mode only the owning worker mutates a
+    // book.
     void emitReject(OrderId orderId, Quantity qty, RejectReason reason) {
         notifyOrderUpdate(orderId, OrderStatus::Rejected, 0, qty, 0, reason);
     }

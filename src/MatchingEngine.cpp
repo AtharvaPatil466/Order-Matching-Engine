@@ -695,23 +695,7 @@ uint64_t MatchingEngine::expiryNow() const {
 }
 
 void MatchingEngine::expireOrdersFromClock() {
-    uint64_t now = expiryNow();
-
-    if (async_) {
-        OrderRequest req{};
-        req.type = OrderRequest::Type::ExpireCheck;
-        req.expiryTime = now;
-        // C5: control plane — an expiry sweep that is silently dropped leaves
-        // expired GTD/DAY orders live and tradeable.
-        for (size_t i = 0; i < numThreads_; ++i) {
-            enqueueControl(i, req);
-        }
-    } else {
-        // expireOrders() self-guards with bookMutex_ now (it iterates
-        // symbolIds_); do NOT pre-lock — bookMutex_ is a non-recursive
-        // std::mutex and re-locking would self-deadlock.
-        expireOrders(now);
-    }
+    expireOrders(expiryNow());
 }
 
 void MatchingEngine::stopAsync() {
@@ -1434,8 +1418,8 @@ void MatchingEngine::OcoBookListener::onOrderUpdate(const OrderUpdate& u) {
         executed.push_back(u.orderId);
     } else if (u.status == OrderStatus::Cancelled || u.status == OrderStatus::CancelledBySTP) {
         // A leg leaving unfilled ends its link here, not at the next drain: a
-        // caller-thread sweep (session end, kill switch) and an expiry are
-        // followed by no drain, and the ids may be linked again before one
+        // sweep (session end, kill switch) and an expiry are followed by no
+        // drain, and the ids may be linked again before one
         // comes. Not Rejected: a refused duplicate carries the live order's
         // id. contingencyMutex_ is a leaf lock, safe under the book's.
         std::lock_guard<std::mutex> lock(engine->contingencyMutex_);
@@ -1478,7 +1462,9 @@ void MatchingEngine::driveOco(SymbolId symbolId, OrderBook* book) {
         // Swap into the persistent scratch (so a re-entrant push during the
         // cancels below cannot grow the buffer mid-iteration), then clear it
         // afterwards to retain its capacity for the next cycle. Under the
-        // buffer's lock: a caller-thread sweep may be appending right now.
+        // buffer's lock: on a sync engine a sweep on another caller's thread
+        // (kill switch, expiry, session end) may be appending right now. In
+        // async mode only this worker appends.
         {
             std::lock_guard<std::mutex> lock(obs->executedMutex);
             obs->firedScratch.swap(obs->executed);
@@ -1565,6 +1551,10 @@ void MatchingEngine::reportAmendOutcome(OrderBook& book, OrderId id, RejectReaso
 #ifndef OB_LEAN_MODE
     EventListener* listener = book.eventListener();
     if (!listener) return;
+    // Unlocked, and safe by ownership: in async mode only the owning worker
+    // mutates a book (every engine-initiated change, the DAY sweep included,
+    // is a request on that worker), and this runs on it. A sync engine has one
+    // thread doing both.
     const Order* order = book.getOrder(id);
     OrderUpdate u{};
     u.orderId = id;
@@ -2879,11 +2869,21 @@ size_t MatchingEngine::resumeVolatilityAuctions() {
 }
 
 void MatchingEngine::expireOrders(uint64_t currentTime) {
+    if (async_) {
+        // Each worker expires its own books (ExpireCheck): in async mode only
+        // the owning worker mutates a book. Queued, not awaited, as the timer
+        // has always done. C5: control plane — an expiry sweep that is
+        // silently dropped leaves expired GTD/DAY orders live and tradeable.
+        OrderRequest req{};
+        req.type = OrderRequest::Type::ExpireCheck;
+        req.expiryTime = currentTime;
+        for (size_t i = 0; i < numThreads_; ++i) enqueueControl(i, req);
+        return;
+    }
     // Sync-mode expiry path. Iterates symbolIds_, so hold bookMutex_ to stay
     // consistent against a concurrent addSymbol (expiry timer thread vs. a
     // symbol-management mutation). Lock order bookMutex_ -> book->bookLock_ ->
-    // journalMutex_ (the onExpire callback logs under journalMutex_); sync-mode
-    // only, where no async worker runs, so it cannot deadlock the worker path.
+    // journalMutex_ (the onExpire callback logs under journalMutex_).
     std::lock_guard<std::mutex> lock(bookMutex_);
     if (journalHalted()) return;   // suspended with the journal (JOURNAL-6)
 
@@ -2992,6 +2992,11 @@ size_t MatchingEngine::replayJournal() {
 }
 
 size_t MatchingEngine::replayEntries(const std::vector<JournalEntry>& entries) {
+    // Replay drives the books from this thread. With workers running that
+    // would change their books under them: in async mode only the owning
+    // worker mutates a book. Recovery runs before startAsync (bootJournal).
+    if (async_)
+        throw std::logic_error("replayEntries: replay before startAsync, not while the workers run");
     for (SymbolId symbolId : symbolIds_) {
         if (auto* book = getOrderBook(symbolId)) {
             book->setReplayMode(true);
@@ -3290,8 +3295,8 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
 
     // THR-13: on the async path the gather below is a CONSISTENT CUT. The
     // workers stop between two requests (each journals what it changed before
-    // it returns), and bookMutex_ shuts out the off-worker sweeps, which hold
-    // it across their change and its record. So the copy is exactly the
+    // it returns), and in async mode nothing else changes a book: the kill,
+    // expiry and DAY sweeps are worker requests too. So the copy is exactly the
     // journal's first appendsBefore entries, and whatever is appended while
     // the replacement is built is carried onto it (commitRewrite's tail)
     // instead of forcing a retry. The workers wait only for the copy: the

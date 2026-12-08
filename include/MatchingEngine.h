@@ -378,7 +378,8 @@ public:
         sessionEndScheduled_.store(scheduled, std::memory_order_release);
     }
 
-    // Time management
+    // Expire the GTD/DAY orders due at `currentTime`: each worker its own
+    // books in async mode (queued, not awaited), here in sync mode.
     void expireOrders(uint64_t currentTime);
 
     // Journal/Persistence
@@ -900,9 +901,11 @@ private:
         // Legs that executed, in book order, for driveOco to cancel their
         // siblings. (A leg leaving unfilled ends its link in onOrderUpdate.)
         // Appended under the book's lock by whichever thread reports the
-        // order: the book's worker, or a caller-thread sweep cancelling a
-        // part-filled order (session end, kill switch). Drained by the worker
-        // outside that lock, so it has its own. Only taken while OCO is active.
+        // order: in async mode the book's worker; on a sync engine, the
+        // caller's thread that runs the request or a sweep (kill switch,
+        // expiry, session end), which may not be the one that drains.
+        // Drained outside that lock, so it has its own. Only taken while OCO
+        // is active.
         std::mutex executedMutex;
         std::vector<OrderId> executed;
         std::vector<Trade>   trades;

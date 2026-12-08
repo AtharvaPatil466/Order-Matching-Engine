@@ -16,9 +16,12 @@
 //
 // WHAT IS PINNED.
 //   threads: every event of a book reaches its listener on one thread, the
-//            worker that ran the book's orders, through endTradingSession and
-//            gracefulShutdown(true); the counts and the per-order
+//            worker that ran the book's orders, through endTradingSession,
+//            gracefulShutdown(true) and expireOrders (public, and swept on the
+//            caller's thread too); the counts and the per-order
 //            day_order_cancelled_at_shutdown line are as before.
+//   replay:  replay refuses to run while the workers do (it would drive their
+//            books from the caller's thread).
 //   durable: under GroupCommit a DAY-sweep cancel is never released to the
 //            gateway's downstream before its record is synced. Deterministic:
 //            a seam (TcpGatewayTestAccess) holds a step end between its sync
@@ -40,6 +43,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -106,6 +110,9 @@ void submit(MatchingEngine& e, SymbolId s, OrderId id, ParticipantId p, Side sid
     (void)r;
 }
 
+// GTD expiry is wall-clock ns; this one is due in 2100.
+constexpr uint64_t kNotDue = 4'102'444'800ULL * 1'000'000'000ULL;
+
 void everyEventOnTheBooksWorker() {
     constexpr SymbolId kSymbols = 4;
     MatchingEngine engine;
@@ -126,6 +133,10 @@ void everyEventOnTheBooksWorker() {
         submit(engine, s, base + 2, 1, Side::Buy, 99, 10, TimeInForce::GTC);
         submit(engine, s, base + 3, 2, Side::Sell, 102, 10, TimeInForce::DAY);
         submit(engine, s, base + 4, 2, Side::Sell, 100, 4, TimeInForce::GTC);
+        const bool gtd = engine.submitOrder(s, base + 5, 1, Side::Buy, 98, 10, OrderType::Limit,
+                                            0, 0, TimeInForce::GTD, kNotDue).isAccepted();
+        assert(gtd && "GTD order refused");
+        (void)gtd;
     }
     engine.waitForDrain();
 
@@ -133,6 +144,9 @@ void everyEventOnTheBooksWorker() {
     engine.setTradingStateBatch({0, 1}, TradingState::AuctionClose);
     const size_t ended = engine.endTradingSession({0, 1});
     const auto report = engine.gracefulShutdown(/*cancelDayOrders=*/true);
+    // The workers still run: expire the GTD orders through the public call.
+    engine.expireOrders(kNotDue + 1);
+    engine.waitForDrain();
     engine.stopAsync();
     setObSink(nullptr);
 
@@ -149,6 +163,7 @@ void everyEventOnTheBooksWorker() {
         assert(r.cancelled.count(base + 1) && r.cancelled.count(base + 3) &&
                "the DAY orders were cancelled and their listener told");
         assert(!r.cancelled.count(base + 2) && "a GTC order was swept");
+        assert(!engine.getOrderBook(s)->getOrder(base + 5) && "the GTD order did not expire");
         std::printf("  book %u (worker %zu): events on %zu thread(s)%s\n", s, engine.workerOf(s),
                     r.threads.size(), r.threads.count(caller) ? ", one of them the caller's" : "");
         assert(!r.threads.count(caller) && "a book event was emitted on the caller's thread");
@@ -156,6 +171,21 @@ void everyEventOnTheBooksWorker() {
                "a book's events came from more than one thread: not all on its worker");
     }
     std::puts("everyEventOnTheBooksWorker passed");
+}
+
+void replayRefusedWhileWorkersRun() {
+    MatchingEngine engine;
+    engine.addSymbol(0);
+    engine.startAsync(1);
+    bool refused = false;
+    try {
+        (void)engine.replayEntries({});
+    } catch (const std::logic_error&) {
+        refused = true;
+    }
+    engine.stopAsync();
+    assert(refused && "replay ran on a book its worker owns");
+    std::puts("replayRefusedWhileWorkersRun passed");
 }
 
 // ── Never ahead of durability ───────────────────────────────────────────────
@@ -264,6 +294,7 @@ void daySweepCancelNeverAheadOfItsSync() {
 int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     if (only.empty() || only == "threads") everyEventOnTheBooksWorker();
+    if (only.empty() || only == "replay") replayRefusedWhileWorkersRun();
     if (only.empty() || only == "durable") daySweepCancelNeverAheadOfItsSync();
     std::puts("DaySweepWorkerTest passed");
     return 0;

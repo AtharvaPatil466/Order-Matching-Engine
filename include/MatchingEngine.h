@@ -44,7 +44,10 @@ struct OrderRequest {
         // TradingState carries the target state in newQty and, for PreOpen,
         // the trading date in expiryTime (0 = undated; decision 7).
         TradingState = 8,
-        Uncross = 9
+        Uncross = 9,
+        // Session end (cancelDayOrders): cancel symbolId's DAY orders, on the
+        // book's owning worker like every other change the engine makes to it.
+        DaySweep = 10
     };
 
     Type type;
@@ -863,6 +866,20 @@ private:
     // recount that nothing survived; re-sweeps if it did. Returns survivors
     // still resting after the bounded reconciliation (0 on success).
     size_t sweepAndVerify(ParticipantId pid);
+    // The DAY sweep's async form: a DaySweep request per symbol to its owning
+    // worker, drain, verify by recount as sweepAndVerify does. Returns the
+    // count the workers cancelled.
+    size_t sweepDayOrdersOnWorkers(const std::vector<SymbolId>& symbols);
+    // Cancel `book`'s DAY orders, each journaled first and logged; stops at a
+    // halted journal. Collects under bookLock_, so the caller must not hold it.
+    size_t cancelDayOrdersOf(OrderBook& book, uint64_t& appendOrdinal);
+    // DAY orders resting on `symbols`, each book walked under its bookLock_.
+    size_t countDayOrders(const std::vector<SymbolId>& symbols);
+    // One async DAY sweep at a time, so the count its workers add up here is
+    // its own. Taken before bookMutex_; held across the drain, which no worker
+    // needs it for.
+    std::mutex daySweepMutex_;
+    std::atomic<size_t> daySweepCancelled_{0};
     size_t getThreadIndex(SymbolId symbolId) const;
 
     // ─── OCO contingent-order plumbing ───────────────────────────────
@@ -1039,7 +1056,10 @@ private:
     // releasing its exposure. Sync path of both kill switches. Returns the count.
     uint64_t cancelAllRestingOrders(ParticipantId pid);
     // P3-6: cancel every DAY order across all books (session end), journaling +
-    // logging each so a restart does not restore them. Returns the count.
+    // logging each so a restart does not restore them. Returns the count. In
+    // async mode each book's worker cancels its DAY orders (OrderRequest::
+    // Type::DaySweep) and this returns once they have; a sync engine sweeps
+    // here, on the caller's thread.
     size_t cancelDayOrders();
     size_t cancelDayOrders(const std::vector<SymbolId>& symbols);
     uint64_t riskNow() const;

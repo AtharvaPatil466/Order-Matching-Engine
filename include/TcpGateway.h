@@ -260,6 +260,7 @@ public:
 
 private:
     friend struct TcpGatewayFuzzAccess;  // fuzz/fuzz_gateway_engine.cpp drives feedBytes
+    friend struct TcpGatewayTestAccess;  // tests/DaySweepWorkerTest.cpp: stepEndWindow_, pumpReports
 
     // Per-client state for partial read buffering and write queueing
     struct ClientState {
@@ -420,6 +421,11 @@ private:
     std::atomic<uint64_t> reportsUndelivered_{0};
     std::atomic<uint64_t> snapshotsQueued_{0};
     std::atomic<uint64_t> booksAwaitingResync_{0};
+    // Test seam, set only through TcpGatewayTestAccess before the workers
+    // start: runs on the worker between a step end's journal sync and its
+    // push, the window a write from another thread could fall into. Unset, it
+    // costs one test per step end, next to the sync's lock and flush.
+    std::function<void(size_t worker)> stepEndWindow_;
 
 public:
     void setIdleTimeout(std::chrono::seconds timeout) { idleTimeout_ = timeout; }

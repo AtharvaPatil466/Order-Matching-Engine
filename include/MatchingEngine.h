@@ -137,6 +137,9 @@ struct SubmitResult {
 };
 
 class MatchingEngine {
+    // tests/DaySweepWorkerTest.cpp runs the DAY sweep alone, with no session
+    // transition and drain ahead of it, to place it inside a step end.
+    friend struct MatchingEngineTestAccess;
 public:
     using ClockFn = std::function<uint64_t()>;
 

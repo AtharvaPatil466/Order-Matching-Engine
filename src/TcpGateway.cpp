@@ -866,6 +866,7 @@ void TcpGateway::onStepEnd(size_t worker) {
     if (r.durable && booksAwaitingResync_.load(std::memory_order_acquire) != 0 &&
         queueResyncs(worker))
         r.durable = engine_.syncJournalForReports();
+    if (stepEndWindow_) [[unlikely]] stepEndWindow_(worker);
     if (!reports_->push(r)) reportsDropped_.fetch_add(1, std::memory_order_relaxed);
 }
 

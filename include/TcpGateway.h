@@ -305,8 +305,8 @@ private:
         OrderBook* book{nullptr};
         EventListener* downstream{nullptr};
         // An event of this book was dropped: its downstream needs a snapshot.
-        // Set by whoever emitted the event (under the book's lock, or on its
-        // worker), cleared under the lock once the snapshot is queued.
+        // Set and cleared on the book's worker, the only thread that emits its
+        // events; atomic because every worker's step end scans every tap.
         std::atomic<bool> resync{false};
         void onTrade(const Trade& t) override { gw->capture(*this, Report::Kind::Trade, t); }
         void onOrderUpdate(const OrderUpdate& u) override {
@@ -333,8 +333,8 @@ private:
     void capture(BookTap& tap, Report::Kind kind, const E& e);
     void onStepEnd(size_t worker);
     // Worker thread, at a durable step end: queue a snapshot of each of this
-    // worker's books awaiting one. True if any was queued.
-    bool queueResyncs(size_t worker);
+    // worker's books awaiting one.
+    void queueResyncs(size_t worker);
     void pumpReports();
     void deliver(const Report& r);
     void deliverTrade(const Trade& t, OrderId own, Side side);

@@ -858,27 +858,24 @@ void TcpGateway::onStepEnd(size_t worker) {
     r.kind = Report::Kind::StepEnd;
     r.worker = static_cast<uint32_t>(worker);
     r.durable = engine_.syncJournalForReports();
-    // A snapshot only at a durable step end. Synced again after the cut: a
-    // caller-thread sweep journals each cancel before applying it, so this
-    // sync covers every change the cut shows. False now means the journal
-    // halted in between; the snapshot is withheld with the rest, and a halted
-    // journal never releases anything again.
-    if (r.durable && booksAwaitingResync_.load(std::memory_order_acquire) != 0 &&
-        queueResyncs(worker))
-        r.durable = engine_.syncJournalForReports();
+    // A snapshot only at a durable step end, and that sync covers every change
+    // the cut shows: in async mode only this worker changes its books, each
+    // request journals what it changed before it returns, and this is between
+    // two of them.
+    if (r.durable && booksAwaitingResync_.load(std::memory_order_acquire) != 0)
+        queueResyncs(worker);
     if (stepEndWindow_) [[unlikely]] stepEndWindow_(worker);
     if (!reports_->push(r)) reportsDropped_.fetch_add(1, std::memory_order_relaxed);
 }
 
-// The cut and the push share the book's lock, and every thread that emits this
-// book's events off its worker does so under that lock (the session-end DAY
-// sweep, cancelDayOrders); the worker's own events, some emitted outside it
-// (emitReject, reportAmendOutcome), are in program order with this call. So
-// nothing of the book can be queued between the cut and the snapshot.
+// Only this worker emits this book's events (in async mode only the owning
+// worker mutates a book, the session-end DAY sweep included), and it is here,
+// between requests, so they are in program order with this call: nothing of the
+// book can be queued between the cut and the snapshot. The lock is the one
+// displayedSnapshotLocked reads under.
 // ponytail: scans every tap while any book awaits; a per-worker list if a
 // deployment lists enough symbols for the scan to show.
-bool TcpGateway::queueResyncs(size_t worker) {
-    bool queued = false;
+void TcpGateway::queueResyncs(size_t worker) {
     for (const auto& tap : taps_) {
         if (!tap->resync.load(std::memory_order_acquire) ||
             engine_.workerOf(tap->symbol) != worker)
@@ -896,10 +893,8 @@ bool TcpGateway::queueResyncs(size_t worker) {
             tap->resync.store(false, std::memory_order_release);
             booksAwaitingResync_.fetch_sub(1, std::memory_order_relaxed);
             snapshotsQueued_.fetch_add(1, std::memory_order_relaxed);
-            queued = true;
         });
     }
-    return queued;
 }
 
 void TcpGateway::pumpReports() {

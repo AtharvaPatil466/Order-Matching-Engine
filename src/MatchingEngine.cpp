@@ -1155,25 +1155,8 @@ void MatchingEngine::processRequest(size_t threadIndex, const OrderRequest& req)
         }
 
         const TradingState stateBefore = book->getTradingState();
-        // Recorded before it is applied, as a cancel: the book calls this once
-        // every refusal has passed, and a refused record leaves it as it was.
         uint64_t unused = 0;
-        auto append = [&] {
-            return appendFirst([&](Journal& j) {
-                j.logAddOrder(req.orderId, req.participantId, req.symbolId, req.side, req.price,
-                              req.qty, req.orderType, req.tif, req.expiryTime, req.stopPrice,
-                              req.stopLimitPrice, req.displayQty, req.pegType, req.pegOffset,
-                              req.trailAmount, req.minQty, req.hidden);
-            }, unused);
-        };
-        const auto record = journal_ ? OrderBook::RecordFn::of(append) : OrderBook::RecordFn{};
-        AddOrderResult result = book->addOrder(req.orderId, req.participantId, req.side,
-                                               req.price, req.qty, req.orderType,
-                                               req.stopPrice, req.displayQty, req.tif,
-                                               req.expiryTime, req.stopLimitPrice,
-                                               req.pegType, req.pegOffset, req.trailAmount,
-                                               req.minQty, req.hidden,
-                                               /*riskChecksBypassed=*/false, record);
+        AddOrderResult result = addOrderRecorded(*book, req, unused);
         // Refused: no order lives, nothing traded. Admitted, the book answers
         // for the reservation from here.
         if (!std::holds_alternative<OrderId>(result)) {
@@ -1590,6 +1573,26 @@ void MatchingEngine::reportAmendOutcome(OrderBook& book, OrderId id, RejectReaso
 bool MatchingEngine::journalCancel(OrderId id, SymbolId symbolId, uint64_t& appendOrdinal) {
     return !journal_ ||
            appendFirst([&](Journal& j) { j.logCancelOrder(id, symbolId); }, appendOrdinal);
+}
+
+// A new order, recorded before it is applied, as a cancel is: the book calls
+// the record once every refusal has passed, and a refused one leaves the book
+// as it was (Rule 2.7). Without a journal, a plain addOrder.
+AddOrderResult MatchingEngine::addOrderRecorded(OrderBook& book, const OrderRequest& req,
+                                                uint64_t& appendOrdinal) {
+    auto append = [&] {
+        return appendFirst([&](Journal& j) {
+            j.logAddOrder(req.orderId, req.participantId, req.symbolId, req.side, req.price,
+                          req.qty, req.orderType, req.tif, req.expiryTime, req.stopPrice,
+                          req.stopLimitPrice, req.displayQty, req.pegType, req.pegOffset,
+                          req.trailAmount, req.minQty, req.hidden);
+        }, appendOrdinal);
+    };
+    const auto record = journal_ ? OrderBook::RecordFn::of(append) : OrderBook::RecordFn{};
+    return book.addOrder(req.orderId, req.participantId, req.side, req.price, req.qty,
+                         req.orderType, req.stopPrice, req.displayQty, req.tif, req.expiryTime,
+                         req.stopLimitPrice, req.pegType, req.pegOffset, req.trailAmount,
+                         req.minQty, req.hidden, /*riskChecksBypassed=*/false, record);
 }
 
 bool MatchingEngine::cancelJournaledFirst(OrderBook& book, OrderId id, uint64_t& appendOrdinal) {
@@ -2287,7 +2290,10 @@ SubmitResult MatchingEngine::submitOrder(SymbolId symbolId, OrderId orderId,
         }
     }
 
-    if (async_) {
+    // The order as a worker gets it: queued in async mode, recorded on a
+    // journaled sync engine. Called, not stored: nothing is built for a sync
+    // engine without a journal.
+    const auto asRequest = [&] {
         OrderRequest req{};
         req.type = OrderRequest::Type::NewOrder;
         req.symbolId = symbolId;
@@ -2307,6 +2313,10 @@ SubmitResult MatchingEngine::submitOrder(SymbolId symbolId, OrderId orderId,
         req.trailAmount = trailAmount;
         req.minQty = minQty;
         req.hidden = hidden;
+        return req;
+    };
+    if (async_) {
+        OrderRequest req = asRequest();
         req.ingressTsc = Utils::latencyClockTicks();  // x86: TSC; else steady_clock ns
         if (!enqueueSafe(getThreadIndex(symbolId), req)) {
             releaseWorking(participantId, side, qty);
@@ -2341,20 +2351,12 @@ SubmitResult MatchingEngine::submitOrder(SymbolId symbolId, OrderId orderId,
     // before the journal entry behind it is durable. No-op when disabled.
     durabilityGate_.beginOrder();
     const TradingState stateBefore = book->getTradingState();
-    // Recorded before it is applied (see the worker's NewOrder).
     uint64_t appendOrdinal = 0;
-    auto append = [&] {
-        return appendFirst([&](Journal& j) {
-            j.logAddOrder(orderId, participantId, symbolId, side, price, qty, type, tif,
-                          expiryTime, stopPrice, stopLimitPrice, displayQty, pegType,
-                          pegOffset, trailAmount, minQty, hidden);
-        }, appendOrdinal);
-    };
-    const auto record = journal_ ? OrderBook::RecordFn::of(append) : OrderBook::RecordFn{};
-    AddOrderResult result = book->addOrder(orderId, participantId, side, price, qty,
-                                           type, stopPrice, displayQty, tif, expiryTime,
-                                           stopLimitPrice, pegType, pegOffset, trailAmount,
-                                           minQty, hidden, /*riskChecksBypassed=*/false, record);
+    AddOrderResult result =
+        journal_ ? addOrderRecorded(*book, asRequest(), appendOrdinal)
+                 : book->addOrder(orderId, participantId, side, price, qty, type, stopPrice,
+                                  displayQty, tif, expiryTime, stopLimitPrice, pegType,
+                                  pegOffset, trailAmount, minQty, hidden);
     // Refused: no order lives, nothing traded. Admitted, the book answers for
     // the reservation from here.
     const bool admitted = std::holds_alternative<OrderId>(result);

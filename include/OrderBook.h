@@ -1545,13 +1545,6 @@ private:
     double marketProtectionPct_{0.05};  // market-order sweep collar, as the breaker (0 = disabled)
     ExpiryClock expiryClock_;                     // lazy expiry (THR-10); unset = wall clock
     ExpireFn onLazyExpire_;
-    // No order's expiryTime is earlier: a lower bound, lowered as an order with
-    // one arrives and raised only by a sweep that saw every order, so
-    // recordFirst walks the book only when an order may be due.
-    uint64_t earliestExpiry_{UINT64_MAX};
-    // Between an operation's own record and its end: the clock is not read
-    // and nothing expires (recordFirst).
-    bool recordedApply_{false};
     // The expiry clock as one operation read it, so its screens and its sweep
     // agree on what has expired. 0 = not read yet; addOrder and cancelReplace,
     // the only callers of match(), reset it.
@@ -1568,6 +1561,16 @@ private:
     // ─── Phase 4 Compliance ──────────────────────────────────────────
     FlatHashMap<ParticipantId, STPMode> stpModes_{1024};
     FlatHashMap<ParticipantId, ParticipantRole> participantRoles_{1024};
+
+    // Last, so no member the add path reads moves (a shifted layout measured
+    // a few ns slower on HonestBenchmark Paths A and L).
+    // No order's expiryTime is earlier: a lower bound, lowered as an order with
+    // one arrives and raised only by a sweep that saw every order, so
+    // recordFirst walks the book only when an order may be due.
+    uint64_t earliestExpiry_{UINT64_MAX};
+    // Between an operation's own record and its end: the clock is not read
+    // and nothing expires (recordFirst).
+    bool recordedApply_{false};
 };
 
 } // namespace OrderMatcher

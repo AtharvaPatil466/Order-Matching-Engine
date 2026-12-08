@@ -2633,6 +2633,7 @@ bool OrderBook::cancelReplace(OrderId orderId, Price newPrice, Quantity newQty,
     const uint64_t arrivalBefore = nextArrival_;
     const bool applied =
         cancelReplaceLocked(orderId, newPrice, newQty, reason, requester, record);
+    endRecordedApply();
     // Not journaled when refused, so no age used, as addOrder.
     if (!applied) [[unlikely]] nextArrival_ = arrivalBefore;
     return applied;
@@ -2751,7 +2752,9 @@ bool OrderBook::cancelReplaceLocked(OrderId orderId, Price newPrice, Quantity ne
         reason = r;
         return false;
     }
-    if (record && !record()) [[unlikely]] {
+    // The expiries its sweep could meet go first, recorded, then its own
+    // record (recordFirst): recorded after it, replay traded the maker.
+    if (record && !recordFirst(record, orderId)) [[unlikely]] {
         // Refused after admitAmend reserved any growth: give it back.
         if (newLeaves > order->remainingQty) releaseWorking(*order, newLeaves - order->remainingQty);
         reason = RejectReason::JournalHalted;

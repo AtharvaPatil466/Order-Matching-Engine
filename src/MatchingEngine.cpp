@@ -2777,25 +2777,29 @@ uint64_t MatchingEngine::applySessionControl(const OrderRequest& req) {
     if (!book || journalHalted()) return 0;
     const auto state = static_cast<TradingState>(req.newQty);
     const auto tradingDate = static_cast<uint32_t>(req.expiryTime);
-    if (req.type == OrderRequest::Type::TradingState) {
-        const bool applied = state == TradingState::PreOpen ? book->beginSession(tradingDate)
-                                                            : book->setTradingState(state);
-        if (!applied) return 0;  // refused: nothing happened
-    } else {
-        book->uncross();
-    }
+    const bool transition = req.type == OrderRequest::Type::TradingState;
+    // Recorded before it is applied (Rule 2.7): the book calls this once the
+    // table allows the edge, and a refused record changes nothing.
     uint64_t appendOrdinal = 0;
-    if (journal_) {
+    auto append = [&] {
+        return appendFirst([&](Journal& j) {
+            if (transition) j.logTradingState(req.symbolId, state, tradingDate);
+            else j.logUncross(req.symbolId);
+        }, appendOrdinal);
+    };
+    const auto record = journal_ ? OrderBook::RecordFn::of(append) : OrderBook::RecordFn{};
+    const bool applied = !transition                       ? book->uncross(record)
+                         : state == TradingState::PreOpen ? book->beginSession(tradingDate, record)
+                                                          : book->setTradingState(state, record);
+    if (journal_ && (applied || journalHalted())) {
+        // Refused by a halt: the expiries recorded ahead of it are held with
+        // everything else the halt froze (D4), as submitOrder's.
         std::lock_guard<std::mutex> lock(journalMutex_);
-        if (req.type == OrderRequest::Type::TradingState) {
-            journal_->logTradingState(req.symbolId, state, tradingDate);
-            // A reopen's elections may trip the breaker, as an order's can.
-            logBreakerTrip(req.symbolId, state, book->getTradingState());
-        } else {
-            journal_->logUncross(req.symbolId);
-        }
+        // A reopen's elections may trip the breaker, as an order's can.
+        if (applied && transition) logBreakerTrip(req.symbolId, state, book->getTradingState());
         appendOrdinal = journal_->entriesAppended();
     }
+    if (!applied) return appendOrdinal;  // refused: nothing happened
     // An uncross fills OCO legs like any match does.
     if (ocoActive_.load(std::memory_order_relaxed) ||
         observersActive_.load(std::memory_order_relaxed)) {

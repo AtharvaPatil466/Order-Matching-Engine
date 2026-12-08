@@ -473,8 +473,8 @@ public:
     // Kill switch: cancel all orders for a participant
     uint64_t cancelAllForParticipant(ParticipantId participantId);
 
-    // Auction
-    void uncross();
+    // Auction. `record`, as for a transition; false: refused, nothing crossed.
+    bool uncross(RecordFn record = {});
 
     // Non-destructive auction indicative + imbalance over the current
     // book (NASDAQ NOII analogue). Shares the price-discovery core with
@@ -598,10 +598,13 @@ public:
     // or ends the session (PostClose).
     // Replay applies what the journal holds without judging it: the engine
     // journals only transitions that were applied.
-    bool setTradingState(TradingState s);   // false: refused by the table
+    // `record` is the transition's write-ahead (recordFirst): called once the
+    // table allows the edge and before anything changes. False refuses it:
+    // no flip, no cross, no release or cancel, no election, no onTradingState.
+    bool setTradingState(TradingState s, RecordFn record = {});  // false: refused
     // Enter PreOpen for trading date `tradingDate` (days since 1970-01-01;
     // 0 = undated, which PostClose refuses). Same rules as above.
-    bool beginSession(uint32_t tradingDate);
+    bool beginSession(uint32_t tradingDate, RecordFn record = {});
     uint32_t sessionDate() const { return sessionDate_; }  // 0 = none/undated
     bool sessionBegun() const { return sessionBegun_; }    // dated or not
     // Safe from any thread: reads publishedState_, the atomic copy the owner
@@ -1205,7 +1208,7 @@ private:
     // Lock-free bodies of uncross() / setTradingState(), so a transition can
     // run the cross under the same bookLock_ as the flip (H4).
     void uncrossLocked();
-    bool setTradingStateLocked(TradingState s, uint32_t tradingDate = 0);
+    bool setTradingStateLocked(TradingState s, uint32_t tradingDate = 0, RecordFn record = {});
     // Write-ahead (Rule 2.7). With no record (no journal, or replay) true at
     // once. Otherwise: every order due on this operation's expiry clock but
     // `self` (the operation's own order) leaves first, each cancel recorded

@@ -2204,14 +2204,18 @@ const char* tradingStateName(TradingState s) {
 }
 }  // namespace
 
-bool OrderBook::setTradingState(TradingState s) {
+bool OrderBook::setTradingState(TradingState s, RecordFn record) {
     std::unique_lock<std::mutex> lock(bookLock_);
-    return setTradingStateLocked(s);
+    const bool applied = setTradingStateLocked(s, 0, record);
+    endRecordedApply();
+    return applied;
 }
 
-bool OrderBook::beginSession(uint32_t tradingDate) {
+bool OrderBook::beginSession(uint32_t tradingDate, RecordFn record) {
     std::unique_lock<std::mutex> lock(bookLock_);
-    return setTradingStateLocked(TradingState::PreOpen, tradingDate);
+    const bool applied = setTradingStateLocked(TradingState::PreOpen, tradingDate, record);
+    endRecordedApply();
+    return applied;
 }
 
 // Decision 7: the session transition table, docs/MatchingRules.md Rule 7.7.
@@ -2246,8 +2250,10 @@ bool OrderBook::transitionAllowed(TradingState to, uint32_t tradingDate) const {
 // Precondition: bookLock_ held. False only when the table refuses the edge;
 // a reopen whose elections trip the breaker was applied, and returns true
 // though the book is then in VolatilityAuction.
-bool OrderBook::setTradingStateLocked(TradingState s, uint32_t tradingDate) {
-    if (tradingState_ == s) return true;  // no-op transitions don't emit events
+bool OrderBook::setTradingStateLocked(TradingState s, uint32_t tradingDate, RecordFn record) {
+    // No-op transitions don't emit events; recorded as they always were, a
+    // record replay ignores.
+    if (tradingState_ == s) return !record || record();
     if (!replayMode_ && !transitionAllowed(s, tradingDate)) {
         obSink().log(obEvent("trading_state_refused", LogSeverity::Warn)
                          .kv("symbol", (long long)symbolId_)
@@ -2255,6 +2261,13 @@ bool OrderBook::setTradingStateLocked(TradingState s, uint32_t tradingDate) {
                          .kv("to",   tradingStateName(s))
                          .kv("trading_date", (long long)tradingDate));
         return false;
+    }
+    // Write-ahead (Rule 2.7): the expiries the cross and the elections could
+    // meet, then this transition's record, before anything below changes. A
+    // refused record leaves the book in the state it was, as replay finds it.
+    if (record) [[unlikely]] {
+        sweepNow_ = 0;   // this operation's clock
+        if (!recordFirst(record, 0)) return false;
     }
     if (s == TradingState::PreOpen) {
         sessionBegun_ = true;
@@ -3210,9 +3223,14 @@ static bool arrivedNoEarlierThan(const Order& a, const Order& b) {
 }
 // Uses stack-allocated FixedVector to avoid heap allocation during auction.
 
-void OrderBook::uncross() {
+bool OrderBook::uncross(RecordFn record) {
     std::unique_lock<std::mutex> lock(bookLock_);
+    sweepNow_ = 0;   // this operation's clock
+    // As a transition: the expiries, its record, then the cross (Rule 2.7).
+    if (!recordFirst(record, 0)) return false;
     uncrossLocked();
+    endRecordedApply();
+    return true;
 }
 
 // The first order the cross at res would fill below an unmet minimum, or

@@ -1155,12 +1155,25 @@ void MatchingEngine::processRequest(size_t threadIndex, const OrderRequest& req)
         }
 
         const TradingState stateBefore = book->getTradingState();
+        // Recorded before it is applied, as a cancel: the book calls this once
+        // every refusal has passed, and a refused record leaves it as it was.
+        uint64_t unused = 0;
+        auto append = [&] {
+            return appendFirst([&](Journal& j) {
+                j.logAddOrder(req.orderId, req.participantId, req.symbolId, req.side, req.price,
+                              req.qty, req.orderType, req.tif, req.expiryTime, req.stopPrice,
+                              req.stopLimitPrice, req.displayQty, req.pegType, req.pegOffset,
+                              req.trailAmount, req.minQty, req.hidden);
+            }, unused);
+        };
+        const auto record = journal_ ? OrderBook::RecordFn::of(append) : OrderBook::RecordFn{};
         AddOrderResult result = book->addOrder(req.orderId, req.participantId, req.side,
                                                req.price, req.qty, req.orderType,
                                                req.stopPrice, req.displayQty, req.tif,
                                                req.expiryTime, req.stopLimitPrice,
                                                req.pegType, req.pegOffset, req.trailAmount,
-                                               req.minQty, req.hidden);
+                                               req.minQty, req.hidden,
+                                               /*riskChecksBypassed=*/false, record);
         // Refused: no order lives, nothing traded. Admitted, the book answers
         // for the reservation from here.
         if (!std::holds_alternative<OrderId>(result)) {
@@ -1170,11 +1183,6 @@ void MatchingEngine::processRequest(size_t threadIndex, const OrderRequest& req)
         if (journal_ && std::holds_alternative<OrderId>(result)) {
             {
                 std::lock_guard<std::mutex> lock(journalMutex_);
-                journal_->logAddOrder(req.orderId, req.participantId, req.symbolId, req.side,
-                                      req.price, req.qty, req.orderType, req.tif,
-                                      req.expiryTime, req.stopPrice, req.stopLimitPrice,
-                                      req.displayQty, req.pegType, req.pegOffset,
-                                      req.trailAmount, req.minQty, req.hidden);
                 logBreakerTrip(req.symbolId, stateBefore, book->getTradingState());
             }
             maybeTriggerAutoCheckpoint();
@@ -1331,11 +1339,12 @@ void MatchingEngine::processRequest(size_t threadIndex, const OrderRequest& req)
         // the symbol has to be captured per book rather than hoisted.
         for (SymbolId symbolId : symbolsByThread_[threadIndex]) {
             if (journalHalted()) [[unlikely]] return;   // halted by a book before this one
-            std::function<void(OrderId)> onExpire;
+            OrderBook::ExpireFn onExpire;
             if (journal_) {
                 onExpire = [this, symbolId](OrderId id) {
                     std::lock_guard<std::mutex> lock(journalMutex_);
                     journal_->logCancelOrder(id, symbolId);
+                    return true;
                 };
             }
             if (auto* book = getOrderBook(symbolId)) {
@@ -1393,12 +1402,13 @@ void MatchingEngine::addSymbolLocked(SymbolId symbolId, MatchAlgorithm algo) {
     oco->tradesScratch.reserve(kOcoBufferReserve);
     if (auto* bk = getOrderBook(symbolId)) {
         bk->setEngineListener(oco.get());
-        // THR-10: a book cancels an expired maker its match meets, on the
-        // sweep's clock, journaled as the sweep journals one.
+        // THR-10: a book cancels an expired order on the sweep's clock,
+        // journaled first as the sweep journals one (false: refused, the
+        // order stays).
         bk->setExpiryHooks([this] { return expiryNow(); },
                            [this, symbolId](OrderId id) {
-                               std::lock_guard<std::mutex> lock(journalMutex_);
-                               if (journal_) journal_->logCancelOrder(id, symbolId);
+                               uint64_t unused = 0;
+                               return journalCancel(id, symbolId, unused);
                            });
     }
     ocoListeners_.insert(symbolId, std::move(oco));
@@ -1576,14 +1586,13 @@ void MatchingEngine::reportAmendOutcome(OrderBook& book, OrderId id, RejectReaso
 #endif
 }
 
+bool MatchingEngine::journalCancel(OrderId id, SymbolId symbolId, uint64_t& appendOrdinal) {
+    return !journal_ ||
+           appendFirst([&](Journal& j) { j.logCancelOrder(id, symbolId); }, appendOrdinal);
+}
+
 bool MatchingEngine::cancelJournaledFirst(OrderBook& book, OrderId id, uint64_t& appendOrdinal) {
-    if (journal_) {
-        std::lock_guard<std::mutex> lock(journalMutex_);
-        if (journal_->halted()) return false;
-        journal_->logCancelOrder(id, book.getSymbolId());
-        appendOrdinal = journal_->entriesAppended();
-        if (journal_->halted()) return false;
-    }
+    if (!journalCancel(id, book.getSymbolId(), appendOrdinal)) return false;
     book.cancelOrder(id);  // its working quantity goes back in the book
     return true;
 }
@@ -2331,10 +2340,20 @@ SubmitResult MatchingEngine::submitOrder(SymbolId symbolId, OrderId orderId,
     // before the journal entry behind it is durable. No-op when disabled.
     durabilityGate_.beginOrder();
     const TradingState stateBefore = book->getTradingState();
+    // Recorded before it is applied (see the worker's NewOrder).
+    uint64_t appendOrdinal = 0;
+    auto append = [&] {
+        return appendFirst([&](Journal& j) {
+            j.logAddOrder(orderId, participantId, symbolId, side, price, qty, type, tif,
+                          expiryTime, stopPrice, stopLimitPrice, displayQty, pegType,
+                          pegOffset, trailAmount, minQty, hidden);
+        }, appendOrdinal);
+    };
+    const auto record = journal_ ? OrderBook::RecordFn::of(append) : OrderBook::RecordFn{};
     AddOrderResult result = book->addOrder(orderId, participantId, side, price, qty,
                                            type, stopPrice, displayQty, tif, expiryTime,
                                            stopLimitPrice, pegType, pegOffset, trailAmount,
-                                           minQty, hidden);
+                                           minQty, hidden, /*riskChecksBypassed=*/false, record);
     // Refused: no order lives, nothing traded. Admitted, the book answers for
     // the reservation from here.
     const bool admitted = std::holds_alternative<OrderId>(result);
@@ -2342,13 +2361,12 @@ SubmitResult MatchingEngine::submitOrder(SymbolId symbolId, OrderId orderId,
         releaseWorking(participantId, side, qty);
         releaseHierarchical(participantId, side, qty);
     }
-    uint64_t appendOrdinal = 0;
-    if (journal_ && admitted) {
+    if (journal_ && (admitted || journalHalted())) {
+        // Admitted: its record, and the trip's after it. Refused by a halt:
+        // whatever it recorded before the halt (the expiries ahead of its own
+        // record) is held with everything else the halt froze (D4).
         std::lock_guard<std::mutex> lock(journalMutex_);
-        journal_->logAddOrder(orderId, participantId, symbolId, side, price, qty, type, tif,
-                              expiryTime, stopPrice, stopLimitPrice, displayQty, pegType,
-                              pegOffset, trailAmount, minQty, hidden);
-        logBreakerTrip(symbolId, stateBefore, book->getTradingState());
+        if (admitted) logBreakerTrip(symbolId, stateBefore, book->getTradingState());
         appendOrdinal = journal_->entriesAppended();
     }
     // Its fills reach OCO, fees, hierarchical risk and CAT as the worker's do.
@@ -2895,12 +2913,13 @@ void MatchingEngine::expireOrders(uint64_t currentTime) {
     uint64_t appendOrdinal = 0;
     for (SymbolId symbolId : symbolIds_) {
         if (journalHalted()) break;
-        std::function<void(OrderId)> onExpire;
+        OrderBook::ExpireFn onExpire;
         if (journal_) {
             onExpire = [this, symbolId, &appendOrdinal](OrderId id) {
                 std::lock_guard<std::mutex> lock(journalMutex_);
                 journal_->logCancelOrder(id, symbolId);
                 appendOrdinal = journal_->entriesAppended();
+                return true;
             };
         }
         if (auto* book = getOrderBook(symbolId)) {

@@ -595,6 +595,8 @@ Quantity OrderBook::sweepFillQty(const Order& in) const {
 
 // ─── addOrder ────────────────────────────────────────────────────────────────
 
+static constexpr size_t kMaxExpiryBatch = 4096;   // orders one sweep pass expires
+
 // ─── addOrder: admission / allocation / park / finalize steps ────────────────
 //
 // addOrder takes bookLock_ ONCE at the top and then runs a sequence of guards
@@ -917,6 +919,9 @@ Order* OrderBook::allocateAndRegisterOrder(OrderId orderId, ParticipantId partic
     order->arrivalSeq = nextArrival_++;
     order->next = nullptr;
     order->prev = nullptr;
+    if (expiryTime != 0 && expiryTime < earliestExpiry_ &&
+        (tif == TimeInForce::GTD || tif == TimeInForce::DAY)) [[unlikely]]
+        earliestExpiry_ = expiryTime;
 
     orderLookup_.insert(orderId, order);
     notifyOrderUpdate(orderId, OrderStatus::Accepted, 0, qty);
@@ -936,7 +941,8 @@ Order* OrderBook::allocateAndRegisterOrder(OrderId orderId, ParticipantId partic
 std::optional<AddOrderResult> OrderBook::parkOnCloseOrder(OrderId orderId,
                                                           ParticipantId participantId, Side side,
                                                           Price price, Quantity qty, OrderType type,
-                                                          TimeInForce tif, uint64_t expiryTime) {
+                                                          TimeInForce tif, uint64_t expiryTime,
+                                                          RecordFn record) {
     if (type != OrderType::MOC && type != OrderType::LOC) return std::nullopt;
 
     // price is only meaningful for LOC; everything a resting/triggering order
@@ -948,6 +954,8 @@ std::optional<AddOrderResult> OrderBook::parkOnCloseOrder(OrderId orderId,
     if (!order) [[unlikely]]
         return AddOrderResult{rejectOrder(orderId, participantId, qty,
                                           RejectReason::CapacityExhausted)};
+    if (!recordAdmitted(order, qty, record)) [[unlikely]]
+        return AddOrderResult{RejectReason::JournalHalted};
 
     // Each push has a slot: admitParkCapacity checked before the ack.
     if (tradingState_ == TradingState::AuctionClose) {
@@ -1197,20 +1205,50 @@ void OrderBook::finalizeRemainingQty(Order* order, OrderId orderId, Side side, P
     }
 }
 
+// Precondition: bookLock_ held; `order` passed every refusal and is in the
+// lookup. As screenFOK's refusal: out of the lookup, back to the pool, told.
+bool OrderBook::recordAdmitted(Order* order, Quantity qty, RecordFn record) {
+    if (recordFirst(record, order->id)) return true;
+    const OrderId id = order->id;
+    orderLookup_.erase(id);
+    orderPool_.deallocate(order);
+    notifyOrderUpdate(id, OrderStatus::Rejected, 0, qty, 0, RejectReason::JournalHalted);
+    return false;
+}
+
+// Precondition: bookLock_ held. See the declaration.
+bool OrderBook::recordFirst(RecordFn record, OrderId self) {
+    if (!record) return true;
+    if (earliestExpiry_ != UINT64_MAX) [[unlikely]] {
+        if (sweepNow_ == 0) sweepNow_ = expiryClockNow();
+        if (sweepNow_ >= earliestExpiry_) {
+            bool refused = false;
+            while (expireDueLocked(sweepNow_, onLazyExpire_, refused, self) == kMaxExpiryBatch &&
+                   !refused) {}
+            if (refused) return false;
+        }
+    }
+    if (!record()) return false;
+    recordedApply_ = true;
+    return true;
+}
+
 // Admission -> allocation -> park -> match -> finalize. bookLock_ is taken once,
 // on the first line, and held to the end; none of the helpers above re-take it.
 AddOrderResult OrderBook::addOrder(OrderId orderId, ParticipantId participantId, Side side, Price price,
                           Quantity qty, OrderType type, Price stopPrice, Quantity displayQty,
                           TimeInForce tif, uint64_t expiryTime, Price stopLimitPrice,
                           PegType pegType, Price pegOffset, Price trailAmount,
-                          Quantity minQty, bool hidden, bool riskChecksBypassed) {
+                          Quantity minQty, bool hidden, bool riskChecksBypassed,
+                          RecordFn record) {
     std::unique_lock<std::mutex> lock(bookLock_);
     const uint64_t arrivalBefore = nextArrival_;
     const Price referenceBefore = referencePrice_;
     AddOrderResult result = addOrderLocked(orderId, participantId, side, price, qty, type,
                                            stopPrice, displayQty, tif, expiryTime,
                                            stopLimitPrice, pegType, pegOffset, trailAmount,
-                                           minQty, hidden, riskChecksBypassed);
+                                           minQty, hidden, riskChecksBypassed, record);
+    endRecordedApply();
     // A refused order is not journaled, so it must leave nothing a later
     // decision reads: replay never sees it. Not an age (a FOK screen refuses
     // after allocating), or every later order is numbered differently; not
@@ -1229,7 +1267,7 @@ AddOrderResult OrderBook::addOrderLocked(OrderId orderId, ParticipantId particip
                           Quantity displayQty, TimeInForce tif, uint64_t expiryTime,
                           Price stopLimitPrice, PegType pegType, Price pegOffset,
                           Price trailAmount, Quantity minQty, bool hidden,
-                          [[maybe_unused]] bool riskChecksBypassed) {
+                          [[maybe_unused]] bool riskChecksBypassed, RecordFn record) {
     sweepNow_ = 0;
 
     if (auto r = admitForTradingState(orderId, participantId, qty, type)) return *r;
@@ -1262,7 +1300,8 @@ AddOrderResult OrderBook::addOrderLocked(OrderId orderId, ParticipantId particip
 
     if (auto r = admitParkCapacity(orderId, participantId, qty, type)) return *r;
 
-    if (auto res = parkOnCloseOrder(orderId, participantId, side, price, qty, type, tif, expiryTime))
+    if (auto res = parkOnCloseOrder(orderId, participantId, side, price, qty, type, tif, expiryTime,
+                                    record))
         return *res;
 
     Order* order = allocateAndRegisterOrder(orderId, participantId, side, price, qty, type,
@@ -1271,10 +1310,15 @@ AddOrderResult OrderBook::addOrderLocked(OrderId orderId, ParticipantId particip
     if (!order) [[unlikely]]
         return rejectOrder(orderId, participantId, qty, RejectReason::CapacityExhausted);
 
+    // The last refusal (FOK is none of the types parked below), then the
+    // order's record: from here on it is applied as replay will apply it.
+    if (auto r = screenFOK(order, orderId, qty, type)) return *r;
+    if (record && !recordAdmitted(order, qty, record)) [[unlikely]]
+        return RejectReason::JournalHalted;
+
     if (auto id = parkNonMatchingOrder(order, orderId, side, price, qty, type,
                                        pegType, pegOffset, trailAmount)) return *id;
 
-    if (auto r = screenFOK(order, orderId, qty, type)) return *r;
     if (auto id = screenMinQty(order, orderId, qty, type, minQty)) return *id;
 
     // --- Match (skipped during auction / pre-open) ---
@@ -2856,41 +2900,51 @@ uint64_t OrderBook::cancelAllForParticipant(ParticipantId participantId) {
 
 // ─── Time-based expiry ───────────────────────────────────────────────────────
 
-static constexpr size_t kMaxExpiryBatch = 4096;
-
-void OrderBook::expireOrders(uint64_t currentTime,
-                             const std::function<void(OrderId)>& onExpire) {
+void OrderBook::expireOrders(uint64_t currentTime, const ExpireFn& onExpire) {
     std::unique_lock<std::mutex> lock(bookLock_);
-    (void)expireDueLocked(currentTime, onExpire);
+    bool refused = false;
+    (void)expireDueLocked(currentTime, onExpire, refused);
 }
 
-// Precondition: bookLock_ held. Returns how many it cancelled, at most
-// kMaxExpiryBatch.
-size_t OrderBook::expireDueLocked(uint64_t currentTime,
-                                  const std::function<void(OrderId)>& onExpire) {
+// Precondition: bookLock_ held. See the declaration.
+size_t OrderBook::expireDueLocked(uint64_t currentTime, const ExpireFn& onExpire,
+                                  bool& refused, OrderId except) {
     // Collect expired order IDs into stack buffer (avoids heap allocation)
     OrderId toExpire[kMaxExpiryBatch];
     size_t expireCount = 0;
+    uint64_t earliestLeft = UINT64_MAX;   // of the orders this pass leaves
 
     orderLookup_.forEach([&](OrderId id, Order* order) {
-        if (!order || expireCount >= kMaxExpiryBatch) return;
-        if ((order->timeInForce == TimeInForce::GTD || order->timeInForce == TimeInForce::DAY)
-            && order->expiryTime != 0 && currentTime >= order->expiryTime) {
+        if (!order || expireCount >= kMaxExpiryBatch || order->expiryTime == 0) return;
+        if (order->timeInForce != TimeInForce::GTD && order->timeInForce != TimeInForce::DAY)
+            return;   // the field means nothing to it
+        if (currentTime >= order->expiryTime && id != except)
             toExpire[expireCount++] = id;
-        }
+        else
+            earliestLeft = std::min(earliestLeft, order->expiryTime);
     });
 
     for (size_t i = 0; i < expireCount; ++i) {
-        if (onExpire) onExpire(toExpire[i]);  // notify (e.g. journal) BEFORE cancel
+        // Recorded (e.g. journaled) BEFORE the cancel; a refused record leaves
+        // this order and the rest, as the disk has them.
+        if (onExpire && !onExpire(toExpire[i])) {
+            refused = true;
+            return i;
+        }
         cancelOrderImpl(toExpire[i]);          // already holding the lock
     }
+    // Every order seen and every due one gone: the bound is exact again.
+    if (expireCount < kMaxExpiryBatch) earliestExpiry_ = earliestLeft;
     return expireCount;
 }
 
 // The clock is read once per operation (sweepNow_). Expired at expiryTime
 // itself, as the sweep counts it.
 bool OrderBook::expiredNow(const Order& o) const {
-    if (replayMode_ || (o.timeInForce != TimeInForce::GTD && o.timeInForce != TimeInForce::DAY))
+    // Replay, and an operation past its own record (recordFirst), never read
+    // the clock: what expired before the record was cancelled ahead of it.
+    if (replayMode_ || recordedApply_ ||
+        (o.timeInForce != TimeInForce::GTD && o.timeInForce != TimeInForce::DAY))
         return false;
     if (sweepNow_ == 0) sweepNow_ = expiryClockNow();
     return sweepNow_ >= o.expiryTime;
@@ -2903,9 +2957,14 @@ uint64_t OrderBook::expiryClockNow() const {
         std::chrono::system_clock::now().time_since_epoch()).count());
 }
 
+// Reached only by an operation without a record (no journal, or a caller that
+// records after it: not write-ahead); one with a record expired every due
+// order before that record (recordFirst) and reads no clock after it. Without
+// a record nothing is refused: the cancel is applied whatever onExpire says,
+// as the rest of the operation is.
 void OrderBook::expireMaker(Order* o) {
     const OrderId id = o->id;
-    if (onLazyExpire_) onLazyExpire_(id);   // journal BEFORE the cancel, as the sweep does
+    if (onLazyExpire_) (void)onLazyExpire_(id);   // journal BEFORE the cancel, as the sweep does
     cancelOrderImpl(id);
 }
 
@@ -3189,9 +3248,10 @@ Order* OrderBook::minQtyShortInCross(const AuctionResult& res) const {
 void OrderBook::uncrossLocked() {
     // THR-10: an order past its expiry takes no part in the cross. Replay applies
     // the cancels this journaled instead.
-    if (!replayMode_) {
+    if (!replayMode_ && !recordedApply_) {
         const uint64_t now = expiryClockNow();
-        while (expireDueLocked(now, onLazyExpire_) == kMaxExpiryBatch) {}
+        bool refused = false;   // without a record, as expireMaker: nothing to refuse
+        while (expireDueLocked(now, onLazyExpire_, refused) == kMaxExpiryBatch && !refused) {}
     }
 
     // H5: resolve self-crossing pairs first, exactly as discovery assumed.

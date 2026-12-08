@@ -321,9 +321,11 @@ private:
     size_t size_;
 };
 
-// The write-ahead hook of OrderBook's amends and cancel (see modifyOrder).
-// A non-owning callable reference (no allocation, the cancel is hot): the
-// callable it names must outlive the call it is passed to.
+// The write-ahead hook of every OrderBook operation the engine journals: a new
+// order, an amend, a cancel, a session transition, an uncross (see modifyOrder
+// and recordFirst). A non-owning callable reference (no allocation, the add
+// and the cancel are hot): the callable it names must outlive the call it is
+// passed to.
 struct RecordFn {
     bool (*fn)(void*) = nullptr;
     void* ctx = nullptr;
@@ -356,7 +358,7 @@ public:
                   Price stopLimitPrice = 0,
                   PegType pegType = PegType::None, Price pegOffset = 0,
                   Price trailAmount = 0, Quantity minQty = 0, bool hidden = false,
-                  bool riskChecksBypassed = false);
+                  bool riskChecksBypassed = false, RecordFn record = {});
     // `requester` is the participant asking. An order it does not own is left
     // alone — see ownedBy() below for why this lives here rather than in the
     // caller. kAnyParticipant means "no check": internal sweeps act for the
@@ -387,7 +389,7 @@ private:
                                   Quantity displayQty, TimeInForce tif, uint64_t expiryTime,
                                   Price stopLimitPrice, PegType pegType, Price pegOffset,
                                   Price trailAmount, Quantity minQty, bool hidden,
-                                  bool riskChecksBypassed);
+                                  bool riskChecksBypassed, RecordFn record);
     bool cancelReplaceLocked(OrderId orderId, Price newPrice, Quantity newQty,
                              RejectReason& reason, ParticipantId requester,
                              RecordFn record);
@@ -505,18 +507,23 @@ public:
     // cancel runs, with the order's id as the only argument. The engine
     // uses this to journal each expiration as a normal CancelOrder
     // entry, so replay reproduces expirations deterministically without
-    // needing a virtual clock.
-    void expireOrders(uint64_t currentTime,
-                      const std::function<void(OrderId)>& onExpire = {});
+    // needing a virtual clock. It is write-ahead: onExpire returning false
+    // (its record refused) leaves that order and stops the sweep, so every
+    // order still resting is one the journal still has.
+    using ExpireFn = std::function<bool(OrderId)>;
+    void expireOrders(uint64_t currentTime, const ExpireFn& onExpire = {});
 
     // Lazy expiry (THR-10). A GTD/DAY maker past its expiryTime never trades,
     // whether or not the sweep above has reached it: the match that meets it
     // cancels it, calling onExpire first so the engine journals the cancel ahead
     // of the order that met it, as it does for the sweep. Replay never reads the
-    // clock; it applies that cancel. `clock` is in expiryTime's unit, the wall
-    // clock when unset. Set before traffic.
+    // clock; it applies that cancel. With a record (recordFirst) the operation
+    // instead cancels every order due before its own record, through the same
+    // onExpire, which may refuse (false: not recorded, the operation is
+    // refused). `clock` is in expiryTime's unit, the wall clock when unset.
+    // Set before traffic.
     using ExpiryClock = std::function<uint64_t()>;
-    void setExpiryHooks(ExpiryClock clock, std::function<void(OrderId)> onExpire) {
+    void setExpiryHooks(ExpiryClock clock, ExpireFn onExpire) {
         expiryClock_ = std::move(clock);
         onLazyExpire_ = std::move(onExpire);
     }
@@ -1175,7 +1182,11 @@ private:
     bool expiredNow(const Order& o) const;
     uint64_t expiryClockNow() const;
     void expireMaker(Order* o);
-    size_t expireDueLocked(uint64_t currentTime, const std::function<void(OrderId)>& onExpire);
+    // Cancels the orders due at currentTime but `except`, at most
+    // kMaxExpiryBatch, and returns how many. `refused`: onExpire refused one,
+    // which stays, and the batch stopped there.
+    size_t expireDueLocked(uint64_t currentTime, const ExpireFn& onExpire, bool& refused,
+                           OrderId except = 0);
     void checkStopOrders(Price lowPrint, Price highPrint);
     void latchElection(Order& order);   // latch + report Triggered, once
     Order* minQtyShortInCross(const AuctionResult& res) const;
@@ -1195,6 +1206,17 @@ private:
     // run the cross under the same bookLock_ as the flip (H4).
     void uncrossLocked();
     bool setTradingStateLocked(TradingState s, uint32_t tradingDate = 0);
+    // Write-ahead (Rule 2.7). With no record (no journal, or replay) true at
+    // once. Otherwise: every order due on this operation's expiry clock but
+    // `self` (the operation's own order) leaves first, each cancel recorded
+    // before it is applied (onLazyExpire_); then the operation's own record.
+    // From there to the end of the operation (endRecordedApply) the clock is
+    // not read, so the book applies it exactly as replay will: replay applies
+    // those cancels and then the operation, never reading a clock. False: a
+    // record was refused; the cancels before it stand (they are on disk) and
+    // the operation changes nothing else.
+    bool recordFirst(RecordFn record, OrderId self);
+    void endRecordedApply() { recordedApply_ = false; }
     bool transitionAllowed(TradingState to, uint32_t tradingDate) const;
     // H5: the orders STP takes out before discovery (see the definition).
     AuctionResult planAuctionSelfCrosses(std::vector<Order*>& victims) const;
@@ -1278,7 +1300,10 @@ private:
     std::optional<AddOrderResult> parkOnCloseOrder(OrderId orderId, ParticipantId participantId,
                                                    Side side, Price price, Quantity qty,
                                                    OrderType type, TimeInForce tif,
-                                                   uint64_t expiryTime);
+                                                   uint64_t expiryTime, RecordFn record);
+    // The record of a new order that is in the lookup (Accepted told): false
+    // takes it out again and refuses it, JournalHalted.
+    bool recordAdmitted(Order* order, Quantity qty, RecordFn record);
     Price bestNonPegPrice(Side side) const;
     Price pegPrice(Side side, Price fallback, PegType pegType, Price pegOffset) const;
     Price behindOppositeTouch(Side side, Price price) const;
@@ -1516,7 +1541,14 @@ private:
     double priceBandPct_{0.0};   // LULD price-band half-width (0 = disabled)
     double marketProtectionPct_{0.05};  // market-order sweep collar, as the breaker (0 = disabled)
     ExpiryClock expiryClock_;                     // lazy expiry (THR-10); unset = wall clock
-    std::function<void(OrderId)> onLazyExpire_;
+    ExpireFn onLazyExpire_;
+    // No order's expiryTime is earlier: a lower bound, lowered as an order with
+    // one arrives and raised only by a sweep that saw every order, so
+    // recordFirst walks the book only when an order may be due.
+    uint64_t earliestExpiry_{UINT64_MAX};
+    // Between an operation's own record and its end: the clock is not read
+    // and nothing expires (recordFirst).
+    bool recordedApply_{false};
     // The expiry clock as one operation read it, so its screens and its sweep
     // agree on what has expired. 0 = not read yet; addOrder and cancelReplace,
     // the only callers of match(), reset it.

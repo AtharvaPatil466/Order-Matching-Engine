@@ -937,6 +937,9 @@ private:
     // then applied, as the expiry sweep does. False, book untouched, when the
     // journal is or has just become halted. `appendOrdinal` takes the entry's.
     bool cancelJournaledFirst(OrderBook& book, OrderId id, uint64_t& appendOrdinal);
+    // Its record alone: true with no journal, false when the journal refuses.
+    // The book's expiry hook, so an expiry is recorded before it is applied.
+    bool journalCancel(OrderId id, SymbolId symbolId, uint64_t& appendOrdinal);
     // Worker thread, async cancel/modify/replace: tell the book's listener how
     // it ended, since its submitter was answered before it ran. None: the
     // order's state after it took effect (nothing if the order is gone; the

@@ -1339,12 +1339,13 @@ void MatchingEngine::processRequest(size_t threadIndex, const OrderRequest& req)
         // the symbol has to be captured per book rather than hoisted.
         for (SymbolId symbolId : symbolsByThread_[threadIndex]) {
             if (journalHalted()) [[unlikely]] return;   // halted by a book before this one
+            // Each expiry recorded before it is applied; a refused record
+            // stops the sweep with the book as the disk has it (JOURNAL-6).
             OrderBook::ExpireFn onExpire;
             if (journal_) {
                 onExpire = [this, symbolId](OrderId id) {
-                    std::lock_guard<std::mutex> lock(journalMutex_);
-                    journal_->logCancelOrder(id, symbolId);
-                    return true;
+                    uint64_t unused = 0;
+                    return journalCancel(id, symbolId, unused);
                 };
             }
             if (auto* book = getOrderBook(symbolId)) {
@@ -2919,11 +2920,9 @@ void MatchingEngine::expireOrders(uint64_t currentTime) {
         if (journalHalted()) break;
         OrderBook::ExpireFn onExpire;
         if (journal_) {
+            // Recorded first; a refused record stops the sweep (JOURNAL-6).
             onExpire = [this, symbolId, &appendOrdinal](OrderId id) {
-                std::lock_guard<std::mutex> lock(journalMutex_);
-                journal_->logCancelOrder(id, symbolId);
-                appendOrdinal = journal_->entriesAppended();
-                return true;
+                return journalCancel(id, symbolId, appendOrdinal);
             };
         }
         if (auto* book = getOrderBook(symbolId)) {

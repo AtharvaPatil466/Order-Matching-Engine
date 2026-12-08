@@ -44,7 +44,10 @@ struct OrderRequest {
         // TradingState carries the target state in newQty and, for PreOpen,
         // the trading date in expiryTime (0 = undated; decision 7).
         TradingState = 8,
-        Uncross = 9
+        Uncross = 9,
+        // Session end (cancelDayOrders): cancel symbolId's DAY orders, on the
+        // book's owning worker like every other change the engine makes to it.
+        DaySweep = 10
     };
 
     Type type;
@@ -137,6 +140,9 @@ struct SubmitResult {
 };
 
 class MatchingEngine {
+    // tests/DaySweepWorkerTest.cpp runs the DAY sweep alone, with no session
+    // transition and drain ahead of it, to place it inside a step end.
+    friend struct MatchingEngineTestAccess;
 public:
     using ClockFn = std::function<uint64_t()>;
 
@@ -372,7 +378,8 @@ public:
         sessionEndScheduled_.store(scheduled, std::memory_order_release);
     }
 
-    // Time management
+    // Expire the GTD/DAY orders due at `currentTime`: each worker its own
+    // books in async mode (queued, not awaited), here in sync mode.
     void expireOrders(uint64_t currentTime);
 
     // Journal/Persistence
@@ -860,6 +867,20 @@ private:
     // recount that nothing survived; re-sweeps if it did. Returns survivors
     // still resting after the bounded reconciliation (0 on success).
     size_t sweepAndVerify(ParticipantId pid);
+    // The DAY sweep's async form: a DaySweep request per symbol to its owning
+    // worker, drain, verify by recount as sweepAndVerify does. Returns the
+    // count the workers cancelled.
+    size_t sweepDayOrdersOnWorkers(const std::vector<SymbolId>& symbols);
+    // Cancel `book`'s DAY orders, each journaled first and logged; stops at a
+    // halted journal. Collects under bookLock_, so the caller must not hold it.
+    size_t cancelDayOrdersOf(OrderBook& book, uint64_t& appendOrdinal);
+    // DAY orders resting on `symbols`, each book walked under its bookLock_.
+    size_t countDayOrders(const std::vector<SymbolId>& symbols);
+    // One async DAY sweep at a time, so the count its workers add up here is
+    // its own. Taken before bookMutex_; held across the drain, which no worker
+    // needs it for.
+    std::mutex daySweepMutex_;
+    std::atomic<size_t> daySweepCancelled_{0};
     size_t getThreadIndex(SymbolId symbolId) const;
 
     // ─── OCO contingent-order plumbing ───────────────────────────────
@@ -880,9 +901,11 @@ private:
         // Legs that executed, in book order, for driveOco to cancel their
         // siblings. (A leg leaving unfilled ends its link in onOrderUpdate.)
         // Appended under the book's lock by whichever thread reports the
-        // order: the book's worker, or a caller-thread sweep cancelling a
-        // part-filled order (session end, kill switch). Drained by the worker
-        // outside that lock, so it has its own. Only taken while OCO is active.
+        // order: in async mode the book's worker; on a sync engine, the
+        // caller's thread that runs the request or a sweep (kill switch,
+        // expiry, session end), which may not be the one that drains.
+        // Drained outside that lock, so it has its own. Only taken while OCO
+        // is active.
         std::mutex executedMutex;
         std::vector<OrderId> executed;
         std::vector<Trade>   trades;
@@ -1036,7 +1059,10 @@ private:
     // releasing its exposure. Sync path of both kill switches. Returns the count.
     uint64_t cancelAllRestingOrders(ParticipantId pid);
     // P3-6: cancel every DAY order across all books (session end), journaling +
-    // logging each so a restart does not restore them. Returns the count.
+    // logging each so a restart does not restore them. Returns the count. In
+    // async mode each book's worker cancels its DAY orders (OrderRequest::
+    // Type::DaySweep) and this returns once they have; a sync engine sweeps
+    // here, on the caller's thread.
     size_t cancelDayOrders();
     size_t cancelDayOrders(const std::vector<SymbolId>& symbols);
     uint64_t riskNow() const;

@@ -1120,6 +1120,24 @@ add_test(NAME ShutdownCancelRaceTest COMMAND ShutdownCancelRaceTest)
 set_tests_properties(ShutdownCancelRaceTest PROPERTIES TIMEOUT 120
                      LABELS "project;lifecycle;concurrency")
 
+# The session-end DAY sweep runs on each book's worker in async mode: every
+# event of a book on its worker, no DAY cancel released ahead of its sync.
+add_executable(DaySweepWorkerTest DaySweepWorkerTest.cpp)
+target_link_libraries(DaySweepWorkerTest PRIVATE OrderMatcher)
+enable_assertions(DaySweepWorkerTest)
+add_test(NAME DaySweepWorkerTest COMMAND DaySweepWorkerTest)
+set_tests_properties(DaySweepWorkerTest PROPERTIES TIMEOUT 120
+                     LABELS "project;session;lifecycle;recovery")
+
+# Worker refusals (amend outcomes, apply-time rejects) while a session ends.
+# Meaningful under TSan: no book mutated off its worker.
+add_executable(DaySweepAmendRaceTest DaySweepAmendRaceTest.cpp)
+target_link_libraries(DaySweepAmendRaceTest PRIVATE OrderMatcher)
+enable_assertions(DaySweepAmendRaceTest)
+add_test(NAME DaySweepAmendRaceTest COMMAND DaySweepAmendRaceTest)
+set_tests_properties(DaySweepAmendRaceTest PROPERTIES TIMEOUT 120
+                     LABELS "project;session;concurrency")
+
 # Roadmap 1.7-G2 (LF-5): stopAsync() under live producers — no push into a
 # freed queue, no acked order left unapplied. Meaningful under ASan/TSan.
 add_executable(StopAsyncRaceTest StopAsyncRaceTest.cpp)

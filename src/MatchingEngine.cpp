@@ -695,23 +695,7 @@ uint64_t MatchingEngine::expiryNow() const {
 }
 
 void MatchingEngine::expireOrdersFromClock() {
-    uint64_t now = expiryNow();
-
-    if (async_) {
-        OrderRequest req{};
-        req.type = OrderRequest::Type::ExpireCheck;
-        req.expiryTime = now;
-        // C5: control plane — an expiry sweep that is silently dropped leaves
-        // expired GTD/DAY orders live and tradeable.
-        for (size_t i = 0; i < numThreads_; ++i) {
-            enqueueControl(i, req);
-        }
-    } else {
-        // expireOrders() self-guards with bookMutex_ now (it iterates
-        // symbolIds_); do NOT pre-lock — bookMutex_ is a non-recursive
-        // std::mutex and re-locking would self-deadlock.
-        expireOrders(now);
-    }
+    expireOrders(expiryNow());
 }
 
 void MatchingEngine::stopAsync() {
@@ -1329,6 +1313,16 @@ void MatchingEngine::processRequest(size_t threadIndex, const OrderRequest& req)
     case OrderRequest::Type::Uncross:
         (void)applySessionControl(req);
         break;
+    case OrderRequest::Type::DaySweep: {
+        // Session end, on the book's owner: what it cancels reaches clients at
+        // this worker's step end, after the sync that covers its records.
+        auto* book = getOrderBook(req.symbolId);
+        if (!book) return;
+        uint64_t unused = 0;
+        daySweepCancelled_.fetch_add(cancelDayOrdersOf(*book, unused),
+                                     std::memory_order_relaxed);
+        break;
+    }
     case OrderRequest::Type::ExpireCheck: {
         if (threadIndex >= symbolsByThread_.size()) {
             return;
@@ -1424,8 +1418,8 @@ void MatchingEngine::OcoBookListener::onOrderUpdate(const OrderUpdate& u) {
         executed.push_back(u.orderId);
     } else if (u.status == OrderStatus::Cancelled || u.status == OrderStatus::CancelledBySTP) {
         // A leg leaving unfilled ends its link here, not at the next drain: a
-        // caller-thread sweep (session end, kill switch) and an expiry are
-        // followed by no drain, and the ids may be linked again before one
+        // sweep (session end, kill switch) and an expiry are followed by no
+        // drain, and the ids may be linked again before one
         // comes. Not Rejected: a refused duplicate carries the live order's
         // id. contingencyMutex_ is a leaf lock, safe under the book's.
         std::lock_guard<std::mutex> lock(engine->contingencyMutex_);
@@ -1468,7 +1462,9 @@ void MatchingEngine::driveOco(SymbolId symbolId, OrderBook* book) {
         // Swap into the persistent scratch (so a re-entrant push during the
         // cancels below cannot grow the buffer mid-iteration), then clear it
         // afterwards to retain its capacity for the next cycle. Under the
-        // buffer's lock: a caller-thread sweep may be appending right now.
+        // buffer's lock: on a sync engine a sweep on another caller's thread
+        // (kill switch, expiry, session end) may be appending right now. In
+        // async mode only this worker appends.
         {
             std::lock_guard<std::mutex> lock(obs->executedMutex);
             obs->firedScratch.swap(obs->executed);
@@ -1555,6 +1551,10 @@ void MatchingEngine::reportAmendOutcome(OrderBook& book, OrderId id, RejectReaso
 #ifndef OB_LEAN_MODE
     EventListener* listener = book.eventListener();
     if (!listener) return;
+    // Unlocked, and safe by ownership: in async mode only the owning worker
+    // mutates a book (every engine-initiated change, the DAY sweep included,
+    // is a request on that worker), and this runs on it. A sync engine has one
+    // thread doing both.
     const Order* order = book.getOrder(id);
     OrderUpdate u{};
     u.orderId = id;
@@ -1687,32 +1687,92 @@ size_t MatchingEngine::endTradingSession(const std::vector<SymbolId>& symbols) {
 }
 
 size_t MatchingEngine::cancelDayOrders(const std::vector<SymbolId>& symbols) {
-    // Session-end DAY sweep. Same lock discipline as cancelAllRestingOrders()
-    // (bookMutex_ -> book->bookLock_ -> journalMutex_): collect ids under each
-    // book's lock, then cancel outside it so cancelOrder can take bookLock_
-    // exclusively without re-entrancy on the non-recursive mutex.
+    // Async: only a book's worker changes it (the kill sweep, expiry and
+    // session control all run there). Swept here instead, a cancel's events
+    // were filed under the worker and released by its next step end, whose
+    // sync could precede this append (GroupCommit), and the worker's unlocked
+    // reads of its own books raced these writes.
+    if (async_) return sweepDayOrdersOnWorkers(symbols);
+    // Sync: there is no worker; this thread is the one that matches. Same lock
+    // discipline as cancelAllRestingOrders() (bookMutex_ -> book->bookLock_ ->
+    // journalMutex_).
     std::lock_guard<std::mutex> lock(bookMutex_);
     size_t cancelled = 0;
     uint64_t appendOrdinal = 0;
     durabilityGate_.beginOrder();
     for (SymbolId sym : symbols) {
-        auto* book = getOrderBook(sym);
-        if (!book) continue;
-        std::vector<OrderId> dayIds;
-        book->forEachOrderLocked([&](const Order& o) {
-            if (o.timeInForce == TimeInForce::DAY) dayIds.push_back(o.id);
-        });
-        for (OrderId id : dayIds) {
-            if (!cancelJournaledFirst(*book, id, appendOrdinal)) break;
-            ++cancelled;
-            // "log at session end" — durable, per-order audit line.
-            obSink().log(obEvent("day_order_cancelled_at_shutdown")
-                             .kv("symbol", (long long)sym)
-                             .kv("order", (unsigned long long)id));
-        }
+        if (auto* book = getOrderBook(sym)) cancelled += cancelDayOrdersOf(*book, appendOrdinal);
     }
     holdUntilDurable(appendOrdinal);
     return cancelled;
+}
+
+size_t MatchingEngine::cancelDayOrdersOf(OrderBook& book, uint64_t& appendOrdinal) {
+    // Ids under the book's lock, then cancelled outside it: cancelOrder takes
+    // bookLock_ itself, a plain non-recursive mutex.
+    std::vector<OrderId> dayIds;
+    book.forEachOrderLocked([&](const Order& o) {
+        if (o.timeInForce == TimeInForce::DAY) dayIds.push_back(o.id);
+    });
+    size_t cancelled = 0;
+    for (OrderId id : dayIds) {
+        // Halted: the rest stay, as the disk has them (JOURNAL-6).
+        if (!cancelJournaledFirst(book, id, appendOrdinal)) break;
+        ++cancelled;
+        // "log at session end" — durable, per-order audit line.
+        obSink().log(obEvent("day_order_cancelled_at_shutdown")
+                         .kv("symbol", (long long)book.getSymbolId())
+                         .kv("order", (unsigned long long)id));
+    }
+    return cancelled;
+}
+
+size_t MatchingEngine::countDayOrders(const std::vector<SymbolId>& symbols) {
+    std::lock_guard<std::mutex> lock(bookMutex_);
+    size_t n = 0;
+    for (SymbolId sym : symbols) {
+        if (const OrderBook* book = getOrderBook(sym)) {
+            book->forEachOrderLocked([&](const Order& o) {
+                if (o.timeInForce == TimeInForce::DAY) ++n;
+            });
+        }
+    }
+    return n;
+}
+
+size_t MatchingEngine::sweepDayOrdersOnWorkers(const std::vector<SymbolId>& symbols) {
+    // As sweepAndVerify: a worker runs its requests in order, so one pass
+    // cancels every DAY order resting when it was queued. The recount is what
+    // shows it; a DAY order a producer landed after the request (it passed
+    // the shutdown gate before gracefulShutdown closed it) is swept again.
+    constexpr int kMaxSweeps = 3;
+    std::lock_guard<std::mutex> serial(daySweepMutex_);
+    daySweepCancelled_.store(0, std::memory_order_relaxed);
+    size_t survivors = 0;
+    for (int attempt = 0; attempt < kMaxSweeps; ++attempt) {
+        // Halted, the workers refuse it (JOURNAL-6): nothing to retry.
+        if (journalHalted()) return daySweepCancelled_.load(std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(bookMutex_);   // books_ against addSymbol
+            for (SymbolId sym : symbols) {
+                if (!getOrderBook(sym)) continue;
+                OrderRequest req{};
+                req.type = OrderRequest::Type::DaySweep;
+                req.symbolId = sym;
+                enqueueControl(getThreadIndex(sym), req);
+            }
+        }
+        waitForDrain();   // the counter's writes happen-before this returns
+        survivors = countDayOrders(symbols);
+        if (survivors == 0) return daySweepCancelled_.load(std::memory_order_relaxed);
+    }
+    // Logged rather than swallowed, as kill_switch_incomplete.
+    if (!journalHalted() && obSinkActive()) {
+        obSink().log(obEvent("day_sweep_incomplete", LogSeverity::Error)
+            .kv("survivors", (long long)survivors)
+            .kv("sweeps", (long long)kMaxSweeps));
+    }
+    return daySweepCancelled_.load(std::memory_order_relaxed);
 }
 
 MatchingEngine::ShutdownReport MatchingEngine::gracefulShutdown(bool cancelDayOrdersNow) {
@@ -1754,8 +1814,9 @@ MatchingEngine::ShutdownReport MatchingEngine::gracefulShutdown(bool cancelDayOr
         report.journalEnabled = (journal_ != nullptr);
     }
     if (report.journalEnabled) {
-        // Already drained (step 2) and cancelDayOrders() is synchronous, so no
-        // fresh queue entries exist — snapshot the current state directly.
+        // Already drained (step 2), and cancelDayOrders() returns once the
+        // workers have run its sweep, so no fresh queue entries exist —
+        // snapshot the current state directly.
         // Waits out a checkpoint the checkpoint thread may still be running.
         checkpointInternal(true, /*waitIfBusy=*/true);
     }
@@ -2808,11 +2869,21 @@ size_t MatchingEngine::resumeVolatilityAuctions() {
 }
 
 void MatchingEngine::expireOrders(uint64_t currentTime) {
+    if (async_) {
+        // Each worker expires its own books (ExpireCheck): in async mode only
+        // the owning worker mutates a book. Queued, not awaited, as the timer
+        // has always done. C5: control plane — an expiry sweep that is
+        // silently dropped leaves expired GTD/DAY orders live and tradeable.
+        OrderRequest req{};
+        req.type = OrderRequest::Type::ExpireCheck;
+        req.expiryTime = currentTime;
+        for (size_t i = 0; i < numThreads_; ++i) enqueueControl(i, req);
+        return;
+    }
     // Sync-mode expiry path. Iterates symbolIds_, so hold bookMutex_ to stay
     // consistent against a concurrent addSymbol (expiry timer thread vs. a
     // symbol-management mutation). Lock order bookMutex_ -> book->bookLock_ ->
-    // journalMutex_ (the onExpire callback logs under journalMutex_); sync-mode
-    // only, where no async worker runs, so it cannot deadlock the worker path.
+    // journalMutex_ (the onExpire callback logs under journalMutex_).
     std::lock_guard<std::mutex> lock(bookMutex_);
     if (journalHalted()) return;   // suspended with the journal (JOURNAL-6)
 
@@ -2921,6 +2992,11 @@ size_t MatchingEngine::replayJournal() {
 }
 
 size_t MatchingEngine::replayEntries(const std::vector<JournalEntry>& entries) {
+    // Replay drives the books from this thread. With workers running that
+    // would change their books under them: in async mode only the owning
+    // worker mutates a book. Recovery runs before startAsync (bootJournal).
+    if (async_)
+        throw std::logic_error("replayEntries: replay before startAsync, not while the workers run");
     for (SymbolId symbolId : symbolIds_) {
         if (auto* book = getOrderBook(symbolId)) {
             book->setReplayMode(true);
@@ -3089,6 +3165,10 @@ size_t MatchingEngine::replayEntries(const std::vector<JournalEntry>& entries) {
 }
 
 void MatchingEngine::setReplayModeAllBooks(bool replay) {
+    // A book's mode, read by its worker at every event: not while they run
+    // (in async mode only the owning worker mutates a book).
+    if (async_)
+        throw std::logic_error("setReplayModeAllBooks: before startAsync, not while the workers run");
     // Iterate symbolIds_ under bookMutex_, like every other off-hot-path reader.
     std::lock_guard<std::mutex> lock(bookMutex_);
     for (SymbolId symbolId : symbolIds_) {
@@ -3219,8 +3299,8 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
 
     // THR-13: on the async path the gather below is a CONSISTENT CUT. The
     // workers stop between two requests (each journals what it changed before
-    // it returns), and bookMutex_ shuts out the off-worker sweeps, which hold
-    // it across their change and its record. So the copy is exactly the
+    // it returns), and in async mode nothing else changes a book: the kill,
+    // expiry and DAY sweeps are worker requests too. So the copy is exactly the
     // journal's first appendsBefore entries, and whatever is appended while
     // the replacement is built is carried onto it (commitRewrite's tail)
     // instead of forcing a retry. The workers wait only for the copy: the

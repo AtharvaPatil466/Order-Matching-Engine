@@ -260,6 +260,7 @@ public:
 
 private:
     friend struct TcpGatewayFuzzAccess;  // fuzz/fuzz_gateway_engine.cpp drives feedBytes
+    friend struct TcpGatewayTestAccess;  // tests/DaySweepWorkerTest.cpp: stepEndWindow_, pumpReports
 
     // Per-client state for partial read buffering and write queueing
     struct ClientState {
@@ -304,8 +305,8 @@ private:
         OrderBook* book{nullptr};
         EventListener* downstream{nullptr};
         // An event of this book was dropped: its downstream needs a snapshot.
-        // Set by whoever emitted the event (under the book's lock, or on its
-        // worker), cleared under the lock once the snapshot is queued.
+        // Set and cleared on the book's worker, the only thread that emits its
+        // events; atomic because every worker's step end scans every tap.
         std::atomic<bool> resync{false};
         void onTrade(const Trade& t) override { gw->capture(*this, Report::Kind::Trade, t); }
         void onOrderUpdate(const OrderUpdate& u) override {
@@ -332,8 +333,8 @@ private:
     void capture(BookTap& tap, Report::Kind kind, const E& e);
     void onStepEnd(size_t worker);
     // Worker thread, at a durable step end: queue a snapshot of each of this
-    // worker's books awaiting one. True if any was queued.
-    bool queueResyncs(size_t worker);
+    // worker's books awaiting one.
+    void queueResyncs(size_t worker);
     void pumpReports();
     void deliver(const Report& r);
     void deliverTrade(const Trade& t, OrderId own, Side side);
@@ -420,6 +421,11 @@ private:
     std::atomic<uint64_t> reportsUndelivered_{0};
     std::atomic<uint64_t> snapshotsQueued_{0};
     std::atomic<uint64_t> booksAwaitingResync_{0};
+    // Test seam, set only through TcpGatewayTestAccess before the workers
+    // start: runs on the worker between a step end's journal sync and its
+    // push, the window a write from another thread could fall into. Unset, it
+    // costs one test per step end, next to the sync's lock and flush.
+    std::function<void(size_t worker)> stepEndWindow_;
 
 public:
     void setIdleTimeout(std::chrono::seconds timeout) { idleTimeout_ = timeout; }

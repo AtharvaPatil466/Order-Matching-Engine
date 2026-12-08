@@ -254,7 +254,13 @@ claimed it with authentication off, receives the report. A participant with no l
 is not told later: the report is dropped and counted (`gateway_reports_undelivered_total`).
 
 A request's reports, and the market data it produced, leave only after its journal entries
-are durable; if the journal refused them, nothing about that request is ever shown. A session
+are durable; if the journal refused them, nothing about that request is ever shown. This holds
+for what the engine does on its own too: in async mode every change to a book, the kill,
+expiry and session-end DAY sweeps included, runs as a request on the book's worker (only the
+owning worker mutates a book), so its cancels are released by that worker's step end, after
+the sync that covers their records. The session-end sweep used to cancel on the caller's
+thread, and under `GroupCommit` a worker's step end could release one of its cancels before
+the record was synced (pinned by `tests/DaySweepWorkerTest.cpp`). A session
 whose unread output reaches 1 MiB is disconnected; matching never waits for it.
 
 A cancel, modify or replace is answered Ack once the worker has run it, whatever it decided;
@@ -333,7 +339,8 @@ time priority within a level, each at its displayed size) and queues them as a
 `BookSnapshotEvent` while still holding the book's lock. Every event of the book queued before
 the snapshot happened before the cut and every one after it after, so the feed replaces its
 book with the snapshot and carries on. A snapshot is never taken at a step end that is not
-durable, and the journal is synced again after the cut, so it shows only what the disk holds;
+durable, and that step end's sync covers everything the cut shows, since only the book's worker
+changes it and the worker is between requests (Rule 2.6), so it shows only what the disk holds;
 after a refused write nothing is shown, snapshot included. If the snapshot cannot be queued
 either, the book stays marked and the next durable step end tries again. A book whose worker
 runs no further request is resynced at that worker's next expiry sweep, which `OrderEngine`
@@ -1318,7 +1325,9 @@ The mechanism end to end:
    runs orders); its owner calls `expireOrdersFromClock()` from that thread instead. `expiryTime` is **Unix-epoch nanoseconds, wall clock** (`system_clock`).
    > `include/MatchingEngine.h:194`, `src/MatchingEngine.cpp:461-484`
 2. In async mode the sweep is posted as an `ExpireCheck` control message to every worker; in
-   sync mode it runs inline.
+   sync mode it runs inline. The public `expireOrders(t)` does the same: on an async engine it
+   used to sweep every book on the caller's thread, under the workers (pinned by
+   `tests/DaySweepWorkerTest.cpp`).
    > `src/MatchingEngine.cpp:499-518`, `src/MatchingEngine.cpp:936-957`, `src/MatchingEngine.cpp:1960-1983`
 3. Each book takes its **exclusive** `bookLock_` and calls `orderLookup_.forEach` — which walks
    **every slot of the hash table's capacity**, live or empty, testing each live order's
@@ -1407,11 +1416,18 @@ clock (`expiryNow()`) is refused with `InvalidFieldValue`; it used to be acked a
 the next sweep (MR-6). Pinned by `tests/AdmissionTifTest.cpp`.
 
 There is a separate session-end sweep, `cancelDayOrders()`, which cancels every `DAY` order
-regardless of `expiryTime`. It runs only from `gracefulShutdown(/*cancelDayOrders=*/true)` —
-an explicit end-of-day stop — and **no shipped binary makes that call**.
+regardless of `expiryTime`. It runs from `endTradingSession` (below) and from
+`gracefulShutdown(/*cancelDayOrders=*/true)` — an explicit end-of-day stop, which **no shipped
+binary makes**. Each cancel is journaled before it is applied and logged
+(`day_order_cancelled_at_shutdown`); a halted journal suspends the sweep (Rule 2.7). On an
+async engine each book's worker runs it, as a `DaySweep` request per symbol, after any
+transition queued before it; the caller waits for the workers, then recounts the `DAY` orders
+left and sweeps again (three passes at most, `day_sweep_incomplete` logged if any survive), as
+the kill sweep does. A synchronous engine runs it on the caller's thread, which is the thread
+that matches.
 
-> `src/MatchingEngine.cpp` — `cancelDayOrders()`, and the `cancelDayOrdersNow` branch of
-> `gracefulShutdown`
+> `src/MatchingEngine.cpp` — `cancelDayOrders()`, `sweepDayOrdersOnWorkers()`, and the
+> `cancelDayOrdersNow` branch of `gracefulShutdown`
 
 **Status: Decided — a process stop is not a session end.** `gracefulShutdown()` used to run
 the sweep unconditionally, and it is what `OrderEngine` calls on SIGTERM, so every deploy,

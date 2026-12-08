@@ -360,9 +360,14 @@ int refusedWriteChild(const std::string& path) {
     struct rlimit rl{bytes, bytes};
     if (setrlimit(RLIMIT_FSIZE, &rl) != 0) return kSetup;
 
+    // GroupCommit: a request's record joins the step's batch, the request is
+    // applied, and the step end writes the batch. The halt's record is then
+    // refused with the halt applied, as a batch is (Rule 2.7). Under Immediate
+    // the record goes down before the request is applied, so a refused one
+    // leaves nothing to show and nothing to resync.
     MatchingEngine engine;
     engine.addSymbol(0);
-    if (!engine.enableJournal(path, Journal::SyncPolicy::Immediate)) return kSetup;
+    if (!engine.enableJournal(path, Journal::SyncPolicy::GroupCommit)) return kSetup;
     RebuiltFeed feed;
     engine.getOrderBook(0)->setEventListener(&feed);
     TcpGateway gateway(engine);
@@ -383,7 +388,8 @@ int refusedWriteChild(const std::string& path) {
     for (OrderId id = 900; id < 904; ++id) engine.cancelOrder(0, id);
     engine.waitForDrain();
     // The halt is applied, its 'H' is dropped (the book needs a resync), and
-    // its record is the write the disk refuses: the journal halts.
+    // its record is the write the disk refuses at the step end: the journal
+    // halts.
     (void)engine.setTradingStateBatch({0}, TradingState::Halted);
     if (gateway.reportsDropped() == 0) return kNoDrop;
     thread.go();

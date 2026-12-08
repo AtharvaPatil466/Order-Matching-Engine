@@ -297,24 +297,48 @@ would undo it:
 - an engine-initiated cancel (kill, DAY, OCO sibling) is journaled before it is applied, so a
   sweep the halt interrupts stops with the book still matching the disk.
 
-One request is the exception: the one whose own record failed. A cancel, a modify and a
-cancel-replace, on both engines, are recorded before they are applied: the book runs every
-refusal check, then calls the engine's write-ahead hook (`OrderBook::RecordFn`) under its lock,
-and only a record that stands lets it change anything. A refused record leaves the order
-exactly as it was, as a restart finds it, and gives back any growth a replace had reserved.
-A new order and a session transition are still applied before their record is written (not
-write-ahead; Rule 2.6), so that request's effect is in memory. It is answered `JournalHalted`,
-nothing it produced is shown, nothing can trade against it, and a restart drops it. An expiry sweep that halts partway also finishes cancelling its expired orders
-in memory; their cancels are never shown and a restart's next sweep expires them again.
+Every change to a book is recorded before it is applied, so the request whose own record fails
+changes nothing either, and the book in memory is the book a restart builds from the journal:
 
-Reads while halted: the admin port's views of a book (`/book`, `/audit`, `/auction`) answer
-503 `{"status":"journal_halted"}`, because the book in memory may hold that one request and a
-restart will not. `/health`, `/metrics` and `/journal/head` still answer. The library's
+- a new order, a cancel, a modify, a cancel-replace, a session transition (the open and the
+  close with their crosses, the close's on-close releases and cancels, a halt and its resume,
+  the volatility reopen, a session's PreOpen) and an uncross, on both engines: the book runs
+  every refusal check (for a transition, the session table), then calls the engine's
+  write-ahead hook (`OrderBook::RecordFn`) under its lock, and only a record that stands lets it
+  change anything. A refused record leaves the book exactly as it was: no order, no fill, no
+  flip, no cross, no election, no `onTradingState`, and a replace's reserved growth given
+  back. A new order is answered `JournalHalted`; on the order port its `Accepted` is followed
+  by `Rejected` with that reason, as a FOK refusal is;
+- an operation that can trade (a new order, a replace, a transition, an uncross) first cancels
+  every order due on its expiry clock, each cancel recorded before it is applied, then writes
+  its own record, then applies without reading the clock again, exactly as replay applies it
+  (Rule 8.3). A refused cancel record refuses the operation; the cancels before it stand,
+  because the disk has them;
+- an expiry sweep records each expiry before it applies it and stops at the first refused
+  record, as the DAY and kill sweeps do;
+- a breaker trip is recorded after the operation that tripped it, where replay, which
+  re-trips it from that operation's own record, ignores it (Rule 7.4), so a refused trip record changes nothing a restart does not rebuild.
+
+This is exact under `Immediate` sync, which `OrderEngine` runs: every record is on disk
+before the operation behind it is applied. Under `GroupCommit` (library) a record is accepted
+into a batch, the operation is applied, and the batch is written later; a batch whose write
+or sync fails is cut from the file whole, so the operations in it stay applied in memory
+until restart (nothing they produced is shown, and nothing can act on them).
+
+Reads while halted: the admin port's views of a book (`/book`, `/audit`, `/auction`) still
+answer 503 `{"status":"journal_halted"}`. Under `Immediate` the book in memory is now the book
+on disk, but under `GroupCommit` it can be ahead by the failed batch, and a halted engine is an
+incident whose book no request can change: a view of it is easy to mistake for a live market.
+`/health`, `/metrics` and `/journal/head` still answer. The library's
 `MatchingEngine::getSnapshot` serves the book as it stands in memory; an in-process caller
-asks `getJournal()->halted()` to know it may be ahead of the disk.
+asks `getJournal()->halted()` to know it is halted.
 
 **Status: Deliberate — pinned** by `tests/JournalHaltTest.cpp`,
-`tests/JournalHaltFreezeTest.cpp` and `tests/JournalRecordBeforeEventTest.cpp`. Recovery is a
+`tests/JournalHaltFreezeTest.cpp`, `tests/JournalRecordBeforeEventTest.cpp` and
+`tests/JournalWriteAheadTest.cpp` (a new order that rests, trades, meets an expired maker or
+trips the breaker; PreOpen to Continuous; Continuous to PostClose; the opening uncross; the
+volatility reopen; an expiry sweep halted after its first cancel; each on both engines, the
+live book compared with the replayed one). Recovery is a
 restart.
 
 ### Rule 2.8 — Market data behind the order port: state changes, and a snapshot after a loss
@@ -1335,7 +1359,8 @@ The mechanism end to end:
    > `src/OrderBook.cpp:2181-2201`, `include/FlatHashMap.h:222-237`
 4. Expired ids are collected into a **4096-entry stack buffer** and then cancelled one at a
    time, still under the lock, with the journal callback fired *before* each cancel so replay
-   reproduces expirations deterministically without a virtual clock.
+   reproduces expirations deterministically without a virtual clock. A record the journal
+   refuses stops the sweep there: that order and the rest stay, as the disk has them (Rule 2.7).
    > `src/OrderBook.cpp:2186-2200`
 
 ### Rule 8.2 — What it costs, and who pays
@@ -1346,6 +1371,12 @@ maker's participant from, and the clock is read only for a maker that has an exp
 operation. `matchProRata()` makes the same test over each level it allocates. Measured A/B on
 `DeterministicBenchmark` and `HonestBenchmark --only a`, the difference was inside the noise
 (commit message of the change that added it).
+
+**With a journal, it costs each operation that can trade one comparison, and a clock read
+while a `GTD` or `DAY` order with an expiry rests.** Before its record (Rule 2.7) the operation
+compares the clock with the book's earliest expiry, a lower bound kept as orders arrive and
+made exact by any walk that sees every order; only when an order may be due does it walk the
+table as the sweep does. Without a journal nothing of this runs.
 
 **It costs the hot path per sweep.** The sweep takes the same exclusive `bookLock_` that
 `addOrder` takes, so once per interval, matching stalls for the duration of a full hash-table
@@ -1359,24 +1390,32 @@ expiring.
 ### Rule 8.3 — An expired maker never trades; it is cancelled when the match meets it
 
 A `GTD` or `DAY` order whose `expiryTime` has passed (at or after it, as the sweep counts it)
-does not trade as a maker, whether or not the sweep has reached it. The match that meets it —
-`match()`, `matchProRata()`'s pass over a level before it allocates, or the auction uncross,
-which first expires every order due — cancels it with the same `Cancelled` update the sweep
-sends, after the fills it has already made go out, and the engine journals that cancel ahead
-of the order that met it. Replay never reads the clock: it applies the journaled cancel. The
+does not trade as a maker, whether or not the sweep has reached it. With a journal, an
+operation that can trade (a new order, a replace, a session transition, an uncross) cancels
+every order due on its clock, each cancel journaled before it is applied, and only then writes
+its own record and applies it, reading no clock after that record (Rule 2.7): its match never
+meets an expired maker, and replay, which applies those cancels and then the operation, builds
+the same book. Without a journal, the match that meets it — `match()`, `matchProRata()`'s pass
+over a level before it allocates, or the auction uncross, which first expires every order
+due — cancels it with the same `Cancelled` update the sweep sends, after the fills it has
+already made go out. Replay never reads the clock: it applies the journaled cancel. The
 screens that count liquidity before a sweep, the FOK and `minQty` dry run and the breaker's
 band, look past an expired maker the same way, so a FOK cannot be filled in part
 by liquidity that leaves under it. One operation reads the clock once, so its screens and its
 sweep agree on what has expired (THR-10).
 
-Until then an expired order still rests and displays: the public feed shows it until a match
-meets it or the sweep, up to one interval later, removes it. A `PostOnly` priced through an
-expired maker is still refused as crossing. An expired order that is not a maker can still
-trade in that window: an expired parked stop that is elected, or a `GTD` sent with an
-`expiryTime` already past, trades as the aggressor.
+Until then an expired order still rests and displays: the public feed shows it until the next
+operation on its book that can trade (with a journal), a match that meets it (without one),
+or the sweep, up to one interval later, removes it. A `PostOnly` priced through an expired
+maker is still refused as crossing (the refusal checks run before the expiries). An expired
+order that is not a maker can still trade in that window: an expired parked stop that is
+elected without a journal, or a `GTD` sent with an `expiryTime` already past, trades as the
+aggressor; with a journal, such an order that rests can also be met as a maker within the
+same operation (an elected stop), because nothing past the operation's record reads the clock.
 
 **Status: Deliberate — pinned.** `tests/LazyExpiryTest.cpp` (both algorithms, sync and async,
-FOK, breaker, uncross, replay with a clock that disagrees).
+FOK, breaker, uncross, replay with a clock that disagrees); `tests/JournalWriteAheadTest.cpp`
+(a new order and a replace that meet an expired maker, replayed).
 
 ### Rule 8.4 — At most 4096 orders expire per sweep
 

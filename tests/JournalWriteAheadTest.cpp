@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <random>
 #include <sstream>
 #include <string>
 #include <sys/resource.h>
@@ -301,6 +302,76 @@ std::vector<Case> cases() {
     };
 }
 
+// ── A random flow, nothing refused ──────────────────────────────────────────
+// Orders, stops, cancels, replaces, time passing, expiry sweeps, sessions and
+// crosses at random; the live book must be the book replay builds. Against the
+// code before write-ahead, 9 of these 12 runs diverged with no write refused,
+// and 6 still did with replaces left out.
+bool randomFlowMatchesReplay(uint64_t seed, bool async) {
+    const std::string path = uniqueTempPath("write_ahead_random.wal");
+    std::filesystem::remove(path);
+    gClock.store(kBefore);
+    std::mt19937_64 rng(seed);
+    std::string live;
+    {
+        MatchingEngine e;
+        configure(e);
+        if (!e.enableJournal(path, Journal::SyncPolicy::GroupCommit)) return false;
+        if (async) e.startAsync(1); else e.start();
+        std::vector<OrderId> placed;
+        OrderId next = 1;
+        for (int i = 0; i < 4000; ++i) {
+            const int op = static_cast<int>(rng() % 100);
+            const Side side = (rng() & 1) ? Side::Buy : Side::Sell;
+            const Price px = kPx - 10'000 + static_cast<Price>(rng() % 21) * 1000;
+            const Quantity qty = 1 + rng() % 50;
+            const ParticipantId p = 1 + rng() % 6;
+            if (op < 55) {
+                const bool gtd = rng() % 3 == 0;
+                const OrderType type = rng() % 10 == 0 ? OrderType::IOC : OrderType::Limit;
+                const uint64_t expiry = gtd ? gClock.load() + 1 + rng() % 400 : 0;
+                if (order(e, next, p, side, px, qty, type,
+                          gtd ? TimeInForce::GTD : TimeInForce::GTC, expiry).isAccepted()) {
+                    placed.push_back(next);
+                }
+                ++next;
+            } else if (op < 62) {
+                (void)e.submitOrder(kSym, next++, p, side, 0, qty, OrderType::Stop, px);
+            } else if (op < 72 && !placed.empty()) {
+                (void)e.submitCancel(kSym, placed[rng() % placed.size()]);
+            } else if (op < 82 && !placed.empty()) {
+                (void)e.submitCancelReplace(kSym, placed[rng() % placed.size()], px, qty + 50);
+            } else if (op < 92) {
+                gClock.fetch_add(50 + rng() % 100);   // time passes; lazy expiry may fire
+            } else if (op < 95) {
+                e.expireOrders(gClock.load());
+            } else if (op < 97) {
+                (void)e.beginTradingSession({kSym}, kDate + static_cast<uint32_t>(i));
+            } else if (op < 99) {
+                (void)e.setTradingStateBatch({kSym}, TradingState::Continuous);
+            } else {
+                (void)e.uncrossBatch({kSym});
+            }
+        }
+        e.waitForDrain();
+        e.commitJournal();
+        live = fingerprint(e);
+        if (async) e.stopAsync(); else e.stop();
+    }
+    MatchingEngine restarted;
+    configure(restarted);
+    const bool opened = restarted.enableJournal(path);
+    if (opened) restarted.replayJournal();
+    const std::string replayed = opened ? fingerprint(restarted) : std::string();
+    std::filesystem::remove(path);
+    const bool same = opened && live == replayed;
+    std::printf("  %-5s random flow, seed %-28llu %s\n", async ? "async" : "sync",
+                static_cast<unsigned long long>(seed),
+                same ? "live book = replayed book" : "DIVERGED: the live book is not the replayed book");
+    if (!same) std::printf("    live:\n%s    replayed:\n%s", live.c_str(), replayed.c_str());
+    return same;
+}
+
 }  // namespace
 
 int main() {
@@ -308,6 +379,9 @@ int main() {
     for (const Case& c : cases())
         for (const bool async : {false, true})
             if (runCase(c, async) != kOk) ++failures;
+    for (uint64_t seed = 1; seed <= 6; ++seed)
+        for (const bool async : {false, true})
+            if (!randomFlowMatchesReplay(seed, async)) ++failures;
     std::printf("%d case(s) failed\n", failures);
     assert(failures == 0 && "a refused record left the live book unlike the replayed one");
     std::puts(failures == 0 ? "JournalWriteAheadTest passed" : "JournalWriteAheadTest FAILED");

@@ -97,16 +97,19 @@ void tradeThenKill(const char* bin, const std::string& journal, const std::strin
     Session taker(p.gateway, "taker", "t-secret");
     CHECK(taker.request(limit(kTaker, 1, Side::Buy, 10000, 4)).r.type == kAck, "cross");
     CHECK(taker.await([](const Frame& f) { return f.r.type == kTrade; }), "taker fill");
-    // The maker's fill went to the store in the same sync as the taker's.
-    kill(g_engine, SIGKILL);
-    waitpid(g_engine, nullptr, 0);
-    g_engine = -1;
-    // Sent before the kill, so already on the drop copy's socket.
-    CHECK(dropCopy.await(streamSeq(kMaker, 2)), "the drop copy missed the maker's fill");
+    // Both fills reach the drop copy before the kill: the gateway writes the
+    // buyer's report first, so the taker can hold its fill while the seller's
+    // copies are still being written.
     CHECK(dropCopy.await([](const Frame& f) {
               return f.tagged && f.stream.participant == kTaker && f.r.type == kTrade;
           }),
           "the drop copy missed the taker's fill");
+    CHECK(dropCopy.await(streamSeq(kMaker, 2)), "the drop copy missed the maker's fill");
+    // The maker's fill went to the store in the same sync as the taker's, so
+    // it survives the kill (restartAndResume replays it).
+    kill(g_engine, SIGKILL);
+    waitpid(g_engine, nullptr, 0);
+    g_engine = -1;
     std::puts("tradeThenKill passed");
 }
 

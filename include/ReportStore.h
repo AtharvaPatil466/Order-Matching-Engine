@@ -183,7 +183,8 @@ public:
                 return i;
             }
             GatewayResponse r{};
-            std::memcpy(&r, rec + kPrefixBytes, kResponseBytes);
+            // The prefix of a standard-layout struct; errorMessage stays zero.
+            std::memcpy(static_cast<void*>(&r), rec + kPrefixBytes, kResponseBytes);
             emit(r, GatewayReportStream{p, seq});
         }
         return n;

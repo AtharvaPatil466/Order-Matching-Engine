@@ -995,6 +995,20 @@ add_test(NAME OrderEngineGatewayTest
 set_tests_properties(OrderEngineGatewayTest PROPERTIES TIMEOUT 120
                      LABELS "project;recovery;security;integration")
 
+# Lane tls: OrderEngine on its loopback order port behind the shipped stunnel
+# sidecar (deploy/tls): login, orders, acks and an execution report through
+# TLS; plaintext to the TLS port and the engine's port off loopback both fail;
+# TLS 1.2+ with the config's suites only; the mTLS switch. Needs stunnel and
+# openssl, which CI's "Ubuntu io_uring Journal" lane installs. Free ports.
+add_executable(GatewayTlsSidecarTest GatewayTlsSidecarTest.cpp)
+target_link_libraries(GatewayTlsSidecarTest PRIVATE OrderMatcher)
+enable_assertions(GatewayTlsSidecarTest)
+add_test(NAME GatewayTlsSidecarTest
+         COMMAND GatewayTlsSidecarTest $<TARGET_FILE:OrderEngine> ${CMAKE_SOURCE_DIR}/deploy/tls)
+set_tests_properties(GatewayTlsSidecarTest PROPERTIES TIMEOUT 180
+                     SKIP_RETURN_CODE 77  # skip-ok: exits 77 only without stunnel/openssl or an address off loopback
+                     LABELS "project;security;integration")
+
 # Roadmap 1.3-C4 (2.8): kill -9 OrderEngine at a random point in a stream of
 # adds and cancels, restart on the same journal, and require every acknowledged
 # order present and every acknowledged cancel still applied. Ports 31540-31559.

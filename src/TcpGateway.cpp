@@ -169,6 +169,9 @@ void TcpGateway::stop() {
     // Join event loop thread first — it will exit on next timeout since running_=false
     if (eventThread_.joinable())
         eventThread_.join();
+    // Reports a request released in the loop's last pass are stored, so a
+    // resume after the restart finds them. Events still in the queue are not.
+    releaseReports();
 
     // Now safe to clean up — event loop is no longer running
     {

@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <vector>
 
 using namespace OrderMatcher;
 
@@ -198,6 +199,10 @@ void test_MalformedCredentialLineIsFatal() {
         // control was skipped for the id, so provisioning one is a config error.
         {"firm-a:s3cret:100,1024\n",  "id at MAX_PARTICIPANTS"},
         {"firm-a:s3cret:99999999999999999999\n", "id overflows uint64"},
+        // Lane dropcopy: the fourth field names one kind, and `*` is for it only.
+        {"firm-a:s3cret:100:dropcopy\n", "unknown credential kind"},
+        {"firm-a:s3cret:*\n",            "every participant on a trading credential"},
+        {"audit:s3cret::drop-copy\n",    "a drop copy of nobody"},
     };
 
     for (const auto& c : cases) {
@@ -212,6 +217,37 @@ void test_MalformedCredentialLineIsFatal() {
         assert(!auth.enabled() && "a failed load must not half-apply");
         std::remove(path.c_str());
     }
+    PASS();
+}
+
+// ─── 11b: drop-copy credentials (lane dropcopy) ─────────────────────────────
+//
+// A fourth field marks a drop copy: it hears the participants it covers (`*`
+// for all) and may act for none of them. The lines of an older file still
+// load as before.
+void test_DropCopyCredentialsFromFile() {
+    TEST(DropCopyCredentialsFromFile);
+    const std::string path = uniqueTempPath("ob_creds_dropcopy.txt");
+    {
+        std::ofstream out(path);
+        out << "firm-a:s3cret:100,101\n"
+            << "audit:4udit:100,200:drop-copy\n"
+            << "surveillance:5urv: * : drop-copy \n";
+    }
+    ParticipantAuth auth;
+    std::string err;
+    assert(auth.loadFromFile(path, &err) == 3 && err.empty());
+
+    auto a = auth.authenticate("firm-a", "s3cret");
+    assert(a.valid() && !a.dropCopy() && a.permits(100) && a.covers(100) && !a.covers(200));
+    auto d = auth.authenticate("audit", "4udit");
+    assert(d.valid() && d.dropCopy() && d.covers(100) && d.covers(200) && !d.covers(101));
+    assert(!d.permits(100) && "a drop copy may not act for a participant it covers");
+    auto all = auth.authenticate("surveillance", "5urv");
+    assert(all.valid() && all.dropCopy() && all.covers(0) && all.covers(1023) && !all.permits(0));
+    // Risk coverage asks who can trade: a drop copy trades for nobody.
+    assert((auth.participantIds() == std::vector<ParticipantId>{100, 101}));
+    std::remove(path.c_str());
     PASS();
 }
 
@@ -244,6 +280,7 @@ int main() {
     test_EmptyAllowListAuthorizesNothing();
     test_LoadsCredentialsFromFile();
     test_MalformedCredentialLineIsFatal();
+    test_DropCopyCredentialsFromFile();
     test_MissingCredentialFileIsAnError();
 
     std::cout << "\n" << passed << " passed\n\n";

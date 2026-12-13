@@ -86,17 +86,31 @@ public:
     const std::string& user() const { return user_; }
 
     // May this session submit as `id`? False for an unauthenticated identity,
-    // so a gateway that forgets to authenticate fails closed rather than open.
+    // so a gateway that forgets to authenticate fails closed rather than open,
+    // and false for a drop copy, which submits nothing.
     bool permits(ParticipantId id) const {
-        if (!valid_) return false;
+        if (!valid_ || dropCopy_) return false;
         return std::find(allowed_.begin(), allowed_.end(), id) != allowed_.end();
     }
+
+    // May this session hear `id`'s execution reports? A trading session hears
+    // the participants it may act for; a drop copy those it covers.
+    bool covers(ParticipantId id) const {
+        if (!valid_) return false;
+        return everyParticipant_ ||
+               std::find(allowed_.begin(), allowed_.end(), id) != allowed_.end();
+    }
+
+    // A drop-copy credential: it receives reports and may send no order.
+    bool dropCopy() const { return dropCopy_; }
 
     const std::vector<ParticipantId>& allowed() const { return allowed_; }
 
 private:
     friend class ParticipantAuth;
     bool                       valid_{false};
+    bool                       dropCopy_{false};
+    bool                       everyParticipant_{false};   // a drop copy of `*`
     std::string                user_;
     std::vector<ParticipantId> allowed_;
 };
@@ -110,6 +124,15 @@ public:
         credentials_[user] = Credential{std::move(secret), std::move(allowed)};
     }
 
+    // A drop-copy credential: its session hears every execution report of the
+    // participants it covers (all of them when `covered` is empty) and may send
+    // no order.
+    void addDropCopyCredential(std::string user, std::string secret,
+                               std::vector<ParticipantId> covered) {
+        const bool every = covered.empty();
+        credentials_[user] = Credential{std::move(secret), std::move(covered), true, every};
+    }
+
     void clear() { credentials_.clear(); }
 
     // Load credentials from a file, one per line:
@@ -117,6 +140,13 @@ public:
     //     # comment
     //     firm-a:s3cret:100,101
     //     firm-b:0th3r:200
+    //     audit:3rd:100,200:drop-copy
+    //     surveillance:4th:*:drop-copy
+    //
+    // A fourth field marks a drop-copy credential (the only kind it names): it
+    // hears the reports of the ids it lists, or of every participant for `*`,
+    // and sends no order. `*` is refused on a trading credential. A secret
+    // cannot hold ':', so no file that loaded before has a fourth field.
     //
     // Deliberately a SEPARATE file rather than a key in engine.conf, following
     // the precedent already set by the admin token (--admin-token /
@@ -154,11 +184,33 @@ public:
 
             const std::string user   = trim(t.substr(0, c1));
             const std::string secret = t.substr(c1 + 1, c2 - c1 - 1);
-            const std::string idList = t.substr(c2 + 1);
+            std::string idList = t.substr(c2 + 1);
             if (user.empty() || secret.empty()) {
                 if (error) *error = "line " + std::to_string(lineNo) +
                                     ": empty user or secret";
                 return -1;
+            }
+            bool dropCopy = false;
+            if (const size_t c3 = idList.find(':'); c3 != std::string::npos) {
+                const std::string kind = trim(idList.substr(c3 + 1));
+                if (kind != "drop-copy") {
+                    if (error) *error = "line " + std::to_string(lineNo) +
+                                        ": unknown credential kind '" + kind +
+                                        "' (the only one is drop-copy)";
+                    return -1;
+                }
+                dropCopy = true;
+                idList.resize(c3);
+            }
+            if (trim(idList) == "*") {
+                if (!dropCopy) {
+                    if (error) *error = "line " + std::to_string(lineNo) +
+                                        ": '*' covers every participant and is only for a "
+                                        "drop-copy credential";
+                    return -1;
+                }
+                loaded[user] = Credential{secret, {}, true, true};
+                continue;
             }
 
             std::vector<ParticipantId> ids;
@@ -198,7 +250,7 @@ public:
                                     ": credential '" + user + "' lists no participant ids";
                 return -1;
             }
-            loaded[user] = Credential{secret, std::move(ids)};
+            loaded[user] = Credential{secret, std::move(ids), dropCopy, false};
         }
 
         credentials_ = std::move(loaded);
@@ -220,9 +272,11 @@ public:
     size_t credentialCount()  const { return credentials_.size(); }
 
     // Every participant id some credential may act as, ascending, once each.
+    // A drop copy acts for nobody.
     std::vector<ParticipantId> participantIds() const {
         std::vector<ParticipantId> ids;
         for (const auto& [user, c] : credentials_) {
+            if (c.dropCopy) continue;
             ids.insert(ids.end(), c.allowed.begin(), c.allowed.end());
         }
         std::sort(ids.begin(), ids.end());
@@ -246,6 +300,8 @@ public:
         if (!constantTimeEquals(secret, it->second.secret)) return id;
 
         id.valid_   = true;
+        id.dropCopy_ = it->second.dropCopy;
+        id.everyParticipant_ = it->second.everyParticipant;
         id.user_    = it->first;
         id.allowed_ = it->second.allowed;
         return id;
@@ -262,6 +318,8 @@ private:
     struct Credential {
         std::string                secret;
         std::vector<ParticipantId> allowed;
+        bool                       dropCopy{false};
+        bool                       everyParticipant{false};
     };
 
     // Same length class as a typical secret; only the work done comparing it

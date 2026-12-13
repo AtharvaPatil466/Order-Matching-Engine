@@ -301,7 +301,10 @@ OrderEngine --no-participant-auth --no-journal --no-price-band --no-risk-limits
 ```
 
 The order port listens on `--gateway-port` (default 9001; `OB_GATEWAY_PORT`, or
-`gateway_port` in the config file) at `--gateway-bind` (default `0.0.0.0`).
+`gateway_port` in the config file) at `--gateway-bind` (default `127.0.0.1`).
+The engine speaks no TLS, so a bind off loopback refuses to boot unless
+`--gateway-allow-plaintext` (`OB_GATEWAY_ALLOW_PLAINTEXT=1`) accepts that every
+login secret and order crosses the network unencrypted. <!-- claim:tls-plaintext-refused -->
 
 A malformed line fails the whole load rather than being skipped: a typo that
 silently dropped a firm's credential would surface as that firm being unable to

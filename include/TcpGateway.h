@@ -187,8 +187,9 @@ public:
     TcpGateway& operator=(const TcpGateway&) = delete;
 
     // IPv4 address to listen on. Call before start(); start() refuses one that
-    // does not parse. Every interface by default: this is the port clients reach,
-    // and a client that cannot log in cannot do anything on it.
+    // does not parse. Loopback by default: the port speaks no TLS, so a client
+    // off this host comes through a TLS sidecar (deploy/tls), and OrderEngine
+    // refuses any other address unless --gateway-allow-plaintext.
     void setBindAddress(const std::string& address) { bindAddress_ = address; }
 
     bool start(uint16_t port, int backlog = 128);
@@ -385,7 +386,7 @@ private:
     int listenFd_;
     int evFd_;           // kqueue or epoll fd
     uint16_t port_{0};
-    std::string bindAddress_{"0.0.0.0"};
+    std::string bindAddress_{"127.0.0.1"};
     std::atomic<bool> running_;
     std::thread eventThread_;
 

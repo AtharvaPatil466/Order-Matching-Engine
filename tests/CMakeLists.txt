@@ -163,6 +163,16 @@ set_tests_properties(GatewayRequiresCredentialsTest PROPERTIES
     TIMEOUT 180
     LABELS "project;security")
 
+# Lane tls: the order port binds loopback by default, and a non-loopback bind
+# refuses to boot unless --gateway-allow-plaintext names the risk. The engine
+# speaks no TLS; the sidecar in deploy/tls does (GatewayTlsSidecarTest).
+add_test(NAME GatewayRefusesPlaintextTest
+         COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/gateway_refuses_plaintext.sh
+                 $<TARGET_FILE:OrderEngine>)
+set_tests_properties(GatewayRefusesPlaintextTest PROPERTIES
+    TIMEOUT 300
+    LABELS "project;security")
+
 # Nobody's orders but the clients'. The engine used to submit 200 Limit orders
 # per symbol as participants 1 and 2 before announcing readiness, and served them
 # on /book. Driven against the real binary and read through /book, because the

@@ -438,4 +438,29 @@ inline ItchFeedSettings validateItchFeed(const ItchFeedFlags& f, bool journalWai
     return s;
 }
 
+// ── Order port bind (--gateway-bind) ────────────────────────────────────
+//
+// The order port carries every login secret and every order, and OrderEngine
+// speaks no TLS: a sidecar terminates it in front of a loopback port
+// (deploy/tls). So the port binds loopback, and an address off loopback is
+// refused unless the operator accepts plaintext by name, the way
+// --no-participant-auth accepts unauthenticated orders.
+inline bool isLoopbackIpv4(const std::string& text) {
+    in_addr addr{};
+    return ::inet_pton(AF_INET, text.c_str(), &addr) == 1 && (ntohl(addr.s_addr) >> 24) == 127;
+}
+
+inline void validateGatewayBind(const std::string& bind, bool allowPlaintext,
+                                ConfigValidationResult& result) {
+    if (!detail::isIpv4(bind)) {
+        result.fail("--gateway-bind '" + bind + "': not an IPv4 address");
+    } else if (!allowPlaintext && !isLoopbackIpv4(bind)) {
+        result.fail("--gateway-bind '" + bind + "' is not loopback, and the order port speaks no "
+                    "TLS: every login secret and order would cross the network in plaintext. Bind "
+                    "127.0.0.1 behind the TLS sidecar (deploy/tls, docs/Runbook.md §8), or pass "
+                    "--gateway-allow-plaintext (OB_GATEWAY_ALLOW_PLAINTEXT=1) to accept that on "
+                    "purpose");
+    }
+}
+
 }  // namespace OrderMatcher

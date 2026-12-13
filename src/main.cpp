@@ -120,7 +120,10 @@ int main(int argc, char* argv[]) {
         {"--admin-token", "TOKEN", "admin bearer token [OB_ADMIN_TOKEN]"},
         {"--admin-no-auth", nullptr, "run the admin port without a token [OB_ADMIN_NO_AUTH=1]"},
         {"--gateway-port", "P", "order-entry port, 0 picks a free one (default 9001) [OB_GATEWAY_PORT]"},
-        {"--gateway-bind", "ADDR", "order-entry listen address (default 0.0.0.0) [OB_GATEWAY_BIND]"},
+        {"--gateway-bind", "ADDR", "order-entry listen address (default 127.0.0.1) [OB_GATEWAY_BIND]"},
+        {"--gateway-allow-plaintext", nullptr,
+         "let --gateway-bind leave loopback: logins and orders cross the network unencrypted "
+         "[OB_GATEWAY_ALLOW_PLAINTEXT=1]"},
         {"--participant-credentials", "FILE",
          "credentials, one per line as user:secret:id[,id...] [OB_PARTICIPANT_CREDENTIALS]"},
         {"--no-participant-auth", nullptr,
@@ -301,7 +304,26 @@ int main(int argc, char* argv[]) {
         const std::string fromFlag = flagOrEnv(argc, argv, flag, "");
         return fromFlag.empty() ? cfg.getString(key, fallback) : fromFlag;
     };
-    const std::string gatewayBind = setting("--gateway-bind", "gateway_bind", "0.0.0.0");
+    const std::string gatewayBind = setting("--gateway-bind", "gateway_bind", "127.0.0.1");
+    // Loopback, like the admin port: the engine speaks no TLS, so a client off
+    // this host reaches the port through the sidecar in deploy/tls. Leaving
+    // loopback is a waiver by name, flag or env only, like the others.
+    {
+        const bool plaintextAllowed =
+            flagOrEnvBool(argc, argv, "--gateway-allow-plaintext", "OB_GATEWAY_ALLOW_PLAINTEXT");
+        ConfigValidationResult vr;
+        validateGatewayBind(gatewayBind, plaintextAllowed, vr);
+        if (!vr.ok) {
+            std::cerr << "[Gateway] FATAL: refusing to start:\n";
+            for (const auto& e : vr.errors) std::cerr << "  - " << e << "\n";
+            return 1;
+        }
+        if (!isLoopbackIpv4(gatewayBind)) {
+            std::cerr << "[Gateway] WARNING: the order port listens on " << gatewayBind
+                      << " in plaintext (--gateway-allow-plaintext). Every login secret\n"
+                         "          and order crosses the network unencrypted.\n";
+        }
+    }
     const std::string gatewayPortText = setting("--gateway-port", "gateway_port", "9001");
     uint16_t gatewayPort = 0;
     const char* const gatewayPortEnd = gatewayPortText.data() + gatewayPortText.size();

@@ -221,6 +221,30 @@ void test_worker_cores() {
     PASS();
 }
 
+// Lane tls: the order port stays on loopback (127.0.0.0/8) unless plaintext is
+// accepted by name; an address that is not IPv4 is refused either way.
+void test_gateway_bind() {
+    SECTION("gateway bind: off loopback only with --gateway-allow-plaintext");
+    const auto check = [](const char* bind, bool allow, const char* want) {
+        ConfigValidationResult r;
+        validateGatewayBind(bind, allow, r);
+        assert(want ? !r.ok && hasError(r, want) : r.ok);
+    };
+    for (const char* loopback : {"127.0.0.1", "127.0.0.2", "127.255.255.254"}) {
+        check(loopback, false, nullptr);
+        check(loopback, true, nullptr);
+    }
+    for (const char* wide : {"0.0.0.0", "10.0.0.1", "128.0.0.1", "192.0.2.1"}) {
+        check(wide, false, "is not loopback");
+        check(wide, true, nullptr);
+    }
+    for (const char* bad : {"localhost", "", "::1", "127.0.0.1:9001"}) {
+        check(bad, false, "not an IPv4 address");
+        check(bad, true, "not an IPv4 address");
+    }
+    PASS();
+}
+
 int main() {
     std::cout << "\n═══ Config Validation (P3-7) Tests ═══\n\n";
 
@@ -236,6 +260,7 @@ int main() {
     test_rate_limit();
     test_journal_path_writable();
     test_worker_cores();
+    test_gateway_bind();
 
     std::cout << "\n─── Results: " << passed << " passed ───\n";
     std::cout << "\nAll config validation tests passed.\n\n";

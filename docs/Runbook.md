@@ -140,6 +140,7 @@ waived by name. Each waiver is a deliberate choice that shows in the log.
 |---|---|---|
 | Admin token | `--admin-token` / `OB_ADMIN_TOKEN` | `--admin-no-auth` |
 | Order-port credentials (§8) | `--participant-credentials` | `--no-participant-auth` |
+| An order port on loopback, with TLS in a sidecar (§8) | `--gateway-bind` (default `127.0.0.1`) | `--gateway-allow-plaintext`: logins and orders cross the network unencrypted |
 | Journal (§7) | `--journal` / `OB_JOURNAL_PATH` | `--no-journal`: every acked order is lost on restart |
 | A price band for every symbol | `instrument.<s>.min_price` / `max_price` (§6) | `--no-price-band`: a symbol without one centres its band on its first rest |
 | A position limit for every participant the order port serves | `participants`, `participant.<id>.position_limit` (§6) | `--no-risk-limits`: a participant without one is unlimited |
@@ -171,7 +172,7 @@ echo $! > /var/lib/orderengine/engine.pid
 # The admin port opens only after the journal is replayed; retry until it answers.
 curl -sf --retry 50 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/readyz
 grep -F "[Engine] Ready for traffic." /var/lib/orderengine/engine.log
-grep -F "Order Gateway listening on 0.0.0.0:9001" /var/lib/orderengine/engine.log
+grep -F "Order Gateway listening on 127.0.0.1:9001" /var/lib/orderengine/engine.log
 ```
 
 ### Flags
@@ -185,7 +186,8 @@ grep -F "Order Gateway listening on 0.0.0.0:9001" /var/lib/orderengine/engine.lo
 | `--admin-token TOKEN` | `OB_ADMIN_TOKEN` | — | Bearer token for every endpoint except `/health` and `/readyz` |
 | `--admin-no-auth` | `OB_ADMIN_NO_AUTH=1` | off | Run the admin port without a token, on purpose |
 | `--gateway-port P` | `OB_GATEWAY_PORT` | 9001 | Order-entry port (§8); 0 picks a free one. Also `gateway_port` in the config file |
-| `--gateway-bind ADDR` | `OB_GATEWAY_BIND` | 0.0.0.0 | Order-entry listen address (IPv4). Also `gateway_bind` |
+| `--gateway-bind ADDR` | `OB_GATEWAY_BIND` | 127.0.0.1 | Order-entry listen address (IPv4). Also `gateway_bind`. Off loopback needs `--gateway-allow-plaintext` |
+| `--gateway-allow-plaintext` | `OB_GATEWAY_ALLOW_PLAINTEXT=1` | off | Let `--gateway-bind` leave loopback: logins and orders cross the network unencrypted, on purpose (§8) |
 | `--participant-credentials FILE` | `OB_PARTICIPANT_CREDENTIALS` | — | Order-port credentials, one per line as `user:secret:id[,id...]` (§8). Also `participant_credentials` |
 | `--no-participant-auth` | `OB_NO_PARTICIPANT_AUTH=1` | off | Accept every claimed participant id on the order port, on purpose |
 | `--config PATH` | `OB_CONFIG_PATH` | — | Config file (§6); one that cannot be read, or has a line that is not `key = value`, is fatal |
@@ -227,7 +229,9 @@ Other environment variables `OrderEngine` reads: `OB_CHAOS_INJECT` and
    prints `[Config] FATAL: startup configuration is invalid` with one line per
    problem, each naming its waiver where there is one, and exits 1.
    Then the order port's settings: a gateway port that is not a number is
-   fatal, and so are no credentials without `--no-participant-auth`, an
+   fatal, so is a `--gateway-bind` that is not IPv4 or is off loopback without
+   `--gateway-allow-plaintext` (`[Gateway] FATAL: refusing to start`), and so
+   are no credentials without `--no-participant-auth`, an
    unreadable credentials file and one that holds none (`[Auth] FATAL`), and a
    credentialed participant id with no position limit unless `--no-risk-limits`.
    Then the ITCH flags (§8, "ITCH market-data feed"): a bad value, or an
@@ -576,7 +580,8 @@ the order.
 | Flag | Environment | Meaning |
 |---|---|---|
 | `--gateway-port P` | `OB_GATEWAY_PORT` | Listen port, default 9001 |
-| `--gateway-bind ADDR` | `OB_GATEWAY_BIND` | Listen address, default `0.0.0.0` |
+| `--gateway-bind ADDR` | `OB_GATEWAY_BIND` | Listen address, default `127.0.0.1` |
+| `--gateway-allow-plaintext` | `OB_GATEWAY_ALLOW_PLAINTEXT=1` | Let the port listen off loopback with no TLS, on purpose |
 | `--participant-credentials FILE` | `OB_PARTICIPANT_CREDENTIALS` | Credentials, one per line as `user:secret:id[,id...]` |
 | `--no-participant-auth` | `OB_NO_PARTICIPANT_AUTH=1` | Accept every claimed participant id, on purpose |
 

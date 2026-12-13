@@ -1009,6 +1009,17 @@ set_tests_properties(GatewayTlsSidecarTest PROPERTIES TIMEOUT 180
                      SKIP_RETURN_CODE 77  # skip-ok: exits 77 only without stunnel/openssl or an address off loopback
                      LABELS "project;security;integration")
 
+# Lane dropcopy: OrderEngine with --report-store and a drop-copy credential; a
+# fill missed before kill -9 is resumed after the restart. Ports 32800-32809
+# (order entry) and 32850-32859 (admin).
+add_executable(OrderEngineDropCopyTest OrderEngineDropCopyTest.cpp)
+target_link_libraries(OrderEngineDropCopyTest PRIVATE OrderMatcher)
+enable_assertions(OrderEngineDropCopyTest)
+add_test(NAME OrderEngineDropCopyTest
+         COMMAND OrderEngineDropCopyTest $<TARGET_FILE:OrderEngine>)
+set_tests_properties(OrderEngineDropCopyTest PROPERTIES TIMEOUT 120
+                     LABELS "project;recovery;security;integration")
+
 # Roadmap 1.3-C4 (2.8): kill -9 OrderEngine at a random point in a stream of
 # adds and cancels, restart on the same journal, and require every acknowledged
 # order present and every acknowledged cancel still applied. Ports 31540-31559.

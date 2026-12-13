@@ -463,4 +463,18 @@ inline void validateGatewayBind(const std::string& bind, bool allowPlaintext,
     }
 }
 
+// Lane dropcopy: the report store (--report-store), off when empty. Its own
+// file: a checkpoint rewrites the journal, and the store's header refuses any
+// other file at boot anyway.
+inline void validateReportStore(const std::string& store, const std::string& journal,
+                                ConfigValidationResult& result) {
+    if (store.empty()) return;
+    if (store == journal) {
+        result.fail("--report-store is the journal '" + journal + "': give each its own path");
+    } else if (!isJournalPathWritable(store)) {
+        result.fail("--report-store '" + store +
+                    "': parent directory does not exist or is not writable");
+    }
+}
+
 }  // namespace OrderMatcher

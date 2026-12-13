@@ -175,6 +175,15 @@ void test_journal_path_writable() {
     SECTION("Journal path writability");
     assert(!isJournalPathWritable("/nonexistent_dir_p37_xyz/journal.wal"));
     assert(isJournalPathWritable(uniqueTempPath("cfgval_journal.wal")));
+
+    // Lane dropcopy: the report store gets the same check, and its own file.
+    ConfigValidationResult rs;
+    validateReportStore("", "j.wal", rs);
+    validateReportStore(uniqueTempPath("cfgval.reports"), "j.wal", rs);
+    assert(rs.ok);
+    validateReportStore("/nonexistent_dir_p37_xyz/reports", "j.wal", rs);
+    validateReportStore("same.wal", "same.wal", rs);
+    assert(!rs.ok && rs.errors.size() == 2);
     PASS();
 }
 

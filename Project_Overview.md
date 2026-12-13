@@ -233,6 +233,8 @@ Each lane of this round chose a rule where the review did not settle one. They a
 6. The library's synchronous `TcpGateway` sends no reports.
 7. Under a non-Immediate journal, reports force a flush per request.
 8. Cancel, modify and replace must name the participant that entered the order; journals written before scoped ids hold unscoped ids, so after an upgrade those orders cannot be cancelled by id unless their participant is 0.
+9. An amend outcome is an `OrderUpdateNotification` whose `rejectReason` on a non-Rejected status means "refused"; "no such order" is `Rejected`/`OrderNotFound`.
+10. While the journal is halted the admin book views refuse; the in-process `getSnapshot` still serves memory.
 
 **Report streams and drop copy (lane dropcopy)**
 1. The report store is opt-in (`--report-store`): the binary boots without one as before, and nothing is replayed then.
@@ -245,8 +247,6 @@ Each lane of this round chose a rule where the review did not settle one. They a
 8. A drop copy without a store hears reports live, numbered 0; its kill-switch message is refused like any order.
 9. A stored record that no longer reads back during a replay disconnects the session rather than skipping the number.
 10. A report dropped on a full queue leaves no mark in its stream (the numbers are given at store time).
-9. An amend outcome is an `OrderUpdateNotification` whose `rejectReason` on a non-Rejected status means "refused"; "no such order" is `Rejected`/`OrderNotFound`.
-10. While the journal is halted the admin book views refuse; the in-process `getSnapshot` still serves memory.
 
 **Halted journal (lane d)**
 1. The kill switch is refused on a halted journal; `setKillSwitch(true)` still sets its in-memory flag.

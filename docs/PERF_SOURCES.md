@@ -261,24 +261,24 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 
 | Where | Numbers | Source | Raw artifact |
 |---|---|---|---|
-| Project_Overview.md:101 | 1 MiB | CODE | `TcpGateway::kMaxWriteBufBytes` |
-| Project_Overview.md:123 | 4 bytes | CODE | `ReportStore` index: one `uint32_t` record number per report |
-| Project_Overview.md:259 | 100 ms · 400k/s | PARAM | n/a: `SustainedLoadTest --max-backlog-ms` default and the offered rate |
-| Project_Overview.md:153 | ~41 ns | ARM-M3 | none: a property of the M3 clock |
-| Project_Overview.md:168 | 95% · 86% | NOT-PERF | line and branch coverage of `OrderBook.cpp`, measured by the adversarial review on `main` (its §8) |
-| Project_Overview.md:133 | 143 ns · 596 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path A, median of five |
-| Project_Overview.md:134 | 208 ns · 797 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path L, median of five |
-| Project_Overview.md:135 | 226 ns · 834 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path B, median of five |
-| Project_Overview.md:136 | 325 ns · 132 µs · 334–402k orders/s | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path C: median of five, and the range of the five throughputs |
-| Project_Overview.md:137 | 95 µs · 141–171 µs · 10.7–11.0k orders/s | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path D: median of five, and the ranges of the five |
-| Project_Overview.md:138 | 204 ns · 506 ns · 331 ns · 171 ns | X86-71B332F-VM | `results/71b332f…/realistic-flow.txt` |
-| Project_Overview.md:139 | 3.47 µs · 366 ns | X86-71B332F-VM | `results/71b332f…/cold-cache.txt` |
-| Project_Overview.md:140 | 8.8 µs · 2M ops/s · 3M ops/s · 58.0% · 995 µs · 4M ops/s | X86-71B332F-VM | `results/71b332f…/co-2000000.txt`, `co-3000000.txt`, `co-4000000.txt`, CO-corrected |
-| Project_Overview.md:141 | 50k/s · 400k/s · 20 s | X86-71B332F-VM | `results/71b332f…/sustained-50k.txt`, `sustained-400k.txt` |
-| Project_Overview.md:144 | 280 ns | X86-ADC7B5B-VM | review copy `benchx86/bench-x86-adc7b5b…/`, outside the repository: `honest-prod-*.txt` Path A |
-| Project_Overview.md:147 | 0.21 s · 4 KiB | X86-71B332F-VM | `results/71b332f…/env.txt`, the fdatasync probe |
-| Project_Overview.md:148 | 119 ns · 152 ns · 28.9k orders/s | X86-71B332F-VM | `results/71b332f…/honest-pgo-*.txt` and `honest-native-*.txt` Path A, median of five; `honest-native-3.txt` Path C |
-| Project_Overview.md:149 | 100 ms · 400k/s · 107k/s | PARAM, X86-ADC7B5B-VM | `SustainedLoadTest --max-backlog-ms` default and the offered rate; the decayed rate is from the review copy `benchx86/bench-x86-adc7b5b…/sustained-400k.txt`, outside the repository |
+| Project_Overview.md:103 | 1 MiB | CODE | `TcpGateway::kMaxWriteBufBytes` |
+| Project_Overview.md:125 | 4 bytes | CODE | `ReportStore` index: one `uint32_t` record number per report |
+| Project_Overview.md:261 | 100 ms · 400k/s | PARAM | n/a: `SustainedLoadTest --max-backlog-ms` default and the offered rate |
+| Project_Overview.md:155 | ~41 ns | ARM-M3 | none: a property of the M3 clock |
+| Project_Overview.md:170 | 95% · 86% | NOT-PERF | line and branch coverage of `OrderBook.cpp`, measured by the adversarial review on `main` (its §8) |
+| Project_Overview.md:135 | 143 ns · 596 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path A, median of five |
+| Project_Overview.md:136 | 208 ns · 797 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path L, median of five |
+| Project_Overview.md:137 | 226 ns · 834 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path B, median of five |
+| Project_Overview.md:138 | 325 ns · 132 µs · 334–402k orders/s | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path C: median of five, and the range of the five throughputs |
+| Project_Overview.md:139 | 95 µs · 141–171 µs · 10.7–11.0k orders/s | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path D: median of five, and the ranges of the five |
+| Project_Overview.md:140 | 204 ns · 506 ns · 331 ns · 171 ns | X86-71B332F-VM | `results/71b332f…/realistic-flow.txt` |
+| Project_Overview.md:141 | 3.47 µs · 366 ns | X86-71B332F-VM | `results/71b332f…/cold-cache.txt` |
+| Project_Overview.md:142 | 8.8 µs · 2M ops/s · 3M ops/s · 58.0% · 995 µs · 4M ops/s | X86-71B332F-VM | `results/71b332f…/co-2000000.txt`, `co-3000000.txt`, `co-4000000.txt`, CO-corrected |
+| Project_Overview.md:143 | 50k/s · 400k/s · 20 s | X86-71B332F-VM | `results/71b332f…/sustained-50k.txt`, `sustained-400k.txt` |
+| Project_Overview.md:146 | 280 ns | X86-ADC7B5B-VM | review copy `benchx86/bench-x86-adc7b5b…/`, outside the repository: `honest-prod-*.txt` Path A |
+| Project_Overview.md:149 | 0.21 s · 4 KiB | X86-71B332F-VM | `results/71b332f…/env.txt`, the fdatasync probe |
+| Project_Overview.md:150 | 119 ns · 152 ns · 28.9k orders/s | X86-71B332F-VM | `results/71b332f…/honest-pgo-*.txt` and `honest-native-*.txt` Path A, median of five; `honest-native-3.txt` Path C |
+| Project_Overview.md:151 | 100 ms · 400k/s · 107k/s | PARAM, X86-ADC7B5B-VM | `SustainedLoadTest --max-backlog-ms` default and the offered rate; the decayed rate is from the review copy `benchx86/bench-x86-adc7b5b…/sustained-400k.txt`, outside the repository |
 
 ### docs/CapacityPlanning.md
 

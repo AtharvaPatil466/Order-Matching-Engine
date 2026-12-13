@@ -33,8 +33,8 @@ constexpr SymbolId      kSymbol = 1;
 constexpr ParticipantId kMaker  = 7;
 constexpr ParticipantId kTaker  = 8;
 
-constexpr uint16_t kFirstGatewayPort = 32800;
-constexpr uint16_t kFirstAdminPort   = 32850;
+constexpr uint16_t kFirstGatewayPort = 31800;
+constexpr uint16_t kFirstAdminPort   = 31850;
 
 pid_t g_engine = -1;
 

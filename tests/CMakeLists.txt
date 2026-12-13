@@ -1010,8 +1010,8 @@ set_tests_properties(GatewayTlsSidecarTest PROPERTIES TIMEOUT 180
                      LABELS "project;security;integration")
 
 # Lane dropcopy: OrderEngine with --report-store and a drop-copy credential; a
-# fill missed before kill -9 is resumed after the restart. Ports 32800-32809
-# (order entry) and 32850-32859 (admin).
+# fill missed before kill -9 is resumed after the restart. Ports 31800-31809
+# (order entry) and 31850-31859 (admin), below the ephemeral range.
 add_executable(OrderEngineDropCopyTest OrderEngineDropCopyTest.cpp)
 target_link_libraries(OrderEngineDropCopyTest PRIVATE OrderMatcher)
 enable_assertions(OrderEngineDropCopyTest)

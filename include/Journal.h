@@ -1835,6 +1835,8 @@ private:
         return syncFd(fileno(file_));
     }
 
+public:
+    // Also the report store's barrier (ReportStore.h).
     static bool syncFd(int fd) {
 #ifdef __APPLE__
         return ::fcntl(fd, F_FULLFSYNC) == 0;
@@ -1864,6 +1866,7 @@ private:
         return ok;
     }
 
+private:
     // ── Drain barrier (all platforms; body only on the async path) ──
     void drainCompletions() {
 #if defined(__linux__) && defined(OB_HAVE_LIBURING)

@@ -50,7 +50,11 @@ constexpr uint16_t GATEWAY_RESPONSE_HEADER_SIZE = 24;
 // quietly dropping a flag is how an authenticated frame gets downgraded into
 // an unauthenticated one.
 constexpr uint32_t GATEWAY_FLAG_LOGIN  = 1u << 0;
-constexpr uint32_t GATEWAY_FLAGS_KNOWN = GATEWAY_FLAG_LOGIN;
+// Resume (lane dropcopy): after its login, a session asks for one
+// participant's execution reports after a point in that participant's report
+// stream; payload GatewayResumeRequest. See "Report streams" below.
+constexpr uint32_t GATEWAY_FLAG_RESUME = 1u << 1;
+constexpr uint32_t GATEWAY_FLAGS_KNOWN = GATEWAY_FLAG_LOGIN | GATEWAY_FLAG_RESUME;
 
 #pragma pack(push, 1)
 struct GatewayRequestHeader {
@@ -80,6 +84,17 @@ struct GatewayLoginV2 {
     GatewayRequestHeader header{};
     GatewayLoginRequest  login{};
 };
+
+// Resume payload (header.flags & GATEWAY_FLAG_RESUME, never with LOGIN).
+struct GatewayResumeRequest {
+    uint64_t participant{0};
+    uint64_t afterSeq{0};    // the last stream sequence the client holds; 0 for all
+};
+
+struct GatewayResumeV2 {
+    GatewayRequestHeader header{};
+    GatewayResumeRequest resume{};
+};
 #pragma pack(pop)
 
 // Build a login frame. One place knows the wire rules — the flag bit, the
@@ -94,6 +109,17 @@ inline GatewayLoginV2 makeGatewayLogin(std::string_view user,
     frame.header.clientRequestId = clientRequestId;
     user.copy(frame.login.user, sizeof(frame.login.user) - 1);
     secret.copy(frame.login.secret, sizeof(frame.login.secret) - 1);
+    return frame;
+}
+
+inline GatewayResumeV2 makeGatewayResume(uint64_t participant, uint64_t afterSeq,
+                                         uint64_t clientRequestId = 0) {
+    GatewayResumeV2 frame{};
+    frame.header.payloadSize     = sizeof(GatewayResumeRequest);
+    frame.header.flags           = GATEWAY_FLAG_RESUME;
+    frame.header.clientRequestId = clientRequestId;
+    frame.resume.participant     = participant;
+    frame.resume.afterSeq        = afterSeq;
     return frame;
 }
 
@@ -154,6 +180,49 @@ struct GatewayResponseV2 {
 };
 #pragma pack(pop)
 
+// ── Report streams (lane dropcopy) ──────────────────────────────────────────
+//
+// With a report store (TcpGateway::openReportStore), each participant's
+// execution reports form a stream numbered from 1, gap-free, that survives
+// restarts: a report is written and synced to the store before it leaves for
+// any socket, so a client never holds a number a restart cannot replay.
+//
+// Resume. After its login a session sends one GATEWAY_FLAG_RESUME frame per
+// participant whose missed reports it wants: "after afterSeq". The answer is
+// an Ack whose sequenceId is the stream's last number at that moment; then the
+// reports afterSeq+1..that number, in order, paced so the backlog never fills
+// the session's output; then that participant's live reports, never
+// interleaved with the replay. Refused with an Error, the connection staying
+// up: before a login, for a participant the credential does not cover, on a
+// gateway without participant auth or without a store, and for an afterSeq
+// beyond the stream's end (the message names the end: after a store reset
+// streams restart at 1, and the client resumes from 0).
+//
+// Tagged reports. A session that has had a resume acknowledged, and every
+// drop-copy session, receives each report as a V2 frame with
+// GATEWAY_RESPONSE_FLAG_STREAM in the header's flags and payloadSize
+// sizeof(GatewayResponse) + sizeof(GatewayReportStream): the response, then
+// its participant and stream number (0 on a gateway without a store). Every
+// other session gets exactly the frames it got before.
+//
+// Drop copy. A drop-copy credential (ParticipantAuth) logs in like any
+// other; its session hears every report of the participants it covers, tagged,
+// can resume each, and each order it sends is refused with an Error.
+constexpr uint32_t GATEWAY_RESPONSE_FLAG_STREAM = 1u << 0;
+
+#pragma pack(push, 1)
+struct GatewayReportStream {
+    uint64_t participant{0};
+    uint64_t streamSeq{0};
+};
+
+struct GatewayStreamReportV2 {
+    GatewayResponseHeader header{};
+    GatewayResponse       response{};
+    GatewayReportStream   stream{};
+};
+#pragma pack(pop)
+
 // The text a client sees after "Rejected: " for each reason.
 const char* rejectReasonToString(RejectReason reason);
 
@@ -176,12 +245,12 @@ constexpr ParticipantId gatewayOrderOwner(OrderId gatewayId) {
     return gatewayId >> kClientOrderIdBits;
 }
 
+class ReportStore;
+
 class TcpGateway {
 public:
-    explicit TcpGateway(MatchingEngine& engine)
-        : engine_(engine), listenFd_(-1), evFd_(-1), running_(false) {}
-
-    ~TcpGateway() { stop(); }
+    explicit TcpGateway(MatchingEngine& engine);
+    ~TcpGateway();
 
     TcpGateway(const TcpGateway&) = delete;
     TcpGateway& operator=(const TcpGateway&) = delete;
@@ -259,6 +328,21 @@ public:
         return reportsUndelivered_.load(std::memory_order_relaxed);
     }
 
+    // Report streams ("Report streams" above). Back them with the store at
+    // `path`, created if absent; call after enableExecutionReports() and before
+    // start(). False, with `error` saying why, when the file cannot be used.
+    // Without one, reports to an absent session are lost and resume is refused.
+    bool openReportStore(const std::string& path, std::string& error);
+    // Reports in the store (this run's and earlier runs'), its size in bytes,
+    // and whether it has failed: from then on reports are withheld and every
+    // request is refused until a restart.
+    uint64_t reportsStored() const;
+    uint64_t reportStoreBytes() const;
+    bool reportStoreFailed() const;
+    uint64_t resumesServed() const { return resumesServed_.load(std::memory_order_relaxed); }
+    uint64_t reportsReplayed() const { return reportsReplayed_.load(std::memory_order_relaxed); }
+    uint64_t dropCopySessions() const { return dropCopySessions_.load(std::memory_order_relaxed); }
+
 private:
     friend struct TcpGatewayFuzzAccess;  // fuzz/fuzz_gateway_engine.cpp drives feedBytes
     friend struct TcpGatewayTestAccess;  // tests/DaySweepWorkerTest.cpp: stepEndWindow_, pumpReports
@@ -283,6 +367,13 @@ private:
         // With auth off, the participants this session has claimed: its
         // execution reports are theirs.
         std::vector<ParticipantId> claimed;
+        // Reports go out tagged with their stream (a resume was acknowledged,
+        // or a drop copy logged in).
+        bool tagged{false};
+        // Participants whose stream this session is catching up on: their
+        // live reports wait in the store until `next` passes its end.
+        struct Replay { ParticipantId participant; uint64_t next; };
+        std::vector<Replay> replays;
     };
 
     // One event a worker produced, or the end of one request (StepEnd).
@@ -341,6 +432,11 @@ private:
     void deliverTrade(const Trade& t, OrderId own, Side side);
     void deliverUpdate(const OrderUpdate& u);
     void sendToParticipant(ParticipantId p, const GatewayResponse& resp);
+    // Store, sync, then send the reports this pass released.
+    void releaseReports();
+    void sendReport(ParticipantId p, const GatewayResponse& resp, uint64_t streamSeq);
+    // Event thread, each pass: feed catching-up sessions from the store.
+    void pumpReplays();
     bool serves(const ClientState& state, ParticipantId p) const;
     void reapOverflowed();
 
@@ -348,10 +444,11 @@ private:
     // a connection sends at most a handful of logins, so they sit side by side
     // rather than in a variant.
     struct DecodedFrame {
-        enum class Kind { Order, Login };
-        Kind                kind{Kind::Order};
-        OrderRequest        order{};
-        GatewayLoginRequest login{};
+        enum class Kind { Order, Login, Resume };
+        Kind                 kind{Kind::Order};
+        OrderRequest         order{};
+        GatewayLoginRequest  login{};
+        GatewayResumeRequest resume{};
     };
 
     void eventLoop();
@@ -366,9 +463,12 @@ private:
     // client itself: feedBytes still holds a reference into clients_ for this
     // fd, so the caller does the removal once it is done with `state`.
     bool handleLogin(int fd, ClientState& state, const GatewayLoginRequest& login);
+    void handleResume(int fd, ClientState& state, const GatewayResumeRequest& resume);
     void removeClient(int fd);
-    // `unsolicited`: an execution report, sent with clientRequestId 0.
-    bool sendResponse(int fd, const GatewayResponse& resp, bool unsolicited = false);
+    // `unsolicited`: an execution report, sent with clientRequestId 0;
+    // `stream`: and tagged with its stream (GATEWAY_RESPONSE_FLAG_STREAM).
+    bool sendResponse(int fd, const GatewayResponse& resp, bool unsolicited = false,
+                      const GatewayReportStream* stream = nullptr);
     bool decodeFrame(ClientState& state, uint32_t msgLen, DecodedFrame& out,
                      GatewayResponse& errorResp);
     bool isIPAllowed(uint32_t ip) const;
@@ -406,6 +506,14 @@ private:
     // never reaps it and the queue is the only thing that bounds its memory.
     // ponytail: fixed byte cap, no per-client tuning until a deployment needs it.
     static constexpr size_t kMaxWriteBufBytes = 1u << 20;  // 1 MiB
+    // A replay tops a session's output up to half the cap, so the live reports
+    // of its other participants still fit, and reads at most this many reports
+    // per session per pass, so one long backlog cannot hold the event thread.
+    static constexpr size_t kReplayHighWater = kMaxWriteBufBytes / 2;
+    static constexpr size_t kReplayPerPass = 4096;
+    // Reports stored and synced at once, at most; a pass that releases more
+    // syncs again.
+    static constexpr size_t kMaxReleasedPerSync = 4096;
 
     std::function<void()> tick_;
 
@@ -422,6 +530,14 @@ private:
     std::atomic<uint64_t> reportsUndelivered_{0};
     std::atomic<uint64_t> snapshotsQueued_{0};
     std::atomic<uint64_t> booksAwaitingResync_{0};
+
+    // Report streams (openReportStore); event thread only, counters aside.
+    struct Released { ParticipantId participant; uint64_t seq; GatewayResponse resp; };
+    std::unique_ptr<ReportStore> store_;
+    std::vector<Released> released_;     // this pass's reports, stored before they are sent
+    std::atomic<uint64_t> resumesServed_{0};
+    std::atomic<uint64_t> reportsReplayed_{0};
+    std::atomic<uint64_t> dropCopySessions_{0};
     // Test seam, set only through TcpGatewayTestAccess before the workers
     // start: runs on the worker between a step end's journal sync and its
     // push, the window a write from another thread could fall into. Unset, it

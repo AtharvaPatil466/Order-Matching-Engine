@@ -1822,6 +1822,22 @@ enable_assertions(GatewayExecutionReportTest)
 add_test(NAME GatewayExecutionReportTest COMMAND GatewayExecutionReportTest)
 set_tests_properties(GatewayExecutionReportTest PROPERTIES TIMEOUT 120 LABELS "project;integration;recovery")
 
+# Lane dropcopy: a participant that reconnects, restarts or was reaped for not
+# reading resumes its report stream and gets what it missed, once, in order; a
+# drop copy hears the participants it covers and sends no order.
+add_executable(GatewayReportReplayTest GatewayReportReplayTest.cpp)
+target_link_libraries(GatewayReportReplayTest PRIVATE OrderMatcher)
+enable_assertions(GatewayReportReplayTest)
+add_test(NAME GatewayReportReplayTest COMMAND GatewayReportReplayTest)
+set_tests_properties(GatewayReportReplayTest PROPERTIES TIMEOUT 180 LABELS "project;integration;recovery")
+
+# The report store's file: numbering across reopen, torn tail cut, damage refused.
+add_executable(ReportStoreTest ReportStoreTest.cpp)
+target_link_libraries(ReportStoreTest PRIVATE OrderMatcher)
+enable_assertions(ReportStoreTest)
+add_test(NAME ReportStoreTest COMMAND ReportStoreTest)
+set_tests_properties(ReportStoreTest PROPERTIES TIMEOUT 60 LABELS "project;recovery")
+
 # Market-data round: a feed behind the gateway's durable report path hears
 # trading-state changes, and events the report queue drops are repaired by a
 # snapshot delivered in order, built only at a durable step end.

@@ -11,6 +11,7 @@
 #include "GatewayStreamClient.h"
 #include "MatchingEngine.h"
 #include "ParticipantAuth.h"
+#include "ReportStore.h"
 #include "TempPath.h"
 
 #include <cstdio>
@@ -21,6 +22,9 @@
 #include <string>
 #include <vector>
 
+#include <csignal>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace OrderMatcher;
@@ -323,6 +327,62 @@ void resumeRefusals() {
     std::puts("resumeRefusals passed");
 }
 
+// ── A store that cannot write ───────────────────────────────────────────────
+//
+// RLIMIT_FSIZE in a child, as GatewayExecutionReportTest's `durable` case: the
+// store holds its header and the rest's Accepted, and the fill's records are
+// the write it refuses. Nobody may hear of the fill (a client would hold a
+// number no restart can send again), and the port takes nothing more.
+
+enum Code : int { kOk = 0, kSetup = 90, kNotFailed, kMakerTold, kTakerTold, kNotRefused };
+
+int storeFullChild(const std::string& store) {
+    std::signal(SIGXFSZ, SIG_IGN);
+    Venue v(store);
+    const rlim_t cap = ReportStore::kHeaderBytes + ReportStore::kRecordBytes +
+                       ReportStore::kRecordBytes / 2;
+    const struct rlimit rl{cap, cap};
+    if (setrlimit(RLIMIT_FSIZE, &rl) != 0) return kSetup;
+    Session maker(v.port(), "maker", "m-secret");
+    Session taker(v.port(), "taker", "t-secret");
+    if (maker.resume(kMaker, 0).r.type != kAck) return kSetup;
+    if (maker.request(limit(kMaker, 1, Side::Sell, 100, 10)).r.type != kAck) return kSetup;
+    if (!maker.await(streamSeq(kMaker, 1))) return kSetup;
+    if (taker.request(limit(kTaker, 1, Side::Buy, 100, 4)).r.type != kAck) return kSetup;
+    for (int i = 0; i < 2000 && !v.gateway.reportStoreFailed(); ++i) usleep(5 * 1000);
+    if (!v.gateway.reportStoreFailed()) return kNotFailed;
+    maker.c.setRecvTimeout(1);
+    taker.c.setRecvTimeout(1);
+    if (maker.await([](const Frame& f) { return f.r.type == kTrade; })) return kMakerTold;
+    if (taker.await([](const Frame& f) { return f.r.type == kTrade; })) return kTakerTold;
+    taker.c.setRecvTimeout(5);
+    const Frame next = taker.request(limit(kTaker, 2, Side::Buy, 90, 1));
+    if (next.r.type != kError || !std::strstr(next.r.errorMessage, "report store failed"))
+        return kNotRefused;
+    return kOk;
+}
+
+void fullStoreWithholdsAndRefuses() {
+    const std::string store = freshStore("replay_full.reports");
+    std::fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid == 0) _exit(storeFullChild(store));
+    int status = 0;
+    waitpid(pid, &status, 0);
+    const int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    std::printf("  store write refused: child exit %d\n", rc);
+    CHECK(rc != kMakerTold && rc != kTakerTold, "a fill the store could not hold was sent");
+    CHECK(rc != kNotRefused, "the port took a request after its store failed");
+    CHECK(rc == kOk, "the full-store child failed");
+    // What was stored before the failure is whole, and the next run starts after it.
+    ReportStore after;
+    std::string err;
+    CHECK(after.open(store, err), err.c_str());
+    CHECK(after.last(kMaker) == 1 && after.reportsStored() == 1, "the failed write left a record");
+    std::filesystem::remove(store);
+    std::puts("fullStoreWithholdsAndRefuses passed");
+}
+
 }  // namespace
 
 // An argument names one case, to run it alone.
@@ -333,6 +393,7 @@ int main(int argc, char** argv) {
     if (only.empty() || only == "reaped") reapedSessionCatchesUp();
     if (only.empty() || only == "dropcopy") dropCopySeesCoveredParticipants();
     if (only.empty() || only == "refusals") resumeRefusals();
+    if (only.empty() || only == "storefull") fullStoreWithholdsAndRefuses();
     std::puts("GatewayReportReplayTest passed");
     return 0;
 }

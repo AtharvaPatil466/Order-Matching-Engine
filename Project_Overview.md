@@ -24,6 +24,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 | Participant login and authorisation | Yes; refuses to boot without credentials unless `--no-participant-auth` | `GatewayLoginTest`, `GatewayRequiresCredentialsTest` · `include/ParticipantAuth.h` |
 | Order ids scoped by participant | Yes | `GatewayParticipantIsolationTest` · `src/TcpGateway.cpp` |
 | Execution reports (fills, engine cancels, post-ack rejects, amend outcomes) | Yes, a stop's election included (`Triggered`) | `GatewayExecutionReportTest` · `src/TcpGateway.cpp`, MatchingRules Rule 2.6 |
+| Report streams: resume after a disconnect, a reap or a restart; drop copy | Resume only with `--report-store`; a drop-copy credential works without it, live only | `GatewayReportReplayTest`, `OrderEngineDropCopyTest`, `ReportStoreTest` · `include/ReportStore.h`, `src/TcpGateway.cpp` |
 | Ack only after the order's journal entry is synced | Yes, with `--journal` | `GatewayJournalRestartTest`, `CrashRecoveryE2ETest` · `src/main.cpp` (`SyncPolicy::Immediate`) |
 | Reports and market data only after the entry behind them is synced | Yes | `GatewayExecutionReportTest` (`durable`), `JournalRecordBeforeEventTest` · `src/TcpGateway.cpp` |
 | Journal replay on boot; any refused entry stops the boot | Yes | `EngineReplaysJournalTest`, `ReplayRefusedEntryTest` · `include/JournalBoot.h` |
@@ -101,7 +102,8 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 - **What an Ack means.** The order port answers after the worker has run the request and its journal entry has synced. An Ack says the request is durable, **not that the book accepted it**: a reject decided while matching (post-only, FOK, a cancel of an unknown id) still answers Ack, and the outcome follows as an execution report.
 - **Execution reports.** A `TradeNotification` goes to both sides of every fill; an `OrderUpdateNotification` goes to the owner for every status change, including the engine's own cancels (IOC/FOK/Market remainders, expiry, kill, session end, STP), a post-ack reject, and the outcome of each cancel, modify and replace. They leave only once the journal entry behind them is durable, and never if the journal refused it. <!-- claim:gw-exec-reports --> A session that stops reading is disconnected at 1 MiB of queued output.
 - **Stop elections and replaces.** A stop's election is reported once, as `Triggered` (status value 7 on the wire; not terminal, not an execution), before any fill it makes. A replace is restated before the sweep its new price causes, so its own fills carry the new leaves. (`GatewayExecutionReportTest`, case `elections`)
-- **What is still not delivered:** reports to a participant with no live session are dropped and counted, with no replay on reconnect and no drop copy. The library's synchronous `TcpGateway` mode sends no reports.
+- **Report streams** (`--report-store`). Each participant's reports are numbered from 1 with no gaps and written and synced to the store before they leave for any socket. A session that logs in and resumes after N is sent N+1 onward, once and in order, then its live reports, whether it disconnected, was reaped for not reading, or the engine restarted in between (kill -9 included). <!-- claim:gw-report-resume --> A drop-copy credential (`user:secret:ids:drop-copy`, or `*` for every participant) hears every report of the participants it covers, tagged with participant and number, can resume each, and has each order it sends refused. <!-- claim:gw-drop-copy --> A client that never resumes gets the frames it always got. Resume needs participant auth.
+- **What is still not delivered:** without `--report-store`, a report to a participant with no live session is dropped and counted. With it, a report the queue dropped under load never reaches the store, and its participant sees no gap; a report released but not yet stored when the process dies (at most one pass of the event loop) is lost, because replay produces no reports. The library's synchronous `TcpGateway` mode sends no reports.
 
 ---
 
@@ -120,6 +122,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
   - **Not covered by that test:** the async checkpoint cut, GTD/DAY expiry and the dwell clock (they need the expiry clock).
   - The plain journal does not record the dwell start, so a restart without a checkpoint restarts the dwell.
 - **Graceful stop.** SIGTERM drains the queues and checkpoints every resting order, DAY orders included, in every trading state.
+- **Report store** (`--report-store`, lane dropcopy). A file of its own: fixed CRC-checked records, a torn tail cut at boot, a damaged record with whole records after it refusing the boot. Each pass of the order port's event loop that releases reports writes them in one `pwrite` and syncs once, before any of them is sent, so a lockstep client waits for two syncs per order (the journal's and the store's) and requests that arrive together share the store's. A store that cannot write or sync withholds every report and refuses every request until a restart. Its index (4 bytes a report) is in memory and rebuilt by reading the file at boot. Measured costs are in `docs/Runbook.md` §8, "Report streams".
 
 ---
 
@@ -222,7 +225,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 8. `DecreaseAndCancel`'s update to the resting order carries that order's own status.
 
 **Execution reports and ids (lanes c and j)**
-1. A report with no live session is dropped and counted; no drop copy or replay on reconnect.
+1. A report with no live session is dropped and counted unless `--report-store` is set; then it waits in the store for the participant's resume (lane dropcopy, below).
 2. With auth off, a session receives reports for every participant it has claimed, from the claim onward.
 3. Reports are always on, unsolicited, with `clientRequestId` 0; lockstep clients must skip them.
 4. `Accepted` updates are sent too; on the async path an Ack means "ran and journaled", not "booked".
@@ -230,6 +233,18 @@ Each lane of this round chose a rule where the review did not settle one. They a
 6. The library's synchronous `TcpGateway` sends no reports.
 7. Under a non-Immediate journal, reports force a flush per request.
 8. Cancel, modify and replace must name the participant that entered the order; journals written before scoped ids hold unscoped ids, so after an upgrade those orders cannot be cancelled by id unless their participant is 0.
+
+**Report streams and drop copy (lane dropcopy)**
+1. The report store is opt-in (`--report-store`): the binary boots without one as before, and nothing is replayed then.
+2. Resume needs participant auth; with `--no-participant-auth` a resume frame is refused, since a claimed participant is no reason to hand out its history.
+3. Numbers are per participant, not per session or credential: a session covering several participants resumes each with its own frame (`GATEWAY_FLAG_RESUME`, after the login, not part of it).
+4. Tagging is opted into: a session's reports carry their participant and number (a 16-byte trailer, `GATEWAY_RESPONSE_FLAG_STREAM`) from its first acknowledged resume; a drop copy's always do. `sizeof(GatewayResponse)` is unchanged.
+5. One `pwrite` and one sync per event-loop pass, before the pass's reports are sent, using the journal's barrier (`F_FULLFSYNC` on macOS): a lockstep client pays a second sync per order.
+6. A store that fails withholds every report and refuses every request until a restart, as a halted journal does; trading cannot continue unreported.
+7. Retention: one file per trading session, never trimmed or rotated by the engine; rotating it (engine stopped) restarts every stream at 1, and a client's resume beyond the end is an Error naming the end.
+8. A drop copy without a store hears reports live, numbered 0; its kill-switch message is refused like any order.
+9. A stored record that no longer reads back during a replay disconnects the session rather than skipping the number.
+10. A report dropped on a full queue leaves no mark in its stream (the numbers are given at store time).
 9. An amend outcome is an `OrderUpdateNotification` whose `rejectReason` on a non-Rejected status means "refused"; "no such order" is `Rejected`/`OrderNotFound`.
 10. While the journal is halted the admin book views refuse; the in-process `getSnapshot` still serves memory.
 
@@ -299,7 +314,7 @@ Open on this commit.
 - Pro-rata and market-maker roles cannot be enabled in the binary.
 
 **Order entry**
-- No drop copy or replay on reconnect; reports to an absent session are lost.
+- Without `--report-store` reports to an absent session are lost. With it: a report dropped on a full queue leaves no mark in its participant's stream; reports released but not yet stored when the process dies are lost, and the journal cannot regenerate them (replay emits no events); a lockstep client waits for two syncs per order.
 - Admin reads of a book (`/book`, `/audit`, `/auction`, `/otr`) take that book's lock and wait behind its worker. While the worker is saturated a read is slowed by orders of magnitude, though not starved (seen once in a local flood on Linux, not recorded as a measurement).
 - Refusal and "no such order" updates from the engine carry sequence id 0.
 - An early return in `main` after `startAsync` destroys the gateway before the workers stop (error paths only).

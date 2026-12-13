@@ -210,6 +210,7 @@ grep -F "Order Gateway listening on 127.0.0.1:9001" /var/lib/orderengine/engine.
 | `--itch-snapshot-port P` | `OB_ITCH_SNAPSHOT_PORT` | 0 | SoupBinTCP book snapshots for late joiners; 0 runs none. Also `itch_snapshot_port` |
 | `--itch-snapshot-bind ADDR` | `OB_ITCH_SNAPSHOT_BIND` | 127.0.0.1 | Snapshot listen address (IPv4). Also `itch_snapshot_bind` |
 | `--itch-heartbeat-ms MS` | `OB_ITCH_HEARTBEAT_MS` | 1000 | Heartbeat after this long with nothing sent, 0 to 60000; 0 sends none. Also `itch_heartbeat_ms` |
+| `--report-store PATH` | `OB_REPORT_STORE` | off | Every execution report, numbered per participant, so a session that comes back (after a disconnect or a restart) resumes from it, and drop copies (§8, "Report streams"). Also `report_store` |
 | `--role ROLE` | `OB_NODE_ROLE` | — | Removed with replication; any value refuses to boot (§10) |
 | `--help` | — | — | Print the flags and exit |
 
@@ -281,7 +282,7 @@ for your replay time.
 |---|---|---|
 | `GET /health` | none | `{"status":"ok"}` |
 | `GET /readyz` | none | 200 `{"status":"ready"}`, or 503 before the engine is ready |
-| `GET /metrics` | token | JSON: `submitted`, `processed`, `rateLimited`, `backpressureRejected`, `queueDropped`, `pendingOrders`, the order port's `gatewayReportsDropped`, `gatewaySnapshotsQueued`, `gatewayBooksAwaitingResync`, with `--itch-dest` the ITCH feed's counters (§8), and `e2eLatency` percentiles in ns |
+| `GET /metrics` | token | JSON: `submitted`, `processed`, `rateLimited`, `backpressureRejected`, `queueDropped`, `pendingOrders`, the order port's `gatewayReportsDropped`, `gatewaySnapshotsQueued`, `gatewayBooksAwaitingResync`, the report streams' counters (§8, "Report streams"), with `--itch-dest` the ITCH feed's counters (§8), and `e2eLatency` percentiles in ns |
 | `GET /prometheus` | token | Text exposition of the metrics registry, then every counter `/metrics` lists by name (the order port's and the ITCH feed's), untyped, under the same name |
 | `GET /book?symbolId=N` | token | 10 levels per side and the last trade; 503 `journal_halted` while the journal is halted (§7) |
 | `GET /auction?symbolId=N` | token | Trading state and indicative auction price, paired and imbalance quantity; 503 while halted |
@@ -572,8 +573,10 @@ Execution reports follow unasked (V2, `clientRequestId` 0): a
 outcome of each cancel, modify and replace (MatchingRules Rule 2.6). They leave
 only after the journal entry behind them is synced. A stop's election is
 reported once, as `Triggered` (status value 7), before any fill it makes. A report for a participant with no live session is
-dropped and counted (`gateway_reports_undelivered_total`); a session that stops
-reading is disconnected at 1 MiB of queued output. Order ids are scoped by
+counted (`gateway_reports_undelivered_total`) and, without `--report-store`,
+lost; a session that stops reading is disconnected at 1 MiB of queued output.
+With `--report-store` both get what they missed when they resume ("Report
+streams", below). Order ids are scoped by
 participant: a cancel, modify or replace names the participant that entered
 the order.
 
@@ -584,6 +587,7 @@ the order.
 | `--gateway-allow-plaintext` | `OB_GATEWAY_ALLOW_PLAINTEXT=1` | Let the port listen off loopback with no TLS, on purpose |
 | `--participant-credentials FILE` | `OB_PARTICIPANT_CREDENTIALS` | Credentials, one per line as `user:secret:id[,id...]` |
 | `--no-participant-auth` | `OB_NO_PARTICIPANT_AUTH=1` | Accept every claimed participant id, on purpose |
+| `--report-store PATH` | `OB_REPORT_STORE` | Keep every execution report for resume and drop copy (below); off unless set |
 
 It refuses to start with no credentials and no `--no-participant-auth`, and
 with a credentials file that is unreadable or holds no credentials. A file
@@ -950,6 +954,105 @@ in a burst (then once a second), a connection that has not logged in within
 all of them are closed, so reconnect later. A snapshot is the book as the
 feed published it, never the engine's live book, which can be ahead.
 
+### Report streams: resume and drop copy
+
+With `--report-store PATH`, each participant's execution reports form a
+stream numbered 1, 2, 3, ... with no gaps, kept in that file across restarts.
+A report is written there and synced before it leaves for any socket, so a
+client never holds a number a restart cannot send again. The wire side is
+"Report streams" in `include/TcpGateway.h`:
+
+- **Resume.** After its login a session sends one resume frame
+  (`GATEWAY_FLAG_RESUME`) per participant: "the reports after N". The Ack's
+  `sequenceId` is the stream's last number; the reports N+1 to it follow in
+  order, paced so the backlog never fills the session's 1 MiB of output, then
+  that participant's live reports, never mixed into the replay. From its first
+  resume a session's reports arrive tagged (`GATEWAY_RESPONSE_FLAG_STREAM`:
+  the response, then its participant and number). A client keeps the last
+  number it processed per participant and resumes after it; one that never
+  sends a resume frame gets exactly the frames it always got.
+- **Refusals** (an Error; the connection stays up): before a login, for a
+  participant the credential does not cover, with `--no-participant-auth`
+  (a claimed participant is no reason to hand out its history), without
+  `--report-store`, and for a point beyond the stream's end. The message names
+  the end; after a store reset (below) streams start again at 1 and the client
+  resumes from 0.
+- **Drop copy.** A credential line with a fourth field `drop-copy` is a drop
+  copy: `audit:secret:100,101:drop-copy` covers participants 100 and 101,
+  `surveillance:secret:*:drop-copy` every participant. Its session hears every
+  report of those participants, tagged, resumes each like any session, and
+  each order it sends (the kill switch included) is refused with an Error. A
+  drop copy acts for nobody, so it needs no position limit. Without a store it
+  still hears them live, numbered 0.
+
+**Where it lives.** A path of its own on the journal's local disk (§2); the
+same path as the journal refuses to boot, as does a directory the engine cannot
+write. A new store's directory is synced when the file is created.
+
+**How big.** A 64-byte header, then one fixed record per report (200 bytes in
+the builds measured: the header names the size, `record=`). A fill makes one
+report per side; an order makes one more for each status change (accepted,
+filled, cancelled). Budget 200 MB per million reports, and 4 bytes of memory
+per report for its index, rebuilt by reading the whole file at boot.
+
+**What it costs.** One write and one sync (`fdatasync`, `F_FULLFSYNC` on macOS)
+per pass of the order port's event loop that released reports, on that loop's
+thread, after the pass's answers and before its reports. A client sending one
+request at a time therefore waits for two syncs per order, the journal's and
+the store's; requests that arrive together share the store's.
+`benchmarks/ReportStoreBenchmark` measures both on your disk.
+
+**Retention.** One file per trading session; the engine never trims or rotates
+it. Rotate between sessions with the engine stopped: move the file to your
+archive and start again, and an empty store is created. Keep archives as long
+as your records policy requires: each holds every report the port sent.
+
+<!-- runbook-smoke: skip — the rotation is shown, not run: the smoke run keeps one engine -->
+```text
+kill -TERM "$(cat /var/lib/orderengine/engine.pid)"     # wait for "Shutdown complete."
+mv /var/lib/orderengine/reports.store /archive/reports-$(date -u +%F).store
+# start as before, with --report-store /var/lib/orderengine/reports.store
+```
+
+**Watching it.** `/metrics` carries `gatewayReportsStored` (every report in
+the store), `gatewayReportStoreBytes`, `gatewayReportStoreFailed` (1: the store
+stopped taking reports), `gatewayResumesServed`, `gatewayReportsReplayed` and
+`gatewayDropCopySessions` (connected now). The boot log names the store and
+how many reports it holds.
+
+```bash
+stdbuf -oL OrderEngine --threads 2 --symbols 2 --port 8080 \
+    --journal /var/lib/orderengine/journal.wal --config /etc/orderengine/engine.conf \
+    --report-store /var/lib/orderengine/reports.store \
+    > /var/lib/orderengine/engine.log 2>&1 &
+echo $! > /var/lib/orderengine/engine.pid
+curl -sf --retry 50 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/readyz
+grep -F "[Gateway] Report store /var/lib/orderengine/reports.store" /var/lib/orderengine/engine.log
+curl -sf -H "Authorization: Bearer $OB_ADMIN_TOKEN" http://127.0.0.1:8080/metrics \
+    | grep -F '"gatewayReportStoreFailed":0'
+kill -TERM "$(cat /var/lib/orderengine/engine.pid)"
+while kill -0 "$(cat /var/lib/orderengine/engine.pid)" 2>/dev/null; do sleep 0.2; done
+```
+
+**When the disk fills.** A write or sync the store cannot make is cut back to
+its last whole record and logged as `report_store_failed`;
+`gatewayReportStoreFailed` turns 1. From then on every report is withheld (a
+client never sees one the store does not hold) and every request on the order
+port is refused with "report store failed; restart required", as a halted
+journal refuses them. Free space, stop the engine and start it: the store
+reopens, a torn tail from a crash is cut (`report_store_torn_tail`) and
+numbering carries on from the last stored report. The reports withheld in
+between are lost; the book and the journal are not affected.
+
+**What it does not hold.** A report the order port's queue dropped under load
+(`gatewayReportsDropped`) never reaches the store: its participant gets
+nothing for it and sees no gap, because numbers are given as reports are
+stored. A report released but not yet stored when the process dies (at most
+what one pass of the event loop releases) is lost as well: a restart replays
+the journal into the books and replay produces no reports. A store with a
+damaged record that has whole records after it refuses to boot, naming the
+record; so does a store written by a build with another report layout.
+
 ---
 
 ## 9. Incident quick reference
@@ -966,6 +1069,8 @@ feed published it, never the engine's live book, which can be ahead.
 | A client keeps trading after a kill message | Nothing is wrong | The kill is a one-shot cancel, not a halt (§8) |
 | An ITCH subscriber stays behind a gap | Its retransmission requests, `itchRequestsThrottled` | No `--itch-retransmit-port` or `--itch-request-port` means no recovery; a UDP request for a range not held gets no answer; an End of Session (`Z`) answer means the rest of the range is gone, and the books wait for their resync markers (§8, "ITCH market-data feed") |
 | `[ITCH] HALTED:` on stderr, `itchHalted` 1 on `/metrics` | The `--itch-seq-file` directory | Fix it and restart; the feed sends nothing until then (§8) |
+| Every request answered "report store failed; restart required", `gatewayReportStoreFailed` 1 | `report_store_failed` in the log, the `--report-store` disk | Free space and restart; reports withheld meanwhile are lost (§8, "Report streams") |
+| A client's resume answered "beyond the end of participant N's stream" | Whether the store was rotated or replaced | Streams restart at 1 after a rotation: the client resumes from 0 (§8) |
 
 Trading behaviour (STP, the circuit breaker, auctions, order types) is in
 [MatchingRules.md](./MatchingRules.md).

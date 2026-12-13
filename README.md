@@ -278,6 +278,20 @@ it out, so order-entry throughput is bounded by your disk's fsync latency.
 Measure it on the hardware you deploy to; this repository's published
 throughput figures do not apply to this configuration.
 
+### Missed reports and drop copy
+
+With `--report-store PATH` (`OB_REPORT_STORE`), every execution report is
+numbered per participant from 1 and written and synced to that file before it
+is sent. A client that reconnects, was disconnected for not reading, or meets a
+restarted engine logs in and sends a resume frame (`GATEWAY_FLAG_RESUME`) per
+participant naming the last number it holds; it gets every report after it, in
+order, then its live reports. A credential line ending in `:drop-copy`
+(`audit:secret:100,101:drop-copy`, or `*` for every participant) hears every
+report of those participants and may send no order. Clients that never resume
+see no change. Each event-loop pass that sends reports costs one more sync, so a
+client sending one order at a time waits for two per order. Wire format,
+retention and disk-full handling: `docs/Runbook.md` §8, "Report streams".
+
 ### Order Entry Authentication
 
 `OrderEngine` refuses to start unless participant credentials are configured

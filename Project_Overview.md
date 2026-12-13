@@ -42,6 +42,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 | GTD / DAY expiry | Yes: a sweep every second plus a maker-side check; DAY needs a schedule or an expiry | `EngineExpiresGtdTest`, `GatewayExpiresGtdTest`, `AdmissionTifTest` · MatchingRules §8 |
 | Shared-memory L2 feed `/orderbook_md` | Yes, published from the order port's event thread after durability; every entry names its symbol, and a book is republished from the gateway's snapshot after a dropped report <!-- claim:md-shm-resync --> | `MarketDataGapTest`, `GatewayMarketDataThreadTest`, `GatewayFeedResyncTest` · `include/MarketDataPublisher.h` |
 | Admin HTTP port | Yes, loopback by default, bearer token required | `AdminAuthTest`, `AdminBindsLoopbackTest` · `src/AdminServer.cpp` |
+| Order entry over TLS | Through a stunnel sidecar, not the engine: the order port binds 127.0.0.1 and refuses any other address unless `--gateway-allow-plaintext`; `deploy/tls` terminates TLS 1.2+ in front of it, `docker-compose.yml` runs it | `GatewayRefusesPlaintextTest`, `GatewayTlsSidecarTest` · `include/ConfigValidator.h`, `deploy/tls/stunnel.conf` |
 | Webhook alerts | Plain HTTP only; `CapacityMonitor` can fire, the graduated switch cannot be engaged | `AlertDispatcherTest` · `src/main.cpp` |
 | Pro-rata matching, LMM/DMM roles | Library | `ProRataLevelTest`, `LmmDmmTest` · `src/OrderBook.cpp` |
 | OCO links | Library: no gateway message or admin route registers one | `OcoScopeTest` · `include/ContingencyManager.h` |
@@ -95,6 +96,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 `OrderEngine` is the only order-entry server, and `TcpGateway`'s native binary protocol is its only protocol. <!-- claim:gw-proto-compat -->
 
 - **Authentication.** Credentials come from their own file (`user:secret:id[,id...]`); a malformed line fails the whole load. <!-- claim:gw-credentials-malformed --> The binary refuses to start without credentials unless `--no-participant-auth` is passed. <!-- claim:gw-auth-required --> A session logs in before its first order and may act only for the participants its credential covers, the kill switch included. <!-- claim:gw-login -->
+- **Transport.** The engine speaks no TLS, so no login or order leaves the host in plaintext unless the operator says so: the order port binds 127.0.0.1, and any other address refuses to boot without `--gateway-allow-plaintext`. TLS terminates in stunnel with `deploy/tls/stunnel.conf` in front of that port: a client logs in, trades and gets its execution reports through it, a plaintext connection to the TLS port gets no answer, and the engine's own port refuses a connection on the host's other addresses. <!-- claim:tls-sidecar-e2e --> The shipped config accepts TLS 1.2 and up (1.3 when offered) with forward-secret AEAD suites only, and uncommenting its two mTLS lines refuses a client without a certificate. <!-- claim:tls-sidecar-config --> Native TLS in the engine and encrypting the UDP market data are choices not made (§9, lane tls).
 - **Order ids** are the client's own, scoped by participant: the book holds `(participant << 54) | id`. Two firms may use the same id; neither can see or touch the other's order; a participant id of 1024 or more is refused on every request type, which closes the old "kill-all" sentinel. <!-- claim:gw-ids-per-participant -->
 - **What an Ack means.** The order port answers after the worker has run the request and its journal entry has synced. An Ack says the request is durable, **not that the book accepted it**: a reject decided while matching (post-only, FOK, a cancel of an unknown id) still answers Ack, and the outcome follows as an execution report.
 - **Execution reports.** A `TradeNotification` goes to both sides of every fill; an `OrderUpdateNotification` goes to the owner for every status change, including the engine's own cancels (IOC/FOK/Market remainders, expiry, kill, session end, STP), a post-ack reject, and the outcome of each cancel, modify and replace. They leave only once the journal entry behind them is durable, and never if the journal refused it. <!-- claim:gw-exec-reports --> A session that stops reading is disconnected at 1 MiB of queued output.
@@ -182,7 +184,7 @@ What that leaves:
 - **Config keys that are not applied are refused**, not ignored: `instrument.<s>.tick_size`, `lot_size` and `participant.<id>.otr_limit`. Every book has a fixed 0.0001 tick and at most 200,000 ticks of band; per-instrument tick size is not supported.
 - **Admin HTTP** (`--port`, default 8080): binds 127.0.0.1 unless `--admin-bind` <!-- claim:admin-loopback -->; every endpoint except `/health` and `/readyz` needs the bearer token <!-- claim:admin-auth -->; the port opens after replay. Endpoints: `/health`, `/readyz`, `/metrics`, `/prometheus`, `/book`, `/auction`, `/audit`, `/otr` (symbol 0 only), `/journal/head`, `/version`, and the test-only `/chaos/order` (off unless armed). `/fees`, `/risk` and `/cat` were deleted.
 - **SIGHUP** re-reads the config; only the rate limit takes effect.
-- **Docker.** The image loads `config/engine.conf.example` and journals to a volume; `docker compose up` was checked once by hand. No CI step runs compose.
+- **Docker.** The image loads `config/engine.conf.example` and journals to a volume; `docker compose up` was checked once by hand. No CI step runs compose. Compose publishes order entry only as TLS on 9443, through its `tls-sidecar` service in the engine's network namespace; that was checked by hand too (a login over TLS 1.3 from another container acked, the engine's 9001 refused on the container's own address).
 - **Runbook.** `docs/Runbook.md`. A CI job, `runbook-smoke`, runs its bash blocks; it passed on the pull request at `88b8e32`.
 
 ---
@@ -274,6 +276,15 @@ Each lane of this round chose a rule where the review did not settle one. They a
 4. `check.sh` pins the TLC jar's hash.
 5. `MatchingEngineDeep` uses one price; price priority across levels stays with `MatchingEngine.cfg`.
 
+**Lane tls**
+1. TLS terminates in a stunnel sidecar (`deploy/tls`) in front of a loopback order port; the engine links no TLS library. Native TLS would put OpenSSL's code and its CVE cadence inside the matching process for one port a sidecar already covers; the cost is a second process and a measured round-trip increase.
+2. The order port's default bind is `127.0.0.1` (it was `0.0.0.0`), the library's `TcpGateway` default too, and an address off loopback refuses to boot unless `--gateway-allow-plaintext`. The rule holds with `--no-participant-auth`, since orders still cross.
+3. The opt-out is a flag or `OB_GATEWAY_ALLOW_PLAINTEXT=1`, with no config key, like every other waiver: a config file travels into tickets, and a waiver should show on the command line.
+4. The admin port is not refused off loopback: it already binds loopback by default, and the Docker image widens it for probes. Its bearer token still crosses the network in plaintext wherever it is widened (§10).
+5. The SoupBinTCP retransmission and snapshot ports are not refused off loopback: they serve public market data and check no password. The UDP feed and re-request server are not encrypted, by choice: what they carry is what every subscriber of a multicast feed receives.
+6. Client certificates are off by default and a two-line switch; a certificate is not tied to a participant credential (the `user:secret` login still decides who a session may act for), and no revocation list is configured.
+7. In compose the sidecar shares the engine container's network namespace, so the engine stays on loopback even there; the cost is that an engine container restarted outside compose needs the sidecar restarted.
+
 ---
 
 ## 10. Known gaps
@@ -311,6 +322,15 @@ Open on this commit.
 - `/orderbook_md` republishes a book only after the gateway dropped one of its reports: a reader lapped by the ring has no snapshot to ask for, and a republished snapshot carries no last trade.
 - The scheduled-transition case of `OrderEngineItchFeedTest` skips on a UTC weekend and in 00:00–00:05 (the binary has no clock seam); on this branch it has only been seen skipped.
 - A halted feed (sequence file not writable) is not covered by a binary-level test: its `[ITCH] HALTED` line and `itchHalted` gauge are read from code.
+
+**Transport security (lane tls)**
+- The admin port's bearer token is plain HTTP. It binds loopback by default, but the Docker image sets `OB_ADMIN_BIND=0.0.0.0` and compose publishes 8080, so in the shipped compose the token crosses the network unencrypted. Nothing in the repo puts TLS in front of it.
+- Between the sidecar and the engine the order flow is plaintext on the host's loopback: anyone who can read the host's loopback traffic (root, or a process in the container's namespace) can read logins and orders.
+- The SoupBinTCP ports take a binding off loopback without an opt-out (public data, no password checked); a client that fills the login's password field anyway sends it in the clear.
+- With mTLS on, no certificate revocation is configured, and a certificate is not bound to the participant it belongs to.
+- The sidecar runs as root in its container; the key is readable by it, not by a dedicated user.
+- `GatewayTlsSidecarTest` runs only where stunnel is installed: CI's io_uring lane, not macOS or the sanitizer lanes. Compose's sidecar is not run in CI.
+- TLS 1.0 and 1.1 are refused by the config's `sslVersionMin` and also by Ubuntu 24.04's OpenSSL defaults, so the test of that half would pass without the config line; the cipher half is the config's alone.
 
 **Configuration and deployment**
 - Per-instrument tick and lot sizes are not supported (fixed 0.0001 tick).

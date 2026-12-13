@@ -610,6 +610,154 @@ level; the reader is right again from there. A subscriber that falls a lap
 behind the ring (`[GAP]` in `MdSubscriber`) gets no snapshot on demand: it has
 nothing to resync from until the next such snapshot or a restart.
 
+### TLS on the order port
+
+`OrderEngine` speaks no TLS. Its order port listens on `127.0.0.1` and refuses
+to boot on any other address unless `--gateway-allow-plaintext` (§3), so a
+client off the host reaches it through a TLS sidecar on the same host:
+stunnel with [`deploy/tls/stunnel.conf`](../deploy/tls/stunnel.conf). That file
+accepts TLS 1.2 and up (1.3 whenever the client offers it) with forward-secret
+AEAD suites only, listens on 9443 and forwards to `127.0.0.1:9001`.
+`docker-compose.yml` runs it as `tls-sidecar` in the engine's network namespace
+and publishes only 9443 for order entry. `GatewayTlsSidecarTest` runs the file
+end to end. The engine logs every client behind the sidecar as `127.0.0.1`;
+stunnel's log has the real address.
+
+Which ports carry what:
+
+| Port | Carries | TLS |
+|---|---|---|
+| Order entry (`--gateway-port`, 9001) | Logins (user and secret) and orders | Required: loopback behind this sidecar, or `--gateway-allow-plaintext` on purpose |
+| Admin (`--port`, 8080) | The bearer token, the book, risk state | Loopback by default. The Docker image widens it for probes; put an HTTPS proxy or ingress in front before exposing it beyond the host (not this sidecar) |
+| ITCH retransmission and snapshots (SoupBinTCP) | Public market data. The login's password field is not checked, so a client need not send one | None needed; loopback by default |
+| ITCH feed and re-requests (MoldUDP64, UDP) | Public market data, no credentials | Not encrypted, by choice: it is what a venue multicasts to every subscriber |
+
+**Issue a certificate.** Your CA signs `server.csr`; for a trial, a private CA
+does. The certificate must name the host clients dial (here `localhost`). Keep
+the key `600`.
+
+```bash
+mkdir -p /etc/orderengine/tls
+(
+  cd /etc/orderengine/tls
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+      -keyout ca.key -out ca.crt -days 365 -subj "/CN=orderengine-trial-ca"
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+      -keyout server.key -out server.csr -subj "/CN=localhost"
+  printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n' > server.ext
+  openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+      -days 90 -extfile server.ext -out server.crt
+  chmod 600 server.key ca.key
+)
+```
+
+**Run it.** From a checkout of this repository, on the engine's host: the
+shipped file with the certificate directory pointed at the one above. stunnel
+stays in the foreground (`foreground = yes`); run it under your supervisor.
+
+```bash
+sed 's#/etc/stunnel/certs/#/etc/orderengine/tls/#' deploy/tls/stunnel.conf \
+    > /etc/orderengine/tls/stunnel.conf
+stdbuf -oL OrderEngine --threads 2 --symbols 2 --port 8080 \
+    --config /etc/orderengine/engine.conf \
+    --journal /var/lib/orderengine/journal.wal \
+    > /var/lib/orderengine/engine.log 2>&1 &
+echo $! > /var/lib/orderengine/engine.pid
+curl -sf --retry 50 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/readyz
+stunnel4 /etc/orderengine/tls/stunnel.conf > /var/lib/orderengine/stunnel.log 2>&1 &
+echo $! > /var/lib/orderengine/stunnel.pid
+until (exec 3<>/dev/tcp/127.0.0.1/9443) 2>/dev/null; do sleep 0.2; done
+```
+
+**Check it.** A handshake that verifies the certificate and negotiates TLS 1.3;
+TLS 1.1 refused; the engine's port answering on loopback only; the date to
+renew by.
+
+```bash
+openssl s_client -connect 127.0.0.1:9443 -servername localhost -brief \
+    -CAfile /etc/orderengine/tls/ca.crt -verify_return_error \
+    < /dev/null > /var/lib/orderengine/tls-check.txt 2>&1 || true
+grep -F "Protocol version: TLSv1.3" /var/lib/orderengine/tls-check.txt
+grep -F "Verification: OK" /var/lib/orderengine/tls-check.txt
+if openssl s_client -connect 127.0.0.1:9443 -tls1_1 -cipher 'DEFAULT:@SECLEVEL=0' \
+    < /dev/null > /dev/null 2>&1; then echo "TLS 1.1 was accepted"; false; fi
+grep -F "Order Gateway listening on 127.0.0.1:9001" /var/lib/orderengine/engine.log
+openssl x509 -in /etc/orderengine/tls/server.crt -noout -enddate
+```
+
+**Rotate the certificate.** Put the new certificate and key in place of the old
+ones, then `SIGHUP` stunnel: it re-reads its configuration and both files, new
+connections get the new certificate, and sessions already open keep theirs. The
+engine is not touched. Check that the certificate served is the file's:
+
+```bash
+(
+  cd /etc/orderengine/tls
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+      -keyout server.key.new -out server.csr -subj "/CN=localhost"
+  openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+      -days 90 -extfile server.ext -out server.crt.new
+  chmod 600 server.key.new
+  mv server.key.new server.key
+  mv server.crt.new server.crt
+)
+kill -HUP "$(cat /var/lib/orderengine/stunnel.pid)"
+served() {
+  openssl s_client -connect 127.0.0.1:9443 -servername localhost < /dev/null 2>/dev/null \
+      | openssl x509 -noout -fingerprint -sha256
+}
+want=$(openssl x509 -in /etc/orderengine/tls/server.crt -noout -fingerprint -sha256)
+for _ in $(seq 50); do [ "$(served)" = "$want" ] && break; sleep 0.2; done
+[ "$(served)" = "$want" ]
+```
+
+A reload that fails (a key that does not match its certificate, a file it cannot
+read) keeps the old configuration and logs the error in stunnel's log; check it
+after every rotation.
+
+**Require client certificates (mTLS).** Uncomment the two lines at the end of
+`stunnel.conf` (`verifyChain = yes` and `CAfile`), mount or copy the CA that
+signs your participants' certificates as `client-ca.crt`, and `SIGHUP`. A
+client without a certificate that chains to it then fails the handshake and
+never reaches the engine; the `user:secret` login still applies on top.
+Revoking one participant's certificate needs a CRL (`CRLfile`), which the
+shipped file does not set.
+
+<!-- runbook-smoke: skip — GatewayTlsSidecarTest turns this switch on and checks both sides -->
+```bash
+sed -i -e 's/^;verifyChain = yes/verifyChain = yes/' \
+       -e 's#^;CAfile = .*#CAfile = /etc/orderengine/tls/client-ca.crt#' \
+    /etc/orderengine/tls/stunnel.conf
+kill -HUP "$(cat /var/lib/orderengine/stunnel.pid)"
+```
+
+**What a client does.** Any TLS client works: connect to the venue's 9443 with
+TLS 1.2 or later, check the certificate against the venue's CA, then speak the
+order protocol unchanged inside it. For a client written to talk plain TCP,
+stunnel in client mode is enough: [`deploy/tls/stunnel-client.conf`](../deploy/tls/stunnel-client.conf)
+listens on the client's own `127.0.0.1:9001` and carries each connection to the
+venue over TLS, checking its certificate and host name (and presenting the
+client's certificate under mTLS).
+
+**When the sidecar is down.** Nothing reaches the order port from off the host:
+clients get connection refused on 9443, and every session that came through the
+sidecar is closed. The engine keeps running and keeps every resting order (a
+disconnect cancels nothing); restart stunnel and clients log in again. In
+compose, `tls-sidecar` lives in the engine container's network namespace:
+`docker compose restart engine-primary` restarts it too, but an engine
+container restarted any other way (its own restart policy) leaves the sidecar
+outside the new namespace, so `docker compose restart tls-sidecar` after it.
+
+Stop both before the next section:
+
+```bash
+kill "$(cat /var/lib/orderengine/stunnel.pid)"
+PID=$(cat /var/lib/orderengine/engine.pid)
+kill -TERM "$PID"
+while kill -0 "$PID" 2>/dev/null; do sleep 0.2; done
+grep -F "[Engine] Shutdown complete." /var/lib/orderengine/engine.log
+```
+
 ### ITCH market-data feed
 
 Order-level market data, off unless `--itch-dest` is set. The rules the feed
@@ -813,6 +961,7 @@ feed published it, never the engine's live book, which can be ahead.
 | `OrderEngine` probes refused for a long time after a restart | Journal size | Replay runs before the admin port opens; check `JournalReplayCLI --stats` on a copy |
 | `[Journal] HALTED: ... failed`, every request answered `JournalHalted` | Disk space, I/O errors | §7 "Write failures": fix the disk and restart |
 | `[Journal] REFUSING TO APPEND` | The repair line in the message | §7; keep a copy of the file before truncating |
+| Clients cannot connect, or their TLS handshake fails | stunnel's log; `openssl s_client -connect HOST:9443` | §8, "TLS on the order port": the sidecar down, a certificate expired or not naming the host clients dial, or mTLS on without a client certificate |
 | Webhook alerts never arrive | Startup `[Alert]` line | Only `http://` is delivered; check the sidecar |
 | A client keeps trading after a kill message | Nothing is wrong | The kill is a one-shot cancel, not a halt (§8) |
 | An ITCH subscriber stays behind a gap | Its retransmission requests, `itchRequestsThrottled` | No `--itch-retransmit-port` or `--itch-request-port` means no recovery; a UDP request for a range not held gets no answer; an End of Session (`Z`) answer means the rest of the range is gone, and the books wait for their resync markers (§8, "ITCH market-data feed") |
@@ -880,8 +1029,11 @@ copy of `config/engine.conf.example`: bands for symbols 0-3, position limits for
 participants 100 and 101) and `OB_JOURNAL_PATH=/app/journal/engine.wal` on a
 volume. `docker-compose.yml` uses `/app/journal/primary.wal`, mounts
 `OB_ENGINE_CONFIG` (default `config/engine.conf.example`) over the image's
-config, publishes 8080 and 9001, and requires `OB_ADMIN_TOKEN` and
-`OB_PARTICIPANT_CREDENTIALS_FILE`. Every participant id in the credentials file
+config, publishes 8080 and, for order entry, only 9443: its `tls-sidecar`
+service runs `deploy/tls` in the engine's network namespace in front of the
+engine's `127.0.0.1:9001` (§8, "TLS on the order port"). It requires
+`OB_ADMIN_TOKEN`, `OB_PARTICIPANT_CREDENTIALS_FILE` and `OB_TLS_CERT_DIR` (a
+directory with `server.crt` and `server.key`). Every participant id in the credentials file
 needs a position limit in that config, or the engine refuses to start (§3). Its
 `md-subscriber` shares the engine's IPC namespace and reads the `orderbook_md`
 segment the engine creates.
@@ -890,6 +1042,7 @@ segment the engine creates.
 ```bash
 OB_ADMIN_TOKEN=$(openssl rand -hex 32) \
 OB_PARTICIPANT_CREDENTIALS_FILE=/etc/orderengine/participants.cred \
+OB_TLS_CERT_DIR=/etc/orderengine/tls \
     docker compose up -d
 curl -sf http://localhost:8080/health
 ```

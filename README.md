@@ -305,6 +305,11 @@ The order port listens on `--gateway-port` (default 9001; `OB_GATEWAY_PORT`, or
 The engine speaks no TLS, so a bind off loopback refuses to boot unless
 `--gateway-allow-plaintext` (`OB_GATEWAY_ALLOW_PLAINTEXT=1`) accepts that every
 login secret and order crosses the network unencrypted. <!-- claim:tls-plaintext-refused -->
+TLS terminates in a stunnel sidecar in front of the loopback port instead:
+`deploy/tls/stunnel.conf` (TLS 1.2 and up, client certificates a two-line
+switch), which `docker-compose.yml` runs as `tls-sidecar` on 9443, and
+`deploy/tls/stunnel-client.conf` for a client written for plain TCP
+(`docs/Runbook.md` §8, "TLS on the order port").
 
 A malformed line fails the whole load rather than being skipped: a typo that
 silently dropped a firm's credential would surface as that firm being unable to
@@ -418,6 +423,7 @@ The market-data codecs (ITCH, SoupBinTCP, MoldUDP64, retransmission) exist as li
 | Auction uncross price discovery | ✅ Auction state machines implemented (PreOpen, AuctionOpen, AuctionClose, Halted, VolatilityAuction) and cross verified <!-- claim:auction-uncross --> | Volume-maximization algorithm: max-qty uncross implemented |
 | TSan coverage | CI runs the project tests under TSan. 24h+ soak still pending | Clock time |
 | TLS on the admin port | Bearer token on every endpoint but `/health` and `/readyz`; plain HTTP, loopback by default | Design decision: reverse proxy vs mTLS |
+| TLS inside the engine | The order port is loopback-only with TLS in the shipped stunnel sidecar (`deploy/tls`); plaintext off loopback needs `--gateway-allow-plaintext`; ITCH over UDP is public data and stays unencrypted | Design decision: native TLS would link OpenSSL into the engine |
 | Regulatory submission (CAT / MiFID RTS 22) | Event pipeline + journal in place | Broker-dealer / venue registration |
 | Clearing integration (DTCC / OCC / CME) | Trade event surface in place | Clearing membership |
 

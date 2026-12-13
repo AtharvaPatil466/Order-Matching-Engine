@@ -58,6 +58,7 @@ struct Venue {
         engine.addSymbol(kSym);
         auth.addCredential("maker", "m-secret", {kMaker});
         auth.addCredential("taker", "t-secret", {kTaker});
+        auth.addCredential("firm", "f-secret", {kMaker, kTaker});
         auth.addDropCopyCredential("dc-maker", "d-secret", {kMaker});
         auth.addDropCopyCredential("dc-all", "a-secret", {});
         if (withAuth) gateway.setParticipantAuth(&auth);
@@ -175,7 +176,7 @@ void restartKeepsTheStream() {
 }
 
 // A session reaped for not reading gets everything it missed when it comes
-// back, paced: the backlog is over a MiB, the size that got it reaped.
+// back, paced: its backlog is bigger than what got it reaped.
 void reapedSessionCatchesUp() {
     const std::string store = freshStore("replay_reaped.reports");
     Venue v(store);
@@ -183,7 +184,8 @@ void reapedSessionCatchesUp() {
     CHECK(slow.connect(v.port(), /*rcvBuf=*/4096), "connect");
     slow.setRecvTimeout(5);
     Frame f;
-    CHECK(slow.sendLogin("maker", "m-secret", 1) && readFrame(slow.fd(), f) && f.r.type == kAck,
+    // Both sides' reports, so it overflows in fewer fills.
+    CHECK(slow.sendLogin("firm", "f-secret", 1) && readFrame(slow.fd(), f) && f.r.type == kAck,
           "login");
     CHECK(sendFrame(slow.fd(), makeGatewayResume(kMaker, 0, 2)) && readFrame(slow.fd(), f) &&
               f.r.type == kAck,
@@ -195,6 +197,7 @@ void reapedSessionCatchesUp() {
     // taker pipelines them, so a pass runs many and syncs the store once.
     Session taker(v.port(), "taker", "t-secret");
     int fills = 0;
+    size_t takerReports = 0;   // `slow` is sent these too
     const auto burst = [&] {
         constexpr int kBurst = 200;
         for (int i = 0; i < kBurst; ++i)
@@ -203,22 +206,43 @@ void reapedSessionCatchesUp() {
                   "send IOC");
         for (int i = 0; i < kBurst; ++i) CHECK(taker.answer().r.type == kAck, "IOC");
         fills += kBurst;
+        takerReports += taker.reports.size();
         taker.reports.clear();
     };
     while (v.gateway.clientCount() == 2 && fills < 100'000) burst();
     CHECK(v.gateway.clientCount() == 1, "the slow session was never reaped");
     const int beforeReap = fills;
-    for (int i = 0; i < 5; ++i) burst();   // and more while it is away
-    std::printf("  reaped within %d fills; %d in all\n", beforeReap, fills);
+    // What a session that does not read is sent before it is reaped: the
+    // gateway's 1 MiB plus whatever this kernel buffers for the socket.
+    const size_t reapFrames = static_cast<size_t>(beforeReap) + takerReports;
+    // And more while it is away: enough that the maker's backlog alone, sent
+    // to a session that is not reading, would get it reaped unless paced. On
+    // Linux the kernel buffers about 4 MiB more than macOS's, and the cap
+    // keeps the case short; then only the outcome is checked.
+    constexpr int kMaxFills = 8000;
+    for (int i = 0; i < 5 || (static_cast<size_t>(fills) < reapFrames + reapFrames / 4 &&
+                              fills < kMaxFills);
+         ++i)
+        burst();
+    const bool paceTested = static_cast<size_t>(fills) >= reapFrames + reapFrames / 4;
+    std::printf("  reaped after %zu frames (%d fills); %d in all; pacing %s\n", reapFrames,
+                beforeReap, fills, paceTested ? "tested" : "not tested: kernel buffers too big");
     // Every fill is stored once the taker hears of its last one.
     CHECK(taker.await([&](const Frame& f) { return f.r.orderId == static_cast<OrderId>(fills); }),
           "the last fill");
     slow.disconnect();
 
-    Session back(v.port(), "maker", "m-secret");
+    // It resumes and reads nothing for a while: a replay not paced to the
+    // session's output would send the whole backlog and get it reaped.
+    Session back(v.port(), "maker", "m-secret", /*rcvBuf=*/4096);
     const Frame ack = back.resume(kMaker, 1);
     CHECK(ack.r.type == kAck, "resume refused");
     CHECK(ack.r.sequenceId == static_cast<uint64_t>(1 + fills), "the stream lost reports");
+    for (uint64_t seen = ~0ull; seen != v.gateway.reportsReplayed();) {
+        seen = v.gateway.reportsReplayed();
+        usleep(100 * 1000);
+    }
+    CHECK(v.gateway.clientCount() == 2, "the replay got the session reaped");
     uint64_t expect = 2;
     Quantity cum = 0;
     for (Frame g; expect <= ack.r.sequenceId;) {

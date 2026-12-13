@@ -90,8 +90,8 @@ struct Session {
     std::vector<Frame> reports;
     uint64_t nextRequestId{1};
 
-    Session(uint16_t port, const char* user, const char* secret) {
-        CHECK(c.connect(port), "connect");
+    Session(uint16_t port, const char* user, const char* secret, int rcvBuf = 0) {
+        CHECK(c.connect(port, rcvBuf), "connect");
         c.setRecvTimeout(5);
         CHECK(c.sendLogin(user, secret, nextRequestId++), "send login");
         CHECK(answer().r.type == kAck, "login refused");

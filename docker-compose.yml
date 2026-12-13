@@ -8,7 +8,10 @@ services:
     command: ["--threads", "4", "--port", "8080", "--symbols", "4"]
     ports:
       - "8080:8080"    # Admin HTTP
-      - "9001:9001"    # Order entry (TcpGateway)
+      # Order entry, over TLS. The engine's own order port is 127.0.0.1:9001
+      # in this network namespace, in plaintext, and is not published:
+      # tls-sidecar shares the namespace and terminates TLS on 9443.
+      - "9443:9443"
     # The market-data ring is shared memory; md-subscriber joins this namespace.
     ipc: shareable
     volumes:
@@ -33,6 +36,25 @@ services:
       interval: 10s
       timeout: 3s
       retries: 3
+    restart: unless-stopped
+
+  # ── TLS for order entry (deploy/tls) ──
+  # stunnel in the engine's network namespace: TLS on 9443 (published above),
+  # forwarded to the engine's 127.0.0.1:9001. docs/Runbook.md §8 "TLS on the
+  # order port": certificates, rotation (SIGHUP), client certificates, checks.
+  tls-sidecar:
+    build: deploy/tls
+    container_name: orderengine-tls
+    network_mode: "service:engine-primary"
+    volumes:
+      # Fail-closed: no certificate directory, no sidecar. It holds server.crt
+      # and server.key (and client-ca.crt with mTLS on).
+      - ${OB_TLS_CERT_DIR:?set OB_TLS_CERT_DIR — a directory holding server.crt and server.key}:/etc/stunnel/certs:ro
+    depends_on:
+      engine-primary:
+        condition: service_healthy
+        # The namespace is the engine's: a recreated engine takes it away.
+        restart: true
     restart: unless-stopped
 
   # ── Market Data Subscriber ──

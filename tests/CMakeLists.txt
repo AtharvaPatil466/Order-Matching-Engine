@@ -926,6 +926,14 @@ enable_assertions(JournalRecordBeforeEventTest)
 add_test(NAME JournalRecordBeforeEventTest COMMAND JournalRecordBeforeEventTest)
 set_tests_properties(JournalRecordBeforeEventTest PROPERTIES TIMEOUT 60 LABELS "project;recovery")
 
+# A new order, a session transition, an uncross and an expiry sweep whose record
+# the disk refuses change nothing: the live book is the replayed book (Rule 2.7).
+add_executable(JournalWriteAheadTest JournalWriteAheadTest.cpp)
+target_link_libraries(JournalWriteAheadTest PRIVATE OrderMatcher)
+enable_assertions(JournalWriteAheadTest)
+add_test(NAME JournalWriteAheadTest COMMAND JournalWriteAheadTest)
+set_tests_properties(JournalWriteAheadTest PROPERTIES TIMEOUT 120 LABELS "project;recovery")
+
 # JRN-11: a refused io_uring_submit halts the journal instead of leaving the
 # writer waiting forever on a chain the kernel never saw, and the refused SQEs
 # never reach the disk. Fault-injection build on Linux with liburing; skips

@@ -206,10 +206,11 @@ void runGatewayKill() {
     assert(rc == kOk && "the gateway acked a kill switch on a halted journal");
 }
 
-// Reads while halted (Rule 2.7). The sync engine applied order 4 before its
-// record failed, so memory holds 4 orders and the disk 3. The admin port's
-// views of the book refuse; getSnapshot, an in-process call whose caller can
-// ask getJournal()->halted(), serves what is in memory.
+// Reads while halted (Rule 2.7). Order 4 is recorded before it is applied, so
+// its refused record left it out of memory too: memory and the disk hold the
+// same 3 orders. The admin port's views of the book still refuse while halted
+// (Rule 2.7 says why); getSnapshot, an in-process call whose caller can ask
+// getJournal()->halted(), serves what is in memory.
 void runReadsWhileHalted() {
     const std::string path = uniqueTempPath("halt_freeze_reads.wal");
     std::filesystem::remove(path);
@@ -218,7 +219,7 @@ void runReadsWhileHalted() {
         MatchingEngine e;
         e.enableJournal(path, Journal::SyncPolicy::Immediate);
         if (const int r = restThenHalt(e, false); r != kOk) return r;
-        if (e.getSnapshot(kSym, 10).bidCount != kDurable + 1) return kSnapshotChanged;
+        if (e.getSnapshot(kSym, 10).bidCount != kDurable) return kSnapshotChanged;
         AdminServer admin(e, 0);
         admin.setAuthDisabled(true);
         if (!admin.start()) return kSetup;

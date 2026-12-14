@@ -66,7 +66,13 @@ const char* rejectReasonToString(RejectReason reason) {
 TcpGateway::TcpGateway(MatchingEngine& engine)
     : engine_(engine), listenFd_(-1), evFd_(-1), running_(false) {}
 
-TcpGateway::~TcpGateway() { stop(); }
+TcpGateway::~TcpGateway() {
+    stop();
+    for (int& fd : wakePipe_) {
+        if (fd >= 0) close(fd);
+        fd = -1;
+    }
+}
 
 bool TcpGateway::openReportStore(const std::string& path, std::string& error) {
     if (running_ || store_) {
@@ -153,8 +159,20 @@ bool TcpGateway::start(uint16_t port, int backlog) {
         setNonBlocking(shutdownPipe_[0]);
         addToEventLoop(shutdownPipe_[0]);
     }
+    // And one for work: without it the loop would find a finished sync only at
+    // its 10 ms poll timeout. Kept open until the destructor, so a thread that
+    // wakes a stopped gateway writes into a pipe nobody reads, never a closed fd.
+    if (wakePipe_[0] < 0 && pipe(wakePipe_) == 0) {
+        setNonBlocking(wakePipe_[0]);
+        setNonBlocking(wakePipe_[1]);
+    }
+    if (wakePipe_[0] >= 0) addToEventLoop(wakePipe_[0]);
 
     running_ = true;
+    if (store_) {
+        storeSyncQuit_ = false;
+        storeSync_ = std::thread(&TcpGateway::storeSyncLoop, this);
+    }
     eventThread_ = std::thread(&TcpGateway::eventLoop, this);
     return true;
 }
@@ -171,7 +189,7 @@ void TcpGateway::stop() {
         eventThread_.join();
     // Reports a request released in the loop's last pass are stored, so a
     // resume after the restart finds them. Events still in the queue are not.
-    releaseReports();
+    drainReportStore();
 
     // Now safe to clean up — event loop is no longer running
     {
@@ -283,6 +301,26 @@ void TcpGateway::wakeEventLoop() {
     }
 }
 
+void TcpGateway::wakeForWork() {
+    if (wakePending_.exchange(true, std::memory_order_acq_rel) || wakePipe_[1] < 0) return;
+    const char c = 1;
+    ssize_t n;
+    do {
+        n = write(wakePipe_[1], &c, 1);
+    } while (n < 0 && errno == EINTR);
+    // EAGAIN: bytes are already queued. Anything else: the 10 ms poll covers it.
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        obSink().log(obEvent("gateway_wake_failed").kv("errno", (long long)errno));
+    }
+}
+
+// Event thread: take the wake, so the next one writes again, then empty the pipe.
+static void drainWake(int fd, std::atomic<bool>& pending) {
+    pending.store(false, std::memory_order_release);
+    char buf[64];
+    while (read(fd, buf, sizeof buf) > 0) {}
+}
+
 void TcpGateway::flushWriteBuffer(int fd) {
     auto it = clients_.find(fd);
     if (it == clients_.end()) return;
@@ -329,6 +367,8 @@ void TcpGateway::eventLoop() {
             int fd = static_cast<int>(events[i].ident);
             if (fd == shutdownPipe_[0]) {
                 return; // graceful shutdown
+            } else if (fd == wakePipe_[0]) {
+                drainWake(fd, wakePending_);
             } else if (events[i].flags & EV_EOF) {
                 removeClient(fd);
             } else if (fd == listenFd_) {
@@ -358,6 +398,8 @@ void TcpGateway::eventLoop() {
             int fd = events[i].data.fd;
             if (fd == shutdownPipe_[0]) {
                 return; // graceful shutdown
+            } else if (fd == wakePipe_[0]) {
+                drainWake(fd, wakePending_);
             } else if (events[i].events & (EPOLLHUP | EPOLLERR)) {
                 removeClient(fd);
             } else if (fd == listenFd_) {
@@ -695,10 +737,10 @@ bool TcpGateway::handleLogin(int fd, ClientState& state,
 }
 
 // A resume is answered at once; the reports it asks for follow from
-// pumpReplays(), so the Ack always comes first. Reports this pass released and
-// has not stored yet (released_) are past the end it reads: sent live after
-// the Ack if it asked for none, or skipped for it and read back from the store
-// by its replay, which runs after the pass's releaseReports().
+// pumpReplays(), so the Ack always comes first. The end it reads is the stored
+// one: reports released and not yet synced (released_, syncing_) are past it,
+// and go out when their sync ends, live if the session then has no replay of
+// that participant, else skipped for it and read back by the replay.
 void TcpGateway::handleResume(int fd, ClientState& state, const GatewayResumeRequest& req) {
     GatewayResponse resp{};
     resp.type = GatewayResponse::Type::Error;
@@ -1121,8 +1163,8 @@ bool TcpGateway::serves(const ClientState& state, ParticipantId p) const {
     return std::find(state.claimed.begin(), state.claimed.end(), p) != state.claimed.end();
 }
 
-// With a store, a report takes its stream number here and waits in
-// released_ until the pass's releaseReports() has stored and synced it.
+// With a store, a report takes its stream number here and waits until a store
+// sync covers it (releaseReports).
 void TcpGateway::sendToParticipant(ParticipantId p, const GatewayResponse& resp) {
     if (!store_) return sendReport(p, resp, 0);
     const uint64_t seq = store_->append(p, resp);
@@ -1134,18 +1176,69 @@ void TcpGateway::sendToParticipant(ParticipantId p, const GatewayResponse& resp)
     if (released_.size() >= kMaxReleasedPerSync) releaseReports();
 }
 
-// One write and one sync for everything released since the last call, then
-// the sockets, in release order.
+// A sync that has finished sends its reports, in release order; then what was
+// released meanwhile goes to the next one. The event thread never waits here.
 void TcpGateway::releaseReports() {
+    if (storeSyncing_) {
+        const int done = storeSyncDone_.load(std::memory_order_acquire);
+        if (done == 0) return;          // still syncing: released_ waits for the next
+        storeSyncDone_.store(0, std::memory_order_relaxed);
+        storeSyncing_ = false;
+        if (store_->endFlush(done == 1)) {
+            for (const Released& r : syncing_) sendReport(r.participant, r.resp, r.seq);
+        } else {
+            // The store failed: what it took and what it buffered since are gone.
+            reportsWithheld_.fetch_add(syncing_.size() + released_.size(),
+                                       std::memory_order_relaxed);
+            released_.clear();
+        }
+        syncing_.clear();
+    }
     if (released_.empty()) return;
-    if (storeSyncWindow_) [[unlikely]] storeSyncWindow_();
-    if (!store_->flush()) {
+    if (!store_->beginFlush()) {        // failed: nothing more is stored or sent
         reportsWithheld_.fetch_add(released_.size(), std::memory_order_relaxed);
         released_.clear();
         return;
     }
-    for (const Released& r : released_) sendReport(r.participant, r.resp, r.seq);
-    released_.clear();
+    syncing_.swap(released_);
+    storeSyncing_ = true;
+    {
+        std::lock_guard<std::mutex> lock(storeSyncMu_);
+        storeSyncGo_ = true;
+    }
+    storeSyncCv_.notify_one();
+}
+
+void TcpGateway::storeSyncLoop() {
+    std::unique_lock<std::mutex> lock(storeSyncMu_);
+    for (;;) {
+        storeSyncCv_.wait(lock, [this] { return storeSyncGo_ || storeSyncQuit_; });
+        if (!storeSyncGo_) return;      // asked to quit with no flush begun
+        storeSyncGo_ = false;
+        lock.unlock();
+        if (storeSyncWindow_) [[unlikely]] storeSyncWindow_();
+        storeSyncDone_.store(store_->syncBegun() ? 1 : 2, std::memory_order_release);
+        wakeForWork();
+        lock.lock();
+    }
+}
+
+void TcpGateway::drainReportStore() {
+    if (!store_) return;
+    if (storeSync_.joinable()) {        // it finishes a begun flush before it quits
+        {
+            std::lock_guard<std::mutex> lock(storeSyncMu_);
+            storeSyncQuit_ = true;
+        }
+        storeSyncCv_.notify_one();
+        storeSync_.join();
+    }
+    releaseReports();                   // ends that flush, sends it, begins the rest
+    if (!storeSyncing_) return;
+    if (storeSyncWindow_) [[unlikely]] storeSyncWindow_();
+    storeSyncDone_.store(store_->syncBegun() ? 1 : 2, std::memory_order_release);
+    storeSyncGo_ = false;
+    releaseReports();
 }
 
 // ponytail: a scan of every session per report; index sessions by
@@ -1174,9 +1267,9 @@ void TcpGateway::sendReport(ParticipantId p, const GatewayResponse& resp, uint64
     }
 }
 
-// Event thread, after pumpReports: every report released so far is stored,
-// so a replay that reaches its stream's end has caught up, and the session's
-// next report of that participant goes out live.
+// Event thread, after releaseReports: a replay that reaches the stored end has
+// caught up. Every report of that participant past it is waiting for its sync
+// and is sent to everyone when that ends, this session included, live.
 void TcpGateway::pumpReplays() {
     if (!store_) return;
     for (auto& [fd, state] : clients_) {

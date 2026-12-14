@@ -15,6 +15,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
 #include <variant>
 
 // POSIX networking
@@ -432,8 +433,14 @@ private:
     void deliverTrade(const Trade& t, OrderId own, Side side);
     void deliverUpdate(const OrderUpdate& u);
     void sendToParticipant(ParticipantId p, const GatewayResponse& resp);
-    // Store, sync, then send the reports this pass released.
+    // Event thread, each pass: send the reports of a store sync that has
+    // finished, then hand what was released since to the next sync.
     void releaseReports();
+    // The store-sync thread: one sync per flush the event thread begins.
+    void storeSyncLoop();
+    // After the event thread has stopped: finish the sync in flight, then store
+    // and send what is left (44b610a).
+    void drainReportStore();
     void sendReport(ParticipantId p, const GatewayResponse& resp, uint64_t streamSeq);
     // Event thread, each pass: feed catching-up sessions from the store.
     void pumpReplays();
@@ -481,6 +488,9 @@ private:
     void removeWriteFromEventLoop(int fd);
     void removeFromEventLoop(int fd);
     void wakeEventLoop();
+    // Run a pass now: a store sync finished (any thread). Coalesced: one byte
+    // until the event thread has taken it.
+    void wakeForWork();
 
     MatchingEngine& engine_;
     int listenFd_;
@@ -496,6 +506,9 @@ private:
 
     // Graceful shutdown: self-pipe to wake event loop
     int shutdownPipe_[2] = {-1, -1};
+    // Work for the event thread (wakeForWork): a byte here runs a pass.
+    int wakePipe_[2] = {-1, -1};
+    std::atomic<bool> wakePending_{false};
 
     // Idle timeout (default 60 seconds)
     const ParticipantAuth* auth_{nullptr};
@@ -511,8 +524,7 @@ private:
     // per session per pass, so one long backlog cannot hold the event thread.
     static constexpr size_t kReplayHighWater = kMaxWriteBufBytes / 2;
     static constexpr size_t kReplayPerPass = 4096;
-    // Reports stored and synced at once, at most; a pass that releases more
-    // syncs again.
+    // Released reports that begin a store sync mid-pass if none is running.
     static constexpr size_t kMaxReleasedPerSync = 4096;
 
     std::function<void()> tick_;
@@ -531,10 +543,23 @@ private:
     std::atomic<uint64_t> snapshotsQueued_{0};
     std::atomic<uint64_t> booksAwaitingResync_{0};
 
-    // Report streams (openReportStore); event thread only, counters aside.
+    // Report streams (openReportStore); event thread only, counters and the
+    // sync handoff aside. A report is stored before any socket sees it: it
+    // waits in released_ until a flush takes it, then in syncing_ until that
+    // flush is synced (on storeSync_) and ended, and goes out in release order.
+    // One flush in flight; one sync covers whatever was released while the
+    // previous one ran.
     struct Released { ParticipantId participant; uint64_t seq; GatewayResponse resp; };
     std::unique_ptr<ReportStore> store_;
-    std::vector<Released> released_;     // this pass's reports, stored before they are sent
+    std::vector<Released> released_;     // released, not yet taken by a flush
+    std::vector<Released> syncing_;      // taken by the flush in flight
+    bool storeSyncing_{false};           // a flush is in flight
+    std::thread storeSync_;
+    std::mutex storeSyncMu_;
+    std::condition_variable storeSyncCv_;
+    bool storeSyncGo_{false};            // under storeSyncMu_: a flush is begun
+    bool storeSyncQuit_{false};          // under storeSyncMu_
+    std::atomic<int> storeSyncDone_{0};  // 0 syncing or idle, 1 synced, 2 failed
     std::atomic<uint64_t> resumesServed_{0};
     std::atomic<uint64_t> reportsReplayed_{0};
     std::atomic<uint64_t> dropCopySessions_{0};

@@ -18,10 +18,14 @@
 //            window); a second session's request is answered meanwhile, no
 //            report reaches a socket before its record is synced, and both
 //            sessions' reports arrive once it is let go.
+//   resume:  a resume while a sync is held is answered at the stored end, the
+//            replay runs meanwhile, and the report being synced reaches the
+//            resumed session once, live, after it.
 // Each case's 5-second receive timeout only turns a hang into a failure.
 
-#include "GatewayTestClient.h"
+#include "GatewayStreamClient.h"
 #include "MatchingEngine.h"
+#include "ParticipantAuth.h"
 #include "TempPath.h"
 
 #include <atomic>
@@ -50,17 +54,6 @@ struct TcpGatewayTestAccess {
 using namespace OrderMatcher;
 
 namespace {
-
-#define CHECK(cond, what)                                                         \
-    do {                                                                          \
-        if (!(cond)) {                                                            \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, (what)); \
-            std::abort();                                                         \
-        }                                                                         \
-    } while (0)
-
-constexpr auto kAck = GatewayResponse::Type::Ack;
-constexpr auto kUpdate = GatewayResponse::Type::OrderUpdateNotification;
 
 // One thread stops at arrive() until release(); another waits for it to get there.
 struct Hold {
@@ -98,14 +91,13 @@ OrderRequest restingBuy(ParticipantId p, SymbolId s, OrderId id) {
     return r;
 }
 
-bool isAnswer(const GatewayResponse& r) {
-    return r.type == kAck || r.type == GatewayResponse::Type::Error;
-}
+bool isAnswer(const GatewayResponse& r) { return r.type == kAck || r.type == kError; }
 
-struct Session {
+// A session that never logs in: V1 frames, answers and plain reports.
+struct Plain {
     TestClient c;
     std::vector<GatewayResponse> reports;
-    explicit Session(uint16_t port) {
+    explicit Plain(uint16_t port) {
         CHECK(c.connect(port), "connect");
         c.setRecvTimeout(5);
     }
@@ -169,7 +161,7 @@ void anotherWorkerIsAnsweredWhileAStepEndIsHeld() {
         if (w == held && armed.exchange(false)) hold.arrive();
     });
     v.start();
-    Session a(v.gateway.port()), b(v.gateway.port());
+    Plain a(v.gateway.port()), b(v.gateway.port());
     CHECK(a.c.sendOrder(restingBuy(1, 0, 1)), "send a");
     hold.awaitArrival();
     CHECK(b.c.sendOrder(restingBuy(2, 1, 1)), "send b");
@@ -191,7 +183,7 @@ void anotherSessionIsAnsweredWhileAStoreSyncIsHeld() {
         if (armed.exchange(false)) hold.arrive();
     });
     v.start();
-    Session a(v.gateway.port()), b(v.gateway.port());
+    Plain a(v.gateway.port()), b(v.gateway.port());
     CHECK(a.c.sendOrder(restingBuy(1, 0, 1)), "send a");
     GatewayResponse ra{};
     CHECK(a.answer(ra) && ra.type == kAck, "a's Ack");
@@ -209,6 +201,40 @@ void anotherSessionIsAnsweredWhileAStoreSyncIsHeld() {
     std::puts("PASS anotherSessionIsAnsweredWhileAStoreSyncIsHeld");
 }
 
+// A resume while a sync runs is answered at the stored end; the report being
+// synced reaches the resuming session live, once, after the replay.
+void aResumeDuringAStoreSyncEndsAtTheStoredEnd() {
+    ParticipantAuth auth;
+    auth.addCredential("p1", "s", {1});
+    Venue v(/*withStore=*/true);
+    v.gateway.setParticipantAuth(&auth);
+    Hold hold;
+    std::atomic<int> syncs{0};
+    TcpGatewayTestAccess::setStoreSyncWindow(v.gateway, [&] {
+        if (++syncs == 2) hold.arrive();
+    });
+    v.start();
+    OrderMatcher::Session a(v.gateway.port(), "p1", "s");
+    CHECK(a.request(restingBuy(1, 0, 1)).r.type == kAck, "order 1");
+    CHECK(a.await([](const Frame& f) { return f.r.type == kUpdate && f.r.orderId == 1; }),
+          "order 1's report, stored by the first sync");
+    CHECK(a.request(restingBuy(1, 0, 2)).r.type == kAck, "order 2");
+    hold.awaitArrival();   // order 2's report is being synced
+    OrderMatcher::Session c(v.gateway.port(), "p1", "s");
+    const Frame ack = c.resume(1, 0);
+    const bool replayed = c.await(streamSeq(1, 1));
+    hold.release();
+    CHECK(ack.r.type == kAck && ack.r.sequenceId == 1,
+          "the resume's end is the stored end, not the report being synced");
+    CHECK(replayed, "number 1 is replayed while number 2 is being synced");
+    CHECK(c.await(streamSeq(1, 2)), "number 2 reaches the resumed session once synced");
+    std::vector<uint64_t> seen;
+    for (const Frame& f : c.reports)
+        if (f.tagged && f.stream.participant == 1) seen.push_back(f.stream.streamSeq);
+    CHECK((seen == std::vector<uint64_t>{1, 2}), "1 then 2, once each");
+    std::puts("PASS aResumeDuringAStoreSyncEndsAtTheStoredEnd");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -217,6 +243,7 @@ int main(int argc, char** argv) {
     const std::pair<const char*, void (*)()> cases[] = {
         {"stepEnd", anotherWorkerIsAnsweredWhileAStepEndIsHeld},
         {"store", anotherSessionIsAnsweredWhileAStoreSyncIsHeld},
+        {"resume", aResumeDuringAStoreSyncEndsAtTheStoredEnd},
     };
     for (const auto& [name, run] : cases)
         if (only.empty() || only == name) run();

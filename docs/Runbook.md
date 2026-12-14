@@ -1199,3 +1199,131 @@ sudo scripts/set_cpu_perf.sh
 
 Clock sync is checked with your time daemon, for example `chronyc tracking`.
 Sizing guidance is in [CapacityPlanning.md](./CapacityPlanning.md).
+
+---
+
+## 12. Soak
+
+`scripts/soak_test.sh` runs `tools/SoakHarness`, which starts `OrderEngine`
+the way §3, §5 and §8 do and keeps it under order flow for as long as asked:
+
+- **The engine.** A journal, a report store, credentials for every
+  participant (ids 100 up) and a drop copy (`audit:...:*:drop-copy`), the admin
+  token in `OB_ADMIN_TOKEN`, a config with a band for every symbol, a position
+  limit for every participant and the default rate limit, ITCH to a UDP port
+  the harness drains with a sequence file, a store and a retransmission port,
+  and a session schedule (below). 4 symbols and 2 workers unless told
+  otherwise. Four loopback ports from `--port-base` (default 30200): the
+  order port, the admin port, ITCH, its retransmission.
+- **The flow.** One session per participant (4 by default), each sending its
+  share of `--rate` (200 requests a second in all by default), one request at
+  a time: passive limits (GTC; DAY with a schedule; GTD expiring within the
+  run), aggressive limits, IOC and market orders, cancels and replaces of its
+  own resting orders, at random-walking prices with power-law sizes. Every
+  session resumes its own report stream from its login on; the drop copy
+  resumes every participant's.
+- **Restarts.** With `--restart-every-min K` it kill -9s the engine every K
+  minutes under load and restarts it on the same files. Before the restart it
+  replays a copy of the journal into a book of its own and reads a copy of the
+  report store. Each client resumes after the last report it holds, takes the
+  reports stored before the crash, then sets its orders to the replayed book.
+  What the crash window lost (§8, "What it does not hold") is counted, not
+  hidden.
+- **Session schedule** (`--session-schedule auto`, the default): pre-open,
+  open, closing auction and close at whole minutes inside the run, the close
+  leaving time for the end checks. A run of a day or more closes at 23:58 UTC
+  so that the next day's pre-open and open fall inside it; the market is then
+  closed from 23:58 until the next day's pre-open (the start time of day plus
+  11 minutes), so start a long run soon after 00:00 UTC. No phase fires on a
+  UTC Saturday or Sunday, and the summary says when the run spans one. `off`
+  runs without a schedule (and without DAY orders, which need one); an
+  explicit `PRE,OPEN,CLOSE_AUCTION,CLOSE` is passed to the engine as it is.
+
+### Running it
+
+<!-- runbook-smoke: skip — runs for minutes and needs SoakHarness, which the smoke does not build -->
+```bash
+scripts/soak_test.sh short     # 6 min, kill -9 every 2 min, 10 s intervals; also ctest -L soak
+scripts/soak_test.sh long      # 24 h 30 min, kill -9 every 4 h, 60 s intervals
+scripts/soak_test.sh long --out /var/lib/orderengine-soak/run1 --rate 500 --port-base 30240
+```
+
+The same command runs on macOS and Linux. It builds `OrderEngine` and
+`SoakHarness` in `$BUILD_DIR` (default `build/`), writes to
+`soak_results/<mode>-<UTC time>/` unless `--out` names a new directory, and
+exits 0 on PASS, 1 on FAIL and 2 when it could not run. Flags after the mode
+override the preset: `--minutes`, `--rate`, `--participants`, `--symbols`,
+`--threads`, `--interval` (seconds), `--warmup-min`, `--restart-every-min`
+(0: none), `--session-schedule`, `--port-base`, `--seed`, `--max-resting`
+(per participant; above it a participant only cancels and replaces).
+
+**On a host, bare metal included.** The operator needs a Release build (CMake
+and a C++20 compiler; liburing on Linux, so the journal takes its io_uring
+path as it would in production), `--out` on the disk the journal will use in
+production (§2), four free loopback ports, and room for the run: the report
+store grows by one record a report and the ITCH store by 64 bytes a message,
+neither ever trimmed, while checkpoints keep the journal under 64 MiB. Size
+the disk from a short run's `series.csv` (`store_bytes` and
+`itch_store_bytes` over `requests`) times the long run's requests. Nothing
+else should load the host's disk or CPUs, or the latency series measures the
+neighbours. Keep `summary.txt`, `series.csv`, `events.log` and `engine.log`,
+and with them `uname -a`, the CPU and disk models, and the git SHA the build
+reports on `/version`.
+
+### What it writes
+
+| File | Holds |
+|---|---|
+| `summary.txt` | `VERDICT: PASS` or `FAIL`, a `reason:` line per failed check and a `warning:` line per check not judged, then the run's counts and series ends, then the first five details of each failure |
+| `series.csv` | One row per interval: time, engine life, a restart in the interval, the symbols' trading states, RSS, fds, threads, requests and answers, reports, the drop copy's count and lag, round-trip percentiles, journal, store and ITCH store bytes, live orders, every loss counter, resumes, reconnects, ITCH messages and gaps |
+| `events.log` | Each boot, kill and catch-up, with its time |
+| `engine.log` | The engine's stdout and stderr, across its restarts |
+| `run/` | The journal, report store, ITCH files, credentials and config it ran on |
+
+### What it checks
+
+| Check | When | Fails the run when |
+|---|---|---|
+| Stream numbers | Every report, on every session | A participant's session or the drop copy sees any number but the last plus one (a gap or a duplicate), or a resume is refused |
+| Drop copy | Every 1024th report of a participant | The drop copy's digest of that participant's reports differs from the participant's own |
+| Loss counters | Each interval (`/metrics`, `/prometheus`) | `gatewayReportsDropped`, `gatewayReportStoreFailed`, `queueDropped`, `itchHalted`, `itchStoreFailed`, `journal_write_failures_total` or `gatewayBooksAwaitingResync` above 0. `rateLimited` and `backpressureRejected` are recorded, not judged: the client is told |
+| After a kill -9 | Once every client has caught up | An acked order with no report is not in the journal; the replayed journal holds an order its owner was told had ended; the store holds fewer reports than a client did; the reports differ from `/book` |
+| RSS | Each interval, per engine life, after `--warmup-min` | RSS less 4 bytes per stored report (the store's index, by design) grows faster than 64 MiB a day or a quarter of the life's first sample, whichever is larger. Judged only on a life that ran 10 min past its warm-up |
+| Open fds, threads | The same | fds more than 4 above the life's first sample, or the thread count moving by more than 2 |
+| Round trip | Each interval: p50, p99, p99.9 and max from request to answer | The median p50 of the last quarter of steady intervals (all symbols trading continuously, no restart, past warm-up) is over 4 times the first quarter's. p99 drift is a warning: a shared host moves it |
+| Bytes per request | Each steady interval: journal, report store and ITCH store growth over requests | The last quarter's median is outside two thirds to one and a half times the first quarter's. Intervals in which a checkpoint shrank the journal are left out |
+| End: book | Flow stopped, every stream still | The participants' resting orders, from their reports, differ from `/book` (10 levels a side, every symbol) |
+| End: restart | `SIGTERM`, then a start on the same files | The stop is not clean (exit 0), or `/book` after the restart differs from before it |
+| End: resume from 0 | Each participant, and the drop copy for each, on a new session | The stream read again from 0 differs, in count or digest, from the one seen live |
+| End: drain | Each participant cancels every order its reports say rests | A cancel finds no order, the engine's fills differ from the reports', or `/book` is not empty afterwards |
+
+The engine exiting by itself, or a request with no answer in 30 s, also fails
+the run. The session phases are recorded, not judged: `series.csv`'s
+`states`, and the summary's states seen, DAY orders cancelled by the close
+and GTD expiries.
+
+### Reading a result
+
+`summary.txt` starts with the verdict and every reason for it. A `warning:`
+is a check the run was too short to judge: a short run judges no footprint
+and no drift. Worth reading even on a PASS: "acked orders whose reports a
+crash lost" (the crash window of §8; a few per kill), "models corrected" (a
+fill report lost the same way), and the reconnect counts below. ITCH "numbers
+missing" is UDP on loopback, which may drop under load, and is not judged.
+
+### What the soak's clients do that yours must too
+
+1. **Send something within every 60 seconds.** The order port closes a
+   session that has sent nothing for 60 s, and the protocol has no heartbeat
+   message, so a drop copy that only listens is cut every minute. The soak's
+   drop copy reconnects and resumes; "drop copy disconnects while the engine
+   was up" counts it.
+2. **Drop reports that arrive before a resume's Ack.** A session hears its
+   participant's live reports from its login on, and a drop copy every
+   participant's. The replay that follows the Ack starts at the resume point
+   and repeats them, so a client that applied them sees a gap, then
+   duplicates. The summary counts the reports the soak's clients dropped.
+3. **After a crash, ask the book, not only the stream.** Reports released but
+   not stored when the engine died are gone (§8). An Ack with no report means
+   the order reached the journal; a cancel of it, or the book, says what
+   became of it.

@@ -1138,6 +1138,7 @@ void TcpGateway::sendToParticipant(ParticipantId p, const GatewayResponse& resp)
 // the sockets, in release order.
 void TcpGateway::releaseReports() {
     if (released_.empty()) return;
+    if (storeSyncWindow_) [[unlikely]] storeSyncWindow_();
     if (!store_->flush()) {
         reportsWithheld_.fetch_add(released_.size(), std::memory_order_relaxed);
         released_.clear();

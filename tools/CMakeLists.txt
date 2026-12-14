@@ -39,4 +39,8 @@ if(BUILD_TESTS)
     add_test(NAME SoakShort
              COMMAND sh -c "rm -rf '${SOAK_SHORT_OUT}' && exec '$<TARGET_FILE:SoakHarness>' --engine '$<TARGET_FILE:OrderEngine>' --out '${SOAK_SHORT_OUT}' --minutes 6 --interval 10 --warmup-min 1 --restart-every-min 2 --port-base 30220")
     set_tests_properties(SoakShort PROPERTIES TIMEOUT 1200 LABELS "soak")
+    # The harness's judging rules on series with a known answer (a leak, a
+    # drift, a gap): seconds, so every lane runs it.
+    add_test(NAME SoakHarnessSelfTest COMMAND SoakHarness --self-test)
+    set_tests_properties(SoakHarnessSelfTest PROPERTIES TIMEOUT 60 LABELS "project;tools")
 endif()

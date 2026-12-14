@@ -58,7 +58,7 @@ bool parseArgs(int argc, char** argv, Config& c) {
 }
 
 std::string hhmm(long minuteOfDay) {
-    char b[8];
+    char b[32];
     std::snprintf(b, sizeof b, "%02ld:%02ld", minuteOfDay / 60, minuteOfDay % 60);
     return b;
 }
@@ -603,6 +603,16 @@ int Soak::run() {
     return judge();
 }
 
+// Least-squares slope of (seconds, KiB) points, as MiB a day.
+double growthPerDayMb(const std::vector<std::pair<double, double>>& pts) {
+    double st = 0, sy = 0, stt = 0, sty = 0;
+    for (const auto& [t, y] : pts) {
+        st += t; sy += y; stt += t * t; sty += t * y;
+    }
+    const double n = double(pts.size()), den = n * stt - st * st;
+    return den == 0 ? 0 : (n * sty - st * sy) / den * 86400 / 1024;
+}
+
 double median(std::vector<double> v) {
     if (v.empty()) return 0;
     std::sort(v.begin(), v.end());
@@ -635,13 +645,10 @@ int Soak::judge() {
         if (v.size() < 4 || v.back()->t - v.front()->t < 600) continue;
         judgedFootprint = true;
         // RSS less the store's index (4 bytes a report, by design), as a line over time.
-        double st = 0, sy = 0, stt = 0, sty = 0;
-        for (const Sample* s : v) {
-            const double y = double(s->ps.rssKb) - 4.0 * double(s->reportsStored) / 1024;
-            st += s->t; sy += y; stt += s->t * s->t; sty += s->t * y;
-        }
-        const double n = double(v.size()), slope = (n * sty - st * sy) / (n * stt - st * st);
-        const double perDayMb = slope * 86400 / 1024, baseMb = double(v.front()->ps.rssKb) / 1024;
+        std::vector<std::pair<double, double>> pts;
+        for (const Sample* s : v)
+            pts.emplace_back(s->t, double(s->ps.rssKb) - 4.0 * double(s->reportsStored) / 1024);
+        const double perDayMb = growthPerDayMb(pts), baseMb = double(v.front()->ps.rssKb) / 1024;
         const double limitMb = std::max(64.0, 0.25 * baseMb);
         long long fdMin = v.front()->ps.fds, fdMax = fdMin, thMin = v.front()->ps.threads, thMax = thMin;
         for (const Sample* s : v) {
@@ -753,7 +760,41 @@ int Soak::judge() {
 
 }  // namespace
 
+// The judging rules on series whose answer is known: ctest SoakHarnessSelfTest.
+int selfTest() {
+    int bad = 0;
+    const auto expect = [&](bool ok, const char* what) {
+        if (!ok) std::fprintf(stderr, "self-test FAILED: %s\n", what);
+        bad += !ok;
+    };
+    std::vector<std::pair<double, double>> flat, leak, noisy;
+    for (int i = 0; i < 60; ++i) {
+        flat.emplace_back(60.0 * i, 20480);
+        leak.emplace_back(60.0 * i, 20480 + 1024.0 * i);   // 1 MiB a minute
+        noisy.emplace_back(60.0 * i, 20480 + (i % 2 ? 4096 : -4096));
+    }
+    expect(std::abs(growthPerDayMb(flat)) < 1e-9, "flat RSS has no growth");
+    expect(std::abs(growthPerDayMb(leak) - 1440) < 1e-6, "1 MiB/min is 1440 MiB/day");
+    expect(std::abs(growthPerDayMb(noisy)) < 64, "alternating RSS is not a leak");
+    std::vector<double> steady(40, 100.0), drifting;
+    for (int i = 0; i < 40; ++i) drifting.push_back(100.0 * (1 + i / 4));
+    expect(ends(steady, 8) == std::make_pair(100.0, 100.0), "a steady series has equal ends");
+    expect(ends(drifting, 8).second > 4 * ends(drifting, 8).first, "a 10x climb shows at the ends");
+    expect(ends(steady, 41).first == 0, "a short series is not judged");
+    StreamTrack t;
+    GatewayResponse r{};
+    expect(t.apply(1, r) && t.apply(2, r), "1, 2 is a stream");
+    const uint64_t d = t.digest;
+    expect(!t.apply(2, r) && !t.apply(4, r) && t.last == 2 && t.digest == d, "a duplicate and a gap are refused");
+    StreamTrack u;
+    r.orderId = 9;
+    expect(u.apply(1, GatewayResponse{}) && u.apply(2, r) && u.digest != d, "the digest covers the report");
+    std::puts(bad ? "SoakHarness self-test FAILED" : "SoakHarness self-test passed");
+    return bad ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--self-test") return selfTest();
     Config cfg;
     if (!parseArgs(argc, argv, cfg)) {
         std::fprintf(stderr,

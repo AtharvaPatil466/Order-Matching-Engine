@@ -58,3 +58,9 @@ target_link_libraries(ScalingBenchmark PRIVATE OrderMatcher)
 # orders-per-level (the axis that matters) and price levels; + FlatPriceMap RSS
 add_executable(SnapshotContentionBenchmark SnapshotContentionBenchmark.cpp)
 target_link_libraries(SnapshotContentionBenchmark PRIVATE OrderMatcher)
+
+# Lane dropcopy: the report store's write policy (one pwrite + sync per pass of
+# the report pump), alone and through the order port with and without a store.
+add_executable(ReportStoreBenchmark ReportStoreBenchmark.cpp)
+target_link_libraries(ReportStoreBenchmark PRIVATE OrderMatcher)
+target_include_directories(ReportStoreBenchmark PRIVATE ${CMAKE_SOURCE_DIR}/tests)

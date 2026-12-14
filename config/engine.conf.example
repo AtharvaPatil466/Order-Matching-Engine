@@ -83,7 +83,10 @@ trade_history_capacity = 65536
 # (one user:secret:id[,id...] per line) unless --no-participant-auth is passed.
 admin_port      = 8080
 gateway_port    = 9001
-# gateway_bind  = 0.0.0.0
+# Loopback by default. Any other address refuses to boot unless OrderEngine is
+# started with --gateway-allow-plaintext (OB_GATEWAY_ALLOW_PLAINTEXT=1): the
+# port speaks no TLS. Put the TLS sidecar (deploy/tls) in front instead.
+# gateway_bind  = 127.0.0.1
 # participant_credentials = /etc/orderengine/participants.cred
 
 # ── Market data (ITCH 5.0 over MoldUDP64) ────────────────────────────────────

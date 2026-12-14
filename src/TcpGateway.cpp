@@ -1,4 +1,5 @@
 #include "TcpGateway.h"
+#include "ReportStore.h"
 #include "FaultInjector.h"
 #include "Metrics.h"
 #include "StructuredLog.h"
@@ -61,6 +62,26 @@ const char* rejectReasonToString(RejectReason reason) {
     }
     return "unknown reject";
 }
+
+TcpGateway::TcpGateway(MatchingEngine& engine)
+    : engine_(engine), listenFd_(-1), evFd_(-1), running_(false) {}
+
+TcpGateway::~TcpGateway() { stop(); }
+
+bool TcpGateway::openReportStore(const std::string& path, std::string& error) {
+    if (running_ || store_) {
+        error = "report store " + path + ": open it once, before start()";
+        return false;
+    }
+    auto store = std::make_unique<ReportStore>();
+    if (!store->open(path, error)) return false;
+    store_ = std::move(store);
+    return true;
+}
+
+uint64_t TcpGateway::reportsStored() const { return store_ ? store_->reportsStored() : 0; }
+uint64_t TcpGateway::reportStoreBytes() const { return store_ ? store_->bytes() : 0; }
+bool TcpGateway::reportStoreFailed() const { return store_ && store_->failed(); }
 
 void TcpGateway::setNonBlocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
@@ -148,6 +169,9 @@ void TcpGateway::stop() {
     // Join event loop thread first — it will exit on next timeout since running_=false
     if (eventThread_.joinable())
         eventThread_.join();
+    // Reports a request released in the loop's last pass are stored, so a
+    // resume after the restart finds them. Events still in the queue are not.
+    releaseReports();
 
     // Now safe to clean up — event loop is no longer running
     {
@@ -316,6 +340,8 @@ void TcpGateway::eventLoop() {
             }
         }
         pumpReports();
+        releaseReports();
+        pumpReplays();
         reapOverflowed();
         checkIdleTimeouts();
         if (tick_) tick_();
@@ -346,6 +372,8 @@ void TcpGateway::eventLoop() {
             }
         }
         pumpReports();
+        releaseReports();
+        pumpReplays();
         reapOverflowed();
         checkIdleTimeouts();
         if (tick_) tick_();
@@ -489,6 +517,8 @@ bool TcpGateway::feedBytes(int fd, ClientState& state) {
                 removeClient(fd);
                 return false;
             }
+        } else if (frame.kind == DecodedFrame::Kind::Resume) {
+            handleResume(fd, state, frame.resume);
         } else {
             processMessage(fd, state, frame.order);
         }
@@ -563,8 +593,15 @@ bool TcpGateway::decodeFrame(ClientState& state, uint32_t msgLen,
     }
 
     const bool isLogin = (header.flags & GATEWAY_FLAG_LOGIN) != 0;
-    const uint32_t expectedPayload =
-        isLogin ? sizeof(GatewayLoginRequest) : sizeof(OrderRequest);
+    const bool isResume = (header.flags & GATEWAY_FLAG_RESUME) != 0;
+    if (isLogin && isResume) {
+        std::snprintf(errorResp.errorMessage, sizeof(errorResp.errorMessage),
+                      "Invalid gateway frame flags: login and resume are separate frames");
+        return false;
+    }
+    const uint32_t expectedPayload = isLogin    ? sizeof(GatewayLoginRequest)
+                                     : isResume ? sizeof(GatewayResumeRequest)
+                                                : sizeof(OrderRequest);
     if (header.payloadSize != expectedPayload ||
         header.headerSize + header.payloadSize != msgLen) {
         std::snprintf(errorResp.errorMessage, sizeof(errorResp.errorMessage),
@@ -575,6 +612,9 @@ bool TcpGateway::decodeFrame(ClientState& state, uint32_t msgLen,
     if (isLogin) {
         out.kind = DecodedFrame::Kind::Login;
         std::memcpy(&out.login, payload + header.headerSize, sizeof(out.login));
+    } else if (isResume) {
+        out.kind = DecodedFrame::Kind::Resume;
+        std::memcpy(&out.resume, payload + header.headerSize, sizeof(out.resume));
     } else {
         std::memcpy(&out.order, payload + header.headerSize, sizeof(out.order));
     }
@@ -637,14 +677,72 @@ bool TcpGateway::handleLogin(int fd, ClientState& state,
         return false;
     }
 
+    if (state.identity.valid() && state.identity.dropCopy())
+        dropCopySessions_.fetch_sub(1, std::memory_order_relaxed);
     state.identity = std::move(id);
+    // A drop copy always gets its reports tagged: they are many participants'.
+    state.tagged = state.identity.dropCopy();
+    state.replays.clear();
+    if (state.identity.dropCopy()) dropCopySessions_.fetch_add(1, std::memory_order_relaxed);
     obSink().log(obEvent("gateway_login_ok")
                      .kv("user", state.identity.user())
+                     .kv("drop_copy", (long long)state.identity.dropCopy())
                      .kv("participants", (long long)state.identity.allowed().size()));
 
     resp.type = GatewayResponse::Type::Ack;
     sendResponse(fd, resp);
     return true;
+}
+
+// A resume is answered at once; the reports it asks for follow from
+// pumpReplays(), so the Ack always comes first. Reports this pass released and
+// has not stored yet (released_) are past the end it reads: sent live after
+// the Ack if it asked for none, or skipped for it and read back from the store
+// by its replay, which runs after the pass's releaseReports().
+void TcpGateway::handleResume(int fd, ClientState& state, const GatewayResumeRequest& req) {
+    GatewayResponse resp{};
+    resp.type = GatewayResponse::Type::Error;
+    const ParticipantId p = req.participant;
+    const char* refusal = nullptr;
+    if (!auth_ || !auth_->enabled()) {
+        // Decision: with auth off a session only claims a participant, and a
+        // claim is no reason to hand it that participant's history.
+        refusal = "resume needs participant authentication";
+    } else if (!state.identity.valid()) {
+        refusal = "not logged in; send a login frame first";
+    } else if (p >= kMaxParticipants || !state.identity.covers(p)) {
+        refusal = "credential does not cover the requested participant";
+    } else if (!store_) {
+        refusal = "no report store on this gateway: nothing to resume";
+    } else if (store_->failed()) {
+        refusal = "report store failed; restart required";
+    }
+    if (refusal) {
+        std::snprintf(resp.errorMessage, sizeof(resp.errorMessage), "%s", refusal);
+        sendResponse(fd, resp);
+        return;
+    }
+    const uint64_t end = store_->last(p);
+    if (req.afterSeq > end) {
+        std::snprintf(resp.errorMessage, sizeof(resp.errorMessage),
+                      "resume point %llu is beyond the end of participant %llu's stream (%llu)",
+                      static_cast<unsigned long long>(req.afterSeq),
+                      static_cast<unsigned long long>(p), static_cast<unsigned long long>(end));
+        sendResponse(fd, resp);
+        return;
+    }
+    state.tagged = true;
+    std::erase_if(state.replays, [p](const ClientState::Replay& r) { return r.participant == p; });
+    if (req.afterSeq < end) state.replays.push_back({p, req.afterSeq + 1});
+    resumesServed_.fetch_add(1, std::memory_order_relaxed);
+    obSink().log(obEvent("gateway_resume")
+                     .kv("user", state.identity.user())
+                     .kv("participant", (long long)p)
+                     .kv("after", (unsigned long long)req.afterSeq)
+                     .kv("end", (unsigned long long)end));
+    resp.type = GatewayResponse::Type::Ack;
+    resp.sequenceId = end;
+    sendResponse(fd, resp);
 }
 
 void TcpGateway::processMessage(int fd, ClientState& state, const OrderRequest& wireReq) {
@@ -692,6 +790,8 @@ void TcpGateway::processMessage(int fd, ClientState& state, const OrderRequest& 
         const char* denial = nullptr;
         if (!state.identity.valid()) {
             denial = "not logged in; send a login frame first";
+        } else if (state.identity.dropCopy()) {
+            denial = "a drop-copy session sends no orders";
         } else if (!state.identity.permits(req.participantId)) {
             denial = "credential does not cover the requested participant";
         }
@@ -721,6 +821,18 @@ void TcpGateway::processMessage(int fd, ClientState& state, const OrderRequest& 
         std::find(state.claimed.begin(), state.claimed.end(), participant) ==
             state.claimed.end()) {
         state.claimed.push_back(participant);
+    }
+
+    // A store that failed withholds every report from then on, so nothing new
+    // is taken whose outcome nobody could be told (as a halted journal).
+    if (store_ && store_->failed()) {
+        GatewayResponse refused{};
+        refused.type = GatewayResponse::Type::Error;
+        refused.orderId = wireReq.orderId;
+        std::snprintf(refused.errorMessage, sizeof(refused.errorMessage),
+                      "report store failed; restart required");
+        sendResponse(fd, refused);
+        return;
     }
 
     SubmitResult result = SubmitResult::rejected(RejectReason::EngineStopped);
@@ -916,7 +1028,9 @@ void TcpGateway::pumpReports() {
         held.clear();
     }
     // No reaping here: processMessage() calls this while feedBytes() still
-    // holds its session. The event loop reaps between passes.
+    // holds its session. The event loop reaps between passes. Nor, with a
+    // report store, sending: the reports wait in released_ for the pass's one
+    // releaseReports(), so the requests a pass runs share one sync.
 }
 
 void TcpGateway::deliver(const Report& r) {
@@ -1003,27 +1117,95 @@ void TcpGateway::deliverUpdate(const OrderUpdate& u) {
 }
 
 bool TcpGateway::serves(const ClientState& state, ParticipantId p) const {
-    if (auth_ && auth_->enabled()) return state.identity.valid() && state.identity.permits(p);
+    if (auth_ && auth_->enabled()) return state.identity.covers(p);
     return std::find(state.claimed.begin(), state.claimed.end(), p) != state.claimed.end();
+}
+
+// With a store, a report takes its stream number here and waits in
+// released_ until the pass's releaseReports() has stored and synced it.
+void TcpGateway::sendToParticipant(ParticipantId p, const GatewayResponse& resp) {
+    if (!store_) return sendReport(p, resp, 0);
+    const uint64_t seq = store_->append(p, resp);
+    if (seq == 0) {   // the store failed: nobody may hear what a restart cannot replay
+        reportsWithheld_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    released_.push_back({p, seq, resp});
+    if (released_.size() >= kMaxReleasedPerSync) releaseReports();
+}
+
+// One write and one sync for everything released since the last call, then
+// the sockets, in release order.
+void TcpGateway::releaseReports() {
+    if (released_.empty()) return;
+    if (!store_->flush()) {
+        reportsWithheld_.fetch_add(released_.size(), std::memory_order_relaxed);
+        released_.clear();
+        return;
+    }
+    for (const Released& r : released_) sendReport(r.participant, r.resp, r.seq);
+    released_.clear();
 }
 
 // ponytail: a scan of every session per report; index sessions by
 // participant if a deployment runs enough sessions for it to show.
-void TcpGateway::sendToParticipant(ParticipantId p, const GatewayResponse& resp) {
+void TcpGateway::sendReport(ParticipantId p, const GatewayResponse& resp, uint64_t streamSeq) {
+    const GatewayReportStream stream{p, streamSeq};
     bool sent = false;
     for (auto& [fd, state] : clients_) {
         if (state.writeBufOverflowed || !serves(state, p)) continue;
-        sendResponse(fd, resp, /*unsolicited=*/true);
         sent = true;
+        // Catching up on this participant: it reads this one from the store,
+        // after the ones before it.
+        if (std::any_of(state.replays.begin(), state.replays.end(),
+                        [p](const ClientState::Replay& r) { return r.participant == p; }))
+            continue;
+        sendResponse(fd, resp, /*unsolicited=*/true, state.tagged ? &stream : nullptr);
     }
     if (!sent) {
-        // Decision: no live session, no report. Nothing replays it on
-        // reconnect yet (a drop copy or a replay is the follow-up).
+        // No live session. With a store the report waits there for a resume;
+        // without one it is gone.
         reportsUndelivered_.fetch_add(1, std::memory_order_relaxed);
         static auto& kUndelivered = MetricsRegistry::instance().counter(
             "gateway_reports_undelivered_total",
             "Execution reports for a participant with no live session");
         kUndelivered.increment();
+    }
+}
+
+// Event thread, after pumpReports: every report released so far is stored,
+// so a replay that reaches its stream's end has caught up, and the session's
+// next report of that participant goes out live.
+void TcpGateway::pumpReplays() {
+    if (!store_) return;
+    for (auto& [fd, state] : clients_) {
+        size_t budget = kReplayPerPass;
+        while (!state.replays.empty() && !state.writeBufOverflowed && budget > 0 &&
+               state.writeBuf.size() < kReplayHighWater) {
+            ClientState::Replay& r = state.replays.front();
+            const uint64_t end = store_->last(r.participant);
+            if (r.next > end) {
+                state.replays.erase(state.replays.begin());
+                continue;
+            }
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(budget, end - r.next + 1));
+            const int clientFd = fd;
+            const size_t got = store_->read(
+                r.participant, r.next, std::min<size_t>(want, 256),
+                [&](const GatewayResponse& resp, const GatewayReportStream& stream) {
+                    sendResponse(clientFd, resp, /*unsolicited=*/true, &stream);
+                });
+            if (got == 0) {
+                // A record that no longer reads back (logged by the store):
+                // skipping it would be a silent gap. Disconnect; the client's
+                // next resume meets the same record until it is repaired.
+                state.writeBufOverflowed = true;
+                break;
+            }
+            r.next += got;
+            budget -= got;
+            reportsReplayed_.fetch_add(got, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -1039,6 +1221,9 @@ void TcpGateway::removeClient(int fd) {
     removeFromEventLoop(fd);
     {
         std::lock_guard<std::mutex> lock(clientsMutex_);
+        if (auto it = clients_.find(fd);
+            it != clients_.end() && it->second.identity.valid() && it->second.identity.dropCopy())
+            dropCopySessions_.fetch_sub(1, std::memory_order_relaxed);
         clients_.erase(fd);
     }
     close(fd);
@@ -1049,15 +1234,24 @@ void TcpGateway::removeClient(int fd) {
     kDiscTotal.increment();
 }
 
-bool TcpGateway::sendResponse(int fd, const GatewayResponse& resp, bool unsolicited) {
+bool TcpGateway::sendResponse(int fd, const GatewayResponse& resp, bool unsolicited,
+                              const GatewayReportStream* stream) {
     auto it = clients_.find(fd);
     if (it == clients_.end()) return false;
     ClientState& state = it->second;
 
     GatewayResponseV2 v2{};
+    GatewayStreamReportV2 tagged{};
     const char* payload = reinterpret_cast<const char*>(&resp);
     uint32_t payloadLen = sizeof(GatewayResponse);
-    if (state.protocolVersion == GATEWAY_PROTOCOL_V2) {
+    if (state.protocolVersion == GATEWAY_PROTOCOL_V2 && stream) {
+        tagged.header.payloadSize = sizeof(GatewayResponse) + sizeof(GatewayReportStream);
+        tagged.header.flags = GATEWAY_RESPONSE_FLAG_STREAM;
+        tagged.response = resp;
+        tagged.stream = *stream;
+        payload = reinterpret_cast<const char*>(&tagged);
+        payloadLen = sizeof(tagged);
+    } else if (state.protocolVersion == GATEWAY_PROTOCOL_V2) {
         v2.header.version = GATEWAY_PROTOCOL_V2;
         v2.header.clientRequestId = unsolicited ? 0 : state.lastClientRequestId;
         v2.response = resp;

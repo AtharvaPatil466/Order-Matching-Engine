@@ -68,8 +68,11 @@ ENV OB_JOURNAL_PATH=/app/journal/engine.wal
 # boundary; auth still applies.
 ENV OB_ADMIN_BIND=0.0.0.0
 EXPOSE 8080
-# Order entry (TcpGateway). Refuses to start without OB_PARTICIPANT_CREDENTIALS.
-EXPOSE 9001
+# Order entry (TcpGateway) listens on the container's 127.0.0.1:9001 in
+# plaintext, so it is not exposed: the TLS sidecar (deploy/tls) runs in this
+# container's network namespace and is the way in (docker-compose.yml). It
+# refuses to start without OB_PARTICIPANT_CREDENTIALS, and refuses
+# OB_GATEWAY_BIND off loopback unless OB_GATEWAY_ALLOW_PLAINTEXT=1.
 
 # Health check using the /health endpoint
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \

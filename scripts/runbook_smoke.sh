@@ -18,7 +18,7 @@
 #     OrderEngine's --help.
 #
 # The source is mounted read-only and built inside the container. Ports bound
-# here (8080, 9001) live in the container's own network namespace.
+# here (8080, 9001, 9443) live in the container's own network namespace.
 #
 # Usage: scripts/runbook_smoke.sh
 
@@ -26,7 +26,9 @@ set -euo pipefail
 
 if [ "${1:-}" != "--in-container" ]; then
     REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-    IMAGE="ob-runbook-smoke:24.04"
+    # The tag changes with the package list, so a cached image without them
+    # is never reused.
+    IMAGE="ob-runbook-smoke:24.04-tls"
     if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
         echo "==> building $IMAGE (one-off; cached afterwards)"
         ctx="$(mktemp -d)"
@@ -35,7 +37,7 @@ if [ "${1:-}" != "--in-container" ]; then
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cmake python3 curl ca-certificates \
+        build-essential cmake python3 curl ca-certificates stunnel4 openssl \
     && rm -rf /var/lib/apt/lists/*
 DOCKERFILE
         docker build -t "$IMAGE" "$ctx"
@@ -106,6 +108,8 @@ with open(out, "w") as f:
     f.write(f"echo; echo 'RUNBOOK SMOKE PASSED: {len(blocks)} block(s) run, {len(skipped)} skipped'\n")
 PY
 
+# The TLS blocks (§8) run from a checkout's root, as `deploy/tls/...`.
+mkdir -p /root/deploy && cp -r /src/deploy/tls /root/deploy/
 cd /root
 trap 'rc=$?; if [ $rc -ne 0 ]; then
         echo "RUNBOOK SMOKE FAILED in block ${BLOCK:-?} (exit $rc)"

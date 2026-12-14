@@ -192,8 +192,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install liburing
-        run: sudo apt-get update && sudo apt-get install -y liburing-dev
+      # stunnel and openssl: GatewayTlsSidecarTest runs OrderEngine behind the
+      # TLS sidecar (deploy/tls) here, and skips on a lane without them.
+      - name: Install liburing, and stunnel for the TLS sidecar test
+        run: sudo apt-get update && sudo apt-get install -y liburing-dev stunnel4 openssl
 
       - name: io_uring is available at runtime
         run: |
@@ -218,6 +220,11 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build --output-on-failure -L project -E '^BenchmarkRegressionTest\.'
+
+      # ctest counts a skip as a pass; run it directly so a lost stunnel
+      # (exit 77) fails the lane instead of skipping the only TLS test.
+      - name: The TLS sidecar end to end, run rather than skipped
+        run: build/tests/GatewayTlsSidecarTest build/OrderEngine deploy/tls
 
   fault-injection:
     name: Ubuntu Fault Injection

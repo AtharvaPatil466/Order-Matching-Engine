@@ -120,7 +120,10 @@ int main(int argc, char* argv[]) {
         {"--admin-token", "TOKEN", "admin bearer token [OB_ADMIN_TOKEN]"},
         {"--admin-no-auth", nullptr, "run the admin port without a token [OB_ADMIN_NO_AUTH=1]"},
         {"--gateway-port", "P", "order-entry port, 0 picks a free one (default 9001) [OB_GATEWAY_PORT]"},
-        {"--gateway-bind", "ADDR", "order-entry listen address (default 0.0.0.0) [OB_GATEWAY_BIND]"},
+        {"--gateway-bind", "ADDR", "order-entry listen address (default 127.0.0.1) [OB_GATEWAY_BIND]"},
+        {"--gateway-allow-plaintext", nullptr,
+         "let --gateway-bind leave loopback: logins and orders cross the network unencrypted "
+         "[OB_GATEWAY_ALLOW_PLAINTEXT=1]"},
         {"--participant-credentials", "FILE",
          "credentials, one per line as user:secret:id[,id...] [OB_PARTICIPANT_CREDENTIALS]"},
         {"--no-participant-auth", nullptr,
@@ -164,6 +167,9 @@ int main(int argc, char* argv[]) {
         {"--itch-heartbeat-ms", "MS",
          "heartbeat after this long with nothing sent, 0 to 60000; 0 sends none (default 1000) "
          "[OB_ITCH_HEARTBEAT_MS]"},
+        {"--report-store", "PATH",
+         "every execution report, numbered per participant, for resume and drop copy; off "
+         "unless set [OB_REPORT_STORE]"},
         {"--role", "ROLE", "removed with replication; any value refuses to boot [OB_NODE_ROLE]"},
         {"--help", nullptr, "this message"},
     };
@@ -301,7 +307,26 @@ int main(int argc, char* argv[]) {
         const std::string fromFlag = flagOrEnv(argc, argv, flag, "");
         return fromFlag.empty() ? cfg.getString(key, fallback) : fromFlag;
     };
-    const std::string gatewayBind = setting("--gateway-bind", "gateway_bind", "0.0.0.0");
+    const std::string gatewayBind = setting("--gateway-bind", "gateway_bind", "127.0.0.1");
+    // Loopback, like the admin port: the engine speaks no TLS, so a client off
+    // this host reaches the port through the sidecar in deploy/tls. Leaving
+    // loopback is a waiver by name, flag or env only, like the others.
+    {
+        const bool plaintextAllowed =
+            flagOrEnvBool(argc, argv, "--gateway-allow-plaintext", "OB_GATEWAY_ALLOW_PLAINTEXT");
+        ConfigValidationResult vr;
+        validateGatewayBind(gatewayBind, plaintextAllowed, vr);
+        if (!vr.ok) {
+            std::cerr << "[Gateway] FATAL: refusing to start:\n";
+            for (const auto& e : vr.errors) std::cerr << "  - " << e << "\n";
+            return 1;
+        }
+        if (!isLoopbackIpv4(gatewayBind)) {
+            std::cerr << "[Gateway] WARNING: the order port listens on " << gatewayBind
+                      << " in plaintext (--gateway-allow-plaintext). Every login secret\n"
+                         "          and order crosses the network unencrypted.\n";
+        }
+    }
     const std::string gatewayPortText = setting("--gateway-port", "gateway_port", "9001");
     uint16_t gatewayPort = 0;
     const char* const gatewayPortEnd = gatewayPortText.data() + gatewayPortText.size();
@@ -333,6 +358,17 @@ int main(int argc, char* argv[]) {
             journalWaived, vr);
         if (!vr.ok) {
             std::cerr << "[ITCH] FATAL: refusing to start:\n";
+            for (const auto& e : vr.errors) std::cerr << "  - " << e << "\n";
+            return 1;
+        }
+    }
+    // Execution reports a session missed, kept for its resume (lane dropcopy).
+    const std::string reportStore = setting("--report-store", "report_store", "");
+    {
+        ConfigValidationResult vr;
+        validateReportStore(reportStore, flagOrEnv(argc, argv, "--journal", "OB_JOURNAL_PATH"), vr);
+        if (!vr.ok) {
+            std::cerr << "[Gateway] FATAL: refusing to start:\n";
             for (const auto& e : vr.errors) std::cerr << "  - " << e << "\n";
             return 1;
         }
@@ -607,6 +643,19 @@ int main(int argc, char* argv[]) {
     // the workers, so before they start.
     TcpGateway gateway(engine);
     gateway.enableExecutionReports();
+    if (!reportStore.empty()) {
+        std::string err;
+        if (!gateway.openReportStore(reportStore, err)) {
+            std::cerr << "[Gateway] FATAL: " << err << " — refusing to start.\n";
+            return 1;
+        }
+        std::cout << "[Gateway] Report store " << reportStore << ": " << gateway.reportsStored()
+                  << " reports held; a session resumes from it"
+                  << (participantAuth.enabled()
+                          ? ""
+                          : " (not with --no-participant-auth: resume needs credentials)")
+                  << "\n";
+    }
     // The ITCH feed fills datagrams; each pass of the event loop sends what it
     // holds (ItchVenueFeed::tick), so no message waits longer than one pass.
     if (ItchVenueFeed* f = itchFeed.get()) gateway.setTickHandler([f] { f->tick(); });
@@ -638,6 +687,15 @@ int main(int argc, char* argv[]) {
     admin.addMetric("gatewaySnapshotsQueued", [&gateway] { return gateway.snapshotsQueued(); });
     admin.addMetric("gatewayBooksAwaitingResync",
                     [&gateway] { return gateway.booksAwaitingResync(); });
+    // Report streams (lane dropcopy); 0 without --report-store. Failed: 1 once
+    // the store stopped taking reports (disk full); Runbook §4.
+    admin.addMetric("gatewayReportsStored", [&gateway] { return gateway.reportsStored(); });
+    admin.addMetric("gatewayReportStoreBytes", [&gateway] { return gateway.reportStoreBytes(); });
+    admin.addMetric("gatewayReportStoreFailed",
+                    [&gateway] { return uint64_t{gateway.reportStoreFailed()}; });
+    admin.addMetric("gatewayResumesServed", [&gateway] { return gateway.resumesServed(); });
+    admin.addMetric("gatewayReportsReplayed", [&gateway] { return gateway.reportsReplayed(); });
+    admin.addMetric("gatewayDropCopySessions", [&gateway] { return gateway.dropCopySessions(); });
     if (ItchVenueFeed* f = itchFeed.get()) {
         admin.addMetric("itchMessagesSent", [f] { return f->messagesSent(); });
         admin.addMetric("itchDatagramsSent", [f] { return f->datagramsSent(); });

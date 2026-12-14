@@ -251,7 +251,11 @@ remainder, an expiry, a kill switch or a session end; `CancelledBySTP`; `Rejecte
 order the book refused after its Ack). Rule 2.5's order holds on the wire. The owner is the
 participant in the order's scoped id; every session whose credential covers it, or that has
 claimed it with authentication off, receives the report. A participant with no live session
-is not told later: the report is dropped and counted (`gateway_reports_undelivered_total`).
+is counted (`gateway_reports_undelivered_total`) and, without a report store, never told.
+With one (`--report-store`), each participant's reports are numbered from 1 with no gaps and
+stored and synced before any socket sees them; a session that resumes after N is sent N+1
+onward, in order, before any live report of that participant, and a drop-copy session hears
+every participant its credential covers and may send no order (Runbook §8, "Report streams").
 
 A request's reports, and the market data it produced, leave only after its journal entries
 are durable; if the journal refused them, nothing about that request is ever shown. This holds
@@ -280,7 +284,9 @@ election deferred by the execution budget or by a non-Continuous state is report
 (Rule 5.6). `Triggered` is not terminal and is not an execution.
 
 **Status: Deliberate — pinned** by `tests/GatewayExecutionReportTest.cpp` and the crossing
-rounds of `tests/CrashRecoveryE2ETest.cpp`. Sync-mode `TcpGateway` sends no reports.
+rounds of `tests/CrashRecoveryE2ETest.cpp`; report streams by
+`tests/GatewayReportReplayTest.cpp` and `tests/OrderEngineDropCopyTest.cpp`. Sync-mode
+`TcpGateway` sends no reports.
 
 ### Rule 2.7 — Once the journal halts, no book changes
 

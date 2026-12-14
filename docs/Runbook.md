@@ -140,6 +140,7 @@ waived by name. Each waiver is a deliberate choice that shows in the log.
 |---|---|---|
 | Admin token | `--admin-token` / `OB_ADMIN_TOKEN` | `--admin-no-auth` |
 | Order-port credentials (§8) | `--participant-credentials` | `--no-participant-auth` |
+| An order port on loopback, with TLS in a sidecar (§8) | `--gateway-bind` (default `127.0.0.1`) | `--gateway-allow-plaintext`: logins and orders cross the network unencrypted |
 | Journal (§7) | `--journal` / `OB_JOURNAL_PATH` | `--no-journal`: every acked order is lost on restart |
 | A price band for every symbol | `instrument.<s>.min_price` / `max_price` (§6) | `--no-price-band`: a symbol without one centres its band on its first rest |
 | A position limit for every participant the order port serves | `participants`, `participant.<id>.position_limit` (§6) | `--no-risk-limits`: a participant without one is unlimited |
@@ -171,7 +172,7 @@ echo $! > /var/lib/orderengine/engine.pid
 # The admin port opens only after the journal is replayed; retry until it answers.
 curl -sf --retry 50 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/readyz
 grep -F "[Engine] Ready for traffic." /var/lib/orderengine/engine.log
-grep -F "Order Gateway listening on 0.0.0.0:9001" /var/lib/orderengine/engine.log
+grep -F "Order Gateway listening on 127.0.0.1:9001" /var/lib/orderengine/engine.log
 ```
 
 ### Flags
@@ -185,7 +186,8 @@ grep -F "Order Gateway listening on 0.0.0.0:9001" /var/lib/orderengine/engine.lo
 | `--admin-token TOKEN` | `OB_ADMIN_TOKEN` | — | Bearer token for every endpoint except `/health` and `/readyz` |
 | `--admin-no-auth` | `OB_ADMIN_NO_AUTH=1` | off | Run the admin port without a token, on purpose |
 | `--gateway-port P` | `OB_GATEWAY_PORT` | 9001 | Order-entry port (§8); 0 picks a free one. Also `gateway_port` in the config file |
-| `--gateway-bind ADDR` | `OB_GATEWAY_BIND` | 0.0.0.0 | Order-entry listen address (IPv4). Also `gateway_bind` |
+| `--gateway-bind ADDR` | `OB_GATEWAY_BIND` | 127.0.0.1 | Order-entry listen address (IPv4). Also `gateway_bind`. Off loopback needs `--gateway-allow-plaintext` |
+| `--gateway-allow-plaintext` | `OB_GATEWAY_ALLOW_PLAINTEXT=1` | off | Let `--gateway-bind` leave loopback: logins and orders cross the network unencrypted, on purpose (§8) |
 | `--participant-credentials FILE` | `OB_PARTICIPANT_CREDENTIALS` | — | Order-port credentials, one per line as `user:secret:id[,id...]` (§8). Also `participant_credentials` |
 | `--no-participant-auth` | `OB_NO_PARTICIPANT_AUTH=1` | off | Accept every claimed participant id on the order port, on purpose |
 | `--config PATH` | `OB_CONFIG_PATH` | — | Config file (§6); one that cannot be read, or has a line that is not `key = value`, is fatal |
@@ -208,6 +210,7 @@ grep -F "Order Gateway listening on 0.0.0.0:9001" /var/lib/orderengine/engine.lo
 | `--itch-snapshot-port P` | `OB_ITCH_SNAPSHOT_PORT` | 0 | SoupBinTCP book snapshots for late joiners; 0 runs none. Also `itch_snapshot_port` |
 | `--itch-snapshot-bind ADDR` | `OB_ITCH_SNAPSHOT_BIND` | 127.0.0.1 | Snapshot listen address (IPv4). Also `itch_snapshot_bind` |
 | `--itch-heartbeat-ms MS` | `OB_ITCH_HEARTBEAT_MS` | 1000 | Heartbeat after this long with nothing sent, 0 to 60000; 0 sends none. Also `itch_heartbeat_ms` |
+| `--report-store PATH` | `OB_REPORT_STORE` | off | Every execution report, numbered per participant, so a session that comes back (after a disconnect or a restart) resumes from it, and drop copies (§8, "Report streams"). Also `report_store` |
 | `--role ROLE` | `OB_NODE_ROLE` | — | Removed with replication; any value refuses to boot (§10) |
 | `--help` | — | — | Print the flags and exit |
 
@@ -227,7 +230,9 @@ Other environment variables `OrderEngine` reads: `OB_CHAOS_INJECT` and
    prints `[Config] FATAL: startup configuration is invalid` with one line per
    problem, each naming its waiver where there is one, and exits 1.
    Then the order port's settings: a gateway port that is not a number is
-   fatal, and so are no credentials without `--no-participant-auth`, an
+   fatal, so is a `--gateway-bind` that is not IPv4 or is off loopback without
+   `--gateway-allow-plaintext` (`[Gateway] FATAL: refusing to start`), and so
+   are no credentials without `--no-participant-auth`, an
    unreadable credentials file and one that holds none (`[Auth] FATAL`), and a
    credentialed participant id with no position limit unless `--no-risk-limits`.
    Then the ITCH flags (§8, "ITCH market-data feed"): a bad value, or an
@@ -277,7 +282,7 @@ for your replay time.
 |---|---|---|
 | `GET /health` | none | `{"status":"ok"}` |
 | `GET /readyz` | none | 200 `{"status":"ready"}`, or 503 before the engine is ready |
-| `GET /metrics` | token | JSON: `submitted`, `processed`, `rateLimited`, `backpressureRejected`, `queueDropped`, `pendingOrders`, the order port's `gatewayReportsDropped`, `gatewaySnapshotsQueued`, `gatewayBooksAwaitingResync`, with `--itch-dest` the ITCH feed's counters (§8), and `e2eLatency` percentiles in ns |
+| `GET /metrics` | token | JSON: `submitted`, `processed`, `rateLimited`, `backpressureRejected`, `queueDropped`, `pendingOrders`, the order port's `gatewayReportsDropped`, `gatewaySnapshotsQueued`, `gatewayBooksAwaitingResync`, the report streams' counters (§8, "Report streams"), with `--itch-dest` the ITCH feed's counters (§8), and `e2eLatency` percentiles in ns |
 | `GET /prometheus` | token | Text exposition of the metrics registry, then every counter `/metrics` lists by name (the order port's and the ITCH feed's), untyped, under the same name |
 | `GET /book?symbolId=N` | token | 10 levels per side and the last trade; 503 `journal_halted` while the journal is halted (§7) |
 | `GET /auction?symbolId=N` | token | Trading state and indicative auction price, paired and imbalance quantity; 503 while halted |
@@ -568,17 +573,21 @@ Execution reports follow unasked (V2, `clientRequestId` 0): a
 outcome of each cancel, modify and replace (MatchingRules Rule 2.6). They leave
 only after the journal entry behind them is synced. A stop's election is
 reported once, as `Triggered` (status value 7), before any fill it makes. A report for a participant with no live session is
-dropped and counted (`gateway_reports_undelivered_total`); a session that stops
-reading is disconnected at 1 MiB of queued output. Order ids are scoped by
+counted (`gateway_reports_undelivered_total`) and, without `--report-store`,
+lost; a session that stops reading is disconnected at 1 MiB of queued output.
+With `--report-store` both get what they missed when they resume ("Report
+streams", below). Order ids are scoped by
 participant: a cancel, modify or replace names the participant that entered
 the order.
 
 | Flag | Environment | Meaning |
 |---|---|---|
 | `--gateway-port P` | `OB_GATEWAY_PORT` | Listen port, default 9001 |
-| `--gateway-bind ADDR` | `OB_GATEWAY_BIND` | Listen address, default `0.0.0.0` |
+| `--gateway-bind ADDR` | `OB_GATEWAY_BIND` | Listen address, default `127.0.0.1` |
+| `--gateway-allow-plaintext` | `OB_GATEWAY_ALLOW_PLAINTEXT=1` | Let the port listen off loopback with no TLS, on purpose |
 | `--participant-credentials FILE` | `OB_PARTICIPANT_CREDENTIALS` | Credentials, one per line as `user:secret:id[,id...]` |
 | `--no-participant-auth` | `OB_NO_PARTICIPANT_AUTH=1` | Accept every claimed participant id, on purpose |
+| `--report-store PATH` | `OB_REPORT_STORE` | Keep every execution report for resume and drop copy (below); off unless set |
 
 It refuses to start with no credentials and no `--no-participant-auth`, and
 with a credentials file that is unreadable or holds no credentials. A file
@@ -604,6 +613,154 @@ reader takes as the symbol's whole book, then an Add entry for each deeper
 level; the reader is right again from there. A subscriber that falls a lap
 behind the ring (`[GAP]` in `MdSubscriber`) gets no snapshot on demand: it has
 nothing to resync from until the next such snapshot or a restart.
+
+### TLS on the order port
+
+`OrderEngine` speaks no TLS. Its order port listens on `127.0.0.1` and refuses
+to boot on any other address unless `--gateway-allow-plaintext` (§3), so a
+client off the host reaches it through a TLS sidecar on the same host:
+stunnel with [`deploy/tls/stunnel.conf`](../deploy/tls/stunnel.conf). That file
+accepts TLS 1.2 and up (1.3 whenever the client offers it) with forward-secret
+AEAD suites only, listens on 9443 and forwards to `127.0.0.1:9001`.
+`docker-compose.yml` runs it as `tls-sidecar` in the engine's network namespace
+and publishes only 9443 for order entry. `GatewayTlsSidecarTest` runs the file
+end to end. The engine logs every client behind the sidecar as `127.0.0.1`;
+stunnel's log has the real address.
+
+Which ports carry what:
+
+| Port | Carries | TLS |
+|---|---|---|
+| Order entry (`--gateway-port`, 9001) | Logins (user and secret) and orders | Required: loopback behind this sidecar, or `--gateway-allow-plaintext` on purpose |
+| Admin (`--port`, 8080) | The bearer token, the book, risk state | Loopback by default. The Docker image widens it for probes; put an HTTPS proxy or ingress in front before exposing it beyond the host (not this sidecar) |
+| ITCH retransmission and snapshots (SoupBinTCP) | Public market data. The login's password field is not checked, so a client need not send one | None needed; loopback by default |
+| ITCH feed and re-requests (MoldUDP64, UDP) | Public market data, no credentials | Not encrypted, by choice: it is what a venue multicasts to every subscriber |
+
+**Issue a certificate.** Your CA signs `server.csr`; for a trial, a private CA
+does. The certificate must name the host clients dial (here `localhost`). Keep
+the key `600`.
+
+```bash
+mkdir -p /etc/orderengine/tls
+(
+  cd /etc/orderengine/tls
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+      -keyout ca.key -out ca.crt -days 365 -subj "/CN=orderengine-trial-ca"
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+      -keyout server.key -out server.csr -subj "/CN=localhost"
+  printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n' > server.ext
+  openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+      -days 90 -extfile server.ext -out server.crt
+  chmod 600 server.key ca.key
+)
+```
+
+**Run it.** From a checkout of this repository, on the engine's host: the
+shipped file with the certificate directory pointed at the one above. stunnel
+stays in the foreground (`foreground = yes`); run it under your supervisor.
+
+```bash
+sed 's#/etc/stunnel/certs/#/etc/orderengine/tls/#' deploy/tls/stunnel.conf \
+    > /etc/orderengine/tls/stunnel.conf
+stdbuf -oL OrderEngine --threads 2 --symbols 2 --port 8080 \
+    --config /etc/orderengine/engine.conf \
+    --journal /var/lib/orderengine/journal.wal \
+    > /var/lib/orderengine/engine.log 2>&1 &
+echo $! > /var/lib/orderengine/engine.pid
+curl -sf --retry 50 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/readyz
+stunnel4 /etc/orderengine/tls/stunnel.conf > /var/lib/orderengine/stunnel.log 2>&1 &
+echo $! > /var/lib/orderengine/stunnel.pid
+until (exec 3<>/dev/tcp/127.0.0.1/9443) 2>/dev/null; do sleep 0.2; done
+```
+
+**Check it.** A handshake that verifies the certificate and negotiates TLS 1.3;
+TLS 1.1 refused; the engine's port answering on loopback only; the date to
+renew by.
+
+```bash
+openssl s_client -connect 127.0.0.1:9443 -servername localhost -brief \
+    -CAfile /etc/orderengine/tls/ca.crt -verify_return_error \
+    < /dev/null > /var/lib/orderengine/tls-check.txt 2>&1 || true
+grep -F "Protocol version: TLSv1.3" /var/lib/orderengine/tls-check.txt
+grep -F "Verification: OK" /var/lib/orderengine/tls-check.txt
+if openssl s_client -connect 127.0.0.1:9443 -tls1_1 -cipher 'DEFAULT:@SECLEVEL=0' \
+    < /dev/null > /dev/null 2>&1; then echo "TLS 1.1 was accepted"; false; fi
+grep -F "Order Gateway listening on 127.0.0.1:9001" /var/lib/orderengine/engine.log
+openssl x509 -in /etc/orderengine/tls/server.crt -noout -enddate
+```
+
+**Rotate the certificate.** Put the new certificate and key in place of the old
+ones, then `SIGHUP` stunnel: it re-reads its configuration and both files, new
+connections get the new certificate, and sessions already open keep theirs. The
+engine is not touched. Check that the certificate served is the file's:
+
+```bash
+(
+  cd /etc/orderengine/tls
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+      -keyout server.key.new -out server.csr -subj "/CN=localhost"
+  openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+      -days 90 -extfile server.ext -out server.crt.new
+  chmod 600 server.key.new
+  mv server.key.new server.key
+  mv server.crt.new server.crt
+)
+kill -HUP "$(cat /var/lib/orderengine/stunnel.pid)"
+served() {
+  openssl s_client -connect 127.0.0.1:9443 -servername localhost < /dev/null 2>/dev/null \
+      | openssl x509 -noout -fingerprint -sha256
+}
+want=$(openssl x509 -in /etc/orderengine/tls/server.crt -noout -fingerprint -sha256)
+for _ in $(seq 50); do [ "$(served)" = "$want" ] && break; sleep 0.2; done
+[ "$(served)" = "$want" ]
+```
+
+A reload that fails (a key that does not match its certificate, a file it cannot
+read) keeps the old configuration and logs the error in stunnel's log; check it
+after every rotation.
+
+**Require client certificates (mTLS).** Uncomment the two lines at the end of
+`stunnel.conf` (`verifyChain = yes` and `CAfile`), mount or copy the CA that
+signs your participants' certificates as `client-ca.crt`, and `SIGHUP`. A
+client without a certificate that chains to it then fails the handshake and
+never reaches the engine; the `user:secret` login still applies on top.
+Revoking one participant's certificate needs a CRL (`CRLfile`), which the
+shipped file does not set.
+
+<!-- runbook-smoke: skip — GatewayTlsSidecarTest turns this switch on and checks both sides -->
+```bash
+sed -i -e 's/^;verifyChain = yes/verifyChain = yes/' \
+       -e 's#^;CAfile = .*#CAfile = /etc/orderengine/tls/client-ca.crt#' \
+    /etc/orderengine/tls/stunnel.conf
+kill -HUP "$(cat /var/lib/orderengine/stunnel.pid)"
+```
+
+**What a client does.** Any TLS client works: connect to the venue's 9443 with
+TLS 1.2 or later, check the certificate against the venue's CA, then speak the
+order protocol unchanged inside it. For a client written to talk plain TCP,
+stunnel in client mode is enough: [`deploy/tls/stunnel-client.conf`](../deploy/tls/stunnel-client.conf)
+listens on the client's own `127.0.0.1:9001` and carries each connection to the
+venue over TLS, checking its certificate and host name (and presenting the
+client's certificate under mTLS).
+
+**When the sidecar is down.** Nothing reaches the order port from off the host:
+clients get connection refused on 9443, and every session that came through the
+sidecar is closed. The engine keeps running and keeps every resting order (a
+disconnect cancels nothing); restart stunnel and clients log in again. In
+compose, `tls-sidecar` lives in the engine container's network namespace:
+`docker compose restart engine-primary` restarts it too, but an engine
+container restarted any other way (its own restart policy) leaves the sidecar
+outside the new namespace, so `docker compose restart tls-sidecar` after it.
+
+Stop both before the next section:
+
+```bash
+kill "$(cat /var/lib/orderengine/stunnel.pid)"
+PID=$(cat /var/lib/orderengine/engine.pid)
+kill -TERM "$PID"
+while kill -0 "$PID" 2>/dev/null; do sleep 0.2; done
+grep -F "[Engine] Shutdown complete." /var/lib/orderengine/engine.log
+```
 
 ### ITCH market-data feed
 
@@ -797,6 +954,105 @@ in a burst (then once a second), a connection that has not logged in within
 all of them are closed, so reconnect later. A snapshot is the book as the
 feed published it, never the engine's live book, which can be ahead.
 
+### Report streams: resume and drop copy
+
+With `--report-store PATH`, each participant's execution reports form a
+stream numbered 1, 2, 3, ... with no gaps, kept in that file across restarts.
+A report is written there and synced before it leaves for any socket, so a
+client never holds a number a restart cannot send again. The wire side is
+"Report streams" in `include/TcpGateway.h`:
+
+- **Resume.** After its login a session sends one resume frame
+  (`GATEWAY_FLAG_RESUME`) per participant: "the reports after N". The Ack's
+  `sequenceId` is the stream's last number; the reports N+1 to it follow in
+  order, paced so the backlog never fills the session's 1 MiB of output, then
+  that participant's live reports, never mixed into the replay. From its first
+  resume a session's reports arrive tagged (`GATEWAY_RESPONSE_FLAG_STREAM`:
+  the response, then its participant and number). A client keeps the last
+  number it processed per participant and resumes after it; one that never
+  sends a resume frame gets exactly the frames it always got.
+- **Refusals** (an Error; the connection stays up): before a login, for a
+  participant the credential does not cover, with `--no-participant-auth`
+  (a claimed participant is no reason to hand out its history), without
+  `--report-store`, and for a point beyond the stream's end. The message names
+  the end; after a store reset (below) streams start again at 1 and the client
+  resumes from 0.
+- **Drop copy.** A credential line with a fourth field `drop-copy` is a drop
+  copy: `audit:secret:100,101:drop-copy` covers participants 100 and 101,
+  `surveillance:secret:*:drop-copy` every participant. Its session hears every
+  report of those participants, tagged, resumes each like any session, and
+  each order it sends (the kill switch included) is refused with an Error. A
+  drop copy acts for nobody, so it needs no position limit. Without a store it
+  still hears them live, numbered 0.
+
+**Where it lives.** A path of its own on the journal's local disk (§2); the
+same path as the journal refuses to boot, as does a directory the engine cannot
+write. A new store's directory is synced when the file is created.
+
+**How big.** A 64-byte header, then one fixed record per report (200 bytes in
+the builds measured: the header names the size, `record=`). A fill makes one
+report per side; an order makes one more for each status change (accepted,
+filled, cancelled). Budget 200 MB per million reports, and 4 bytes of memory
+per report for its index, rebuilt by reading the whole file at boot.
+
+**What it costs.** One write and one sync (`fdatasync`, `F_FULLFSYNC` on macOS)
+per pass of the order port's event loop that released reports, on that loop's
+thread, after the pass's answers and before its reports. A client sending one
+request at a time therefore waits for two syncs per order, the journal's and
+the store's; requests that arrive together share the store's.
+`benchmarks/ReportStoreBenchmark` measures both on your disk.
+
+**Retention.** One file per trading session; the engine never trims or rotates
+it. Rotate between sessions with the engine stopped: move the file to your
+archive and start again, and an empty store is created. Keep archives as long
+as your records policy requires: each holds every report the port sent.
+
+<!-- runbook-smoke: skip — the rotation is shown, not run: the smoke run keeps one engine -->
+```text
+kill -TERM "$(cat /var/lib/orderengine/engine.pid)"     # wait for "Shutdown complete."
+mv /var/lib/orderengine/reports.store /archive/reports-$(date -u +%F).store
+# start as before, with --report-store /var/lib/orderengine/reports.store
+```
+
+**Watching it.** `/metrics` carries `gatewayReportsStored` (every report in
+the store), `gatewayReportStoreBytes`, `gatewayReportStoreFailed` (1: the store
+stopped taking reports), `gatewayResumesServed`, `gatewayReportsReplayed` and
+`gatewayDropCopySessions` (connected now). The boot log names the store and
+how many reports it holds.
+
+```bash
+stdbuf -oL OrderEngine --threads 2 --symbols 2 --port 8080 \
+    --journal /var/lib/orderengine/journal.wal --config /etc/orderengine/engine.conf \
+    --report-store /var/lib/orderengine/reports.store \
+    > /var/lib/orderengine/engine.log 2>&1 &
+echo $! > /var/lib/orderengine/engine.pid
+curl -sf --retry 50 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/readyz
+grep -F "[Gateway] Report store /var/lib/orderengine/reports.store" /var/lib/orderengine/engine.log
+curl -sf -H "Authorization: Bearer $OB_ADMIN_TOKEN" http://127.0.0.1:8080/metrics \
+    | grep -F '"gatewayReportStoreFailed":0'
+kill -TERM "$(cat /var/lib/orderengine/engine.pid)"
+while kill -0 "$(cat /var/lib/orderengine/engine.pid)" 2>/dev/null; do sleep 0.2; done
+```
+
+**When the disk fills.** A write or sync the store cannot make is cut back to
+its last whole record and logged as `report_store_failed`;
+`gatewayReportStoreFailed` turns 1. From then on every report is withheld (a
+client never sees one the store does not hold) and every request on the order
+port is refused with "report store failed; restart required", as a halted
+journal refuses them. Free space, stop the engine and start it: the store
+reopens, a torn tail from a crash is cut (`report_store_torn_tail`) and
+numbering carries on from the last stored report. The reports withheld in
+between are lost; the book and the journal are not affected.
+
+**What it does not hold.** A report the order port's queue dropped under load
+(`gatewayReportsDropped`) never reaches the store: its participant gets
+nothing for it and sees no gap, because numbers are given as reports are
+stored. A report released but not yet stored when the process dies (at most
+what one pass of the event loop releases) is lost as well: a restart replays
+the journal into the books and replay produces no reports. A store with a
+damaged record that has whole records after it refuses to boot, naming the
+record; so does a store written by a build with another report layout.
+
 ---
 
 ## 9. Incident quick reference
@@ -808,10 +1064,13 @@ feed published it, never the engine's live book, which can be ahead.
 | `OrderEngine` probes refused for a long time after a restart | Journal size | Replay runs before the admin port opens; check `JournalReplayCLI --stats` on a copy |
 | `[Journal] HALTED: ... failed`, every request answered `JournalHalted` | Disk space, I/O errors | §7 "Write failures": fix the disk and restart |
 | `[Journal] REFUSING TO APPEND` | The repair line in the message | §7; keep a copy of the file before truncating |
+| Clients cannot connect, or their TLS handshake fails | stunnel's log; `openssl s_client -connect HOST:9443` | §8, "TLS on the order port": the sidecar down, a certificate expired or not naming the host clients dial, or mTLS on without a client certificate |
 | Webhook alerts never arrive | Startup `[Alert]` line | Only `http://` is delivered; check the sidecar |
 | A client keeps trading after a kill message | Nothing is wrong | The kill is a one-shot cancel, not a halt (§8) |
 | An ITCH subscriber stays behind a gap | Its retransmission requests, `itchRequestsThrottled` | No `--itch-retransmit-port` or `--itch-request-port` means no recovery; a UDP request for a range not held gets no answer; an End of Session (`Z`) answer means the rest of the range is gone, and the books wait for their resync markers (§8, "ITCH market-data feed") |
 | `[ITCH] HALTED:` on stderr, `itchHalted` 1 on `/metrics` | The `--itch-seq-file` directory | Fix it and restart; the feed sends nothing until then (§8) |
+| Every request answered "report store failed; restart required", `gatewayReportStoreFailed` 1 | `report_store_failed` in the log, the `--report-store` disk | Free space and restart; reports withheld meanwhile are lost (§8, "Report streams") |
+| A client's resume answered "beyond the end of participant N's stream" | Whether the store was rotated or replaced | Streams restart at 1 after a rotation: the client resumes from 0 (§8) |
 
 Trading behaviour (STP, the circuit breaker, auctions, order types) is in
 [MatchingRules.md](./MatchingRules.md).
@@ -875,8 +1134,11 @@ copy of `config/engine.conf.example`: bands for symbols 0-3, position limits for
 participants 100 and 101) and `OB_JOURNAL_PATH=/app/journal/engine.wal` on a
 volume. `docker-compose.yml` uses `/app/journal/primary.wal`, mounts
 `OB_ENGINE_CONFIG` (default `config/engine.conf.example`) over the image's
-config, publishes 8080 and 9001, and requires `OB_ADMIN_TOKEN` and
-`OB_PARTICIPANT_CREDENTIALS_FILE`. Every participant id in the credentials file
+config, publishes 8080 and, for order entry, only 9443: its `tls-sidecar`
+service runs `deploy/tls` in the engine's network namespace in front of the
+engine's `127.0.0.1:9001` (§8, "TLS on the order port"). It requires
+`OB_ADMIN_TOKEN`, `OB_PARTICIPANT_CREDENTIALS_FILE` and `OB_TLS_CERT_DIR` (a
+directory with `server.crt` and `server.key`). Every participant id in the credentials file
 needs a position limit in that config, or the engine refuses to start (§3). Its
 `md-subscriber` shares the engine's IPC namespace and reads the `orderbook_md`
 segment the engine creates.
@@ -885,6 +1147,7 @@ segment the engine creates.
 ```bash
 OB_ADMIN_TOKEN=$(openssl rand -hex 32) \
 OB_PARTICIPANT_CREDENTIALS_FILE=/etc/orderengine/participants.cred \
+OB_TLS_CERT_DIR=/etc/orderengine/tls \
     docker compose up -d
 curl -sf http://localhost:8080/health
 ```

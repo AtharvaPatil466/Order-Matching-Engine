@@ -163,6 +163,16 @@ set_tests_properties(GatewayRequiresCredentialsTest PROPERTIES
     TIMEOUT 180
     LABELS "project;security")
 
+# Lane tls: the order port binds loopback by default, and a non-loopback bind
+# refuses to boot unless --gateway-allow-plaintext names the risk. The engine
+# speaks no TLS; the sidecar in deploy/tls does (GatewayTlsSidecarTest).
+add_test(NAME GatewayRefusesPlaintextTest
+         COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/gateway_refuses_plaintext.sh
+                 $<TARGET_FILE:OrderEngine>)
+set_tests_properties(GatewayRefusesPlaintextTest PROPERTIES
+    TIMEOUT 300
+    LABELS "project;security")
+
 # Nobody's orders but the clients'. The engine used to submit 200 Limit orders
 # per symbol as participants 1 and 2 before announcing readiness, and served them
 # on /book. Driven against the real binary and read through /book, because the
@@ -985,6 +995,31 @@ add_test(NAME OrderEngineGatewayTest
 set_tests_properties(OrderEngineGatewayTest PROPERTIES TIMEOUT 120
                      LABELS "project;recovery;security;integration")
 
+# Lane tls: OrderEngine on its loopback order port behind the shipped stunnel
+# sidecar (deploy/tls): login, orders, acks and an execution report through
+# TLS; plaintext to the TLS port and the engine's port off loopback both fail;
+# TLS 1.2+ with the config's suites only; the mTLS switch. Needs stunnel and
+# openssl, which CI's "Ubuntu io_uring Journal" lane installs. Free ports.
+add_executable(GatewayTlsSidecarTest GatewayTlsSidecarTest.cpp)
+target_link_libraries(GatewayTlsSidecarTest PRIVATE OrderMatcher)
+enable_assertions(GatewayTlsSidecarTest)
+add_test(NAME GatewayTlsSidecarTest
+         COMMAND GatewayTlsSidecarTest $<TARGET_FILE:OrderEngine> ${CMAKE_SOURCE_DIR}/deploy/tls)
+set_tests_properties(GatewayTlsSidecarTest PROPERTIES TIMEOUT 180
+                     SKIP_RETURN_CODE 77  # skip-ok: exits 77 only without stunnel/openssl or an address off loopback
+                     LABELS "project;security;integration")
+
+# Lane dropcopy: OrderEngine with --report-store and a drop-copy credential; a
+# fill missed before kill -9 is resumed after the restart. Ports 31800-31809
+# (order entry) and 31850-31859 (admin), below the ephemeral range.
+add_executable(OrderEngineDropCopyTest OrderEngineDropCopyTest.cpp)
+target_link_libraries(OrderEngineDropCopyTest PRIVATE OrderMatcher)
+enable_assertions(OrderEngineDropCopyTest)
+add_test(NAME OrderEngineDropCopyTest
+         COMMAND OrderEngineDropCopyTest $<TARGET_FILE:OrderEngine>)
+set_tests_properties(OrderEngineDropCopyTest PROPERTIES TIMEOUT 120
+                     LABELS "project;recovery;security;integration")
+
 # Roadmap 1.3-C4 (2.8): kill -9 OrderEngine at a random point in a stream of
 # adds and cancels, restart on the same journal, and require every acknowledged
 # order present and every acknowledged cancel still applied. Ports 31540-31559.
@@ -1797,6 +1832,22 @@ target_link_libraries(GatewayExecutionReportTest PRIVATE OrderMatcher)
 enable_assertions(GatewayExecutionReportTest)
 add_test(NAME GatewayExecutionReportTest COMMAND GatewayExecutionReportTest)
 set_tests_properties(GatewayExecutionReportTest PROPERTIES TIMEOUT 120 LABELS "project;integration;recovery")
+
+# Lane dropcopy: a participant that reconnects, restarts or was reaped for not
+# reading resumes its report stream and gets what it missed, once, in order; a
+# drop copy hears the participants it covers and sends no order.
+add_executable(GatewayReportReplayTest GatewayReportReplayTest.cpp)
+target_link_libraries(GatewayReportReplayTest PRIVATE OrderMatcher)
+enable_assertions(GatewayReportReplayTest)
+add_test(NAME GatewayReportReplayTest COMMAND GatewayReportReplayTest)
+set_tests_properties(GatewayReportReplayTest PROPERTIES TIMEOUT 180 LABELS "project;integration;recovery")
+
+# The report store's file: numbering across reopen, torn tail cut, damage refused.
+add_executable(ReportStoreTest ReportStoreTest.cpp)
+target_link_libraries(ReportStoreTest PRIVATE OrderMatcher)
+enable_assertions(ReportStoreTest)
+add_test(NAME ReportStoreTest COMMAND ReportStoreTest)
+set_tests_properties(ReportStoreTest PROPERTIES TIMEOUT 60 LABELS "project;recovery")
 
 # Market-data round: a feed behind the gateway's durable report path hears
 # trading-state changes, and events the report queue drops are repaired by a

@@ -55,3 +55,6 @@ __pycache__/
 
 # Generated knowledge-graph cache (regenerable via /graphify)
 graphify-out/
+
+# scripts/soak_test.sh output
+/soak_results/

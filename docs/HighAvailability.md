@@ -112,7 +112,7 @@ Two things the journal did not have when this was written, both phase 0 and both
 - **A global index that survives a checkpoint.** `JournalEntry::sequenceNumber` counts from 1 in each file, and a checkpoint renumbers its records (`include/Journal.h`, `tail[i].sequenceNumber = preparedRecords_ + i + 1`). Replication needs a position that means the same record on every node. Format v4 adds a **term** and a **log index** to each record (inside the CRC); a checkpoint records the index and term it covers, and the records after it continue the index. A v3 file reads as term 0 with index = position.
 - **A term per record.** It tells two nodes' journals apart where they diverged (the consistency check, §5.2) and lets a node refuse a stale stream (§5.4).
 
-**Determinism is a requirement, not an assumption.** Phase 0 adds a test that feeds one engine's journal to a second engine with events on and requires the same events, byte for byte, in the same per-participant order (§6.2).
+**Determinism is a requirement, not an assumption.** Phase 0 added `ReportDeterminismTest`, which feeds one engine's journal to a second engine with events on and requires the same events, byte for byte, in the same per-participant order (§6.2).
 
 Alternatives: ship book snapshots (large, and the old add-only resync shows how easily a snapshot path drifts from the live one); ship the order port's input (the requests before matching): not enough, because the engine's own cancels and session transitions are decided on the primary's clock and must be journaled anyway.
 
@@ -290,7 +290,7 @@ Each phase is one lane. Every phase keeps existing clients working unchanged and
 
 ### Phase 0: the journal becomes replicable (single node)
 
-> **Built:** format v4 and the term store (`JournalFormatV4Test`, `JournalIndexAcrossCheckpointTest`, `TermStoreTest`). The term store holds the term only; a vote is phase 2's to add. The term file is `<journal>.term`, with no flag.
+> **Built:** format v4 and the term store (`JournalFormatV4Test`, `JournalIndexAcrossCheckpointTest`, `TermStoreTest`), and reports numbered in journal order and made again after a crash (`ReportDeterminismTest`, `ReportRegenerationTest`; the store marks the index it holds reports through, rather than naming an index on each). The term store holds the term only; a vote is phase 2's to add. The term file is `<journal>.term`, with no flag.
 
 - **Files:** `include/Journal.h` (format v4: term and log index per record inside the CRC; a checkpoint's covered index and term), `include/JournalBoot.h`, `src/MatchingEngine.cpp` (`checkpointInternal`, replay with events on), new `include/TermStore.h` (the durable term and vote, the sequence-file pattern), `src/TcpGateway.cpp` and `include/TcpGateway.h` (events carry their record's index and ordinal; reports released and numbered in journal order), `include/ReportStore.h` (each stored report names its record's index), `tools/` (journal tools read v4).
 - **Tests:** `JournalFormatV4Test` (v3 reads as term 0; v4 refused by a v3 build), `JournalIndexAcrossCheckpointTest`, `TermStoreTest` (a crash between write and rename never regresses the term), `ReportDeterminismTest` (two engines, one live and one replaying its journal with events on, give byte-identical per-participant report streams and ITCH messages over a random flow on several symbols), `ReportRegenerationTest` (kill -9 between a record's sync and its report's store: the restart regenerates the report with its number).

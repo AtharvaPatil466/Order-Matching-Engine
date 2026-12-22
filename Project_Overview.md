@@ -321,7 +321,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 2. The short mode is the ctest `SoakShort`, labelled `soak` and not `project`, so CI does not run it: it takes minutes of clock time and four fixed ports. No scheduled workflow was added. `SoakHarnessSelfTest` (label `project`) checks the judging rules.
 3. Its thresholds (Runbook §12) are set to catch a leak or a loss on a shared host, not to measure: RSS growth projected over a day, a few fds or threads, a fourfold drift of the median round trip, bytes per request outside two thirds to one and a half times the start. The p99 drift is a warning only.
 4. Rate-limit and backpressure refusals are recorded, not failures (the client is told); ITCH gaps on loopback UDP are not judged; reports to an absent session are not failures with the report store on (it replays them).
-5. Reports a kill -9 loses between their release and the store's sync (§10) are counted and reported, not failed. What fails is an acked order missing from the journal, an order the journal holds that its owner was told had ended, a stream gap or duplicate, a drop copy that differs, or a book that differs from the reports.
+5. A report a kill -9 loses is a failure, now that a restart makes again those the store had not synced (lane reports below); the summary counts them. What else fails is an acked order missing from the journal, an order the journal holds that its owner was told had ended, a stream gap or duplicate, a drop copy that differs, or a book that differs from the reports.
 6. `benchmarks/RealisticWorkload.h` is not reused: it pre-generates a fixed stream on one symbol with cancels only. The harness draws a similar mix online, with replaces, IOC, market, DAY and GTD orders, on several symbols.
 7. A run of a day or more schedules the close for 23:58 UTC and the next day's open inside the run, so the market is closed for the rest of that night; the long run is best started just after midnight UTC on a weekday.
 8. The soak found the order port closing a listen-only drop copy every minute; a drop copy is now exempt from the idle timeout, and TCP keepalive finds one whose peer has gone. Two client rules stay, in `include/TcpGateway.h` and Runbook §12: a participant's session that sends nothing for a minute is closed (it can send a heartbeat since lane edge), and a client drops the live reports it hears between its login and its resume's Ack, which the replay repeats.
@@ -332,7 +332,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 3. The operator triggers a promotion (`POST /promote`, which runs a vote); automatic elections are an optional last phase. Safety does not depend on the trigger: the model promotes any node at any moment.
 4. An ack waits until the record is durable on the primary and on one of two replicas; a primary without a quorum stops acking and never falls back to asynchronous replication by itself.
 5. A primary that hears of a newer term halts its order port and restarts as a replica, rather than rolling its book back.
-6. Execution reports are to be numbered in journal order so every node derives the same streams and a client resumes against the new primary; this also lets a restart regenerate a report that was released but not stored.
+6. Execution reports are numbered in journal order (built, lane reports below) so every node derives the same streams and a client resumes against the new primary; this also lets a restart make again a report that was released but not stored.
 7. Market data starts a new MoldUDP64 session per term, from 1, with the snapshot service; subscribers may miss the old primary's last trade messages.
 8. Clients find the new primary through one floating address, so existing clients need no change.
 9. Phase 1, a warm standby with an asynchronous stream, ships with a stated loss window and requires killing the old primary before promoting; skipping it for the quorum phase is the alternative.
@@ -435,8 +435,7 @@ Open on this commit.
 - Trace validation is sampled, limited to limit orders and their amendments, and drives `OrderBook` only.
 
 **High availability (lane ha)**
-- A single node: losing its host or disk stops trading until the journal is recovered on another machine by hand. The replicated journal that would remove this is designed in `docs/HighAvailability.md` (phases 0 to 5, each sized for one lane) and only its protocol is model-checked, at three nodes and journals of one or two records; no phase is implemented.
-- Today's single-node gap the design's phase 0 closes first: a report released but not yet stored when the process dies is lost (§3).
+- A single node: losing its host or disk stops trading until the journal is recovered on another machine by hand. The replicated journal that would remove this is designed in `docs/HighAvailability.md` (phases 0 to 5, each sized for one lane) and only its protocol is model-checked, at three nodes and journals of one or two records. Phase 0, which makes one node's journal replicable, is built; nothing is replicated yet.
 
 **Research**
 - The BCS paper's Exp 4 does not reproduce on the current engine, and its headline is gross of fees (§8).

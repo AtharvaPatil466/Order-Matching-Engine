@@ -1215,7 +1215,7 @@ record; so does a store written by a build with another report layout.
 | A client keeps trading after a kill message | Nothing is wrong | The kill is a one-shot cancel, not a halt (§8) |
 | An ITCH subscriber stays behind a gap | Its retransmission requests, `itchRequestsThrottled` | No `--itch-retransmit-port` or `--itch-request-port` means no recovery; a UDP request for a range not held gets no answer; an End of Session (`Z`) answer means the rest of the range is gone, and the books wait for their resync markers (§8, "ITCH market-data feed") |
 | `[ITCH] HALTED:` on stderr, `itchHalted` 1 on `/metrics` | The `--itch-seq-file` directory | Fix it and restart; the feed sends nothing until then (§8) |
-| Every request answered "report store failed; restart required", `gatewayReportStoreFailed` 1 | `report_store_failed` in the log, the `--report-store` disk | Free space and restart; reports withheld meanwhile are lost (§8, "Report streams") |
+| Every request answered "report store failed; restart required", `gatewayReportStoreFailed` 1 | `report_store_failed` in the log, the `--report-store` disk | Free space and restart; the boot makes the reports withheld meanwhile again from the journal (§8, "Report streams") |
 | A client's resume answered "beyond the end of participant N's stream" | Whether the store was rotated or replaced | Streams restart at 1 after a rotation: the client resumes from 0 (§8) |
 
 Trading behaviour (STP, the circuit breaker, auctions, order types) is in

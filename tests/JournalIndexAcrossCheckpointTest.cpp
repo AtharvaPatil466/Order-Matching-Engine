@@ -248,6 +248,7 @@ void testRefusedWriteLeavesNoGap() {
         Journal j(path, Journal::SyncPolicy::GroupCommit, 4);
         j.setMaxCommitDelay(std::chrono::hours(1));
         for (int i = 0; i < 4; ++i) appendNext(j);   // committed: 10..13
+        j.flush();   // on io_uring the batch may still be in flight, and uncounted
         const rlim_t limit = j.bytesOnDisk() + 2 * sizeof(JournalEntry) + 10;
         const struct rlimit rl{limit, limit};
         if (::setrlimit(RLIMIT_FSIZE, &rl) != 0) ::_exit(3);
@@ -259,6 +260,9 @@ void testRefusedWriteLeavesNoGap() {
     assert(::waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     {
         Journal j(path);
+        if (j.lastIndex() != 13)
+            std::printf("  after the restart: index %llu, expected 13\n",
+                        static_cast<unsigned long long>(j.lastIndex()));
         assert(j.lastIndex() == 13 && "the refused batch's indexes were kept");
         appendNext(j);
         j.flush();

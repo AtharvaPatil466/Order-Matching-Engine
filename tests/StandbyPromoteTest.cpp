@@ -14,6 +14,7 @@
 //   ahead     a store ahead of the journal: no report number is used twice
 //   idle      while it follows it admits nothing, expires nothing and journals
 //             nothing of its own (invariant 6)
+//   day sweep a session's end cancels DAY orders by the primary's records alone
 
 #include "ParticipantAuth.h"
 #include "StandbyNode.h"
@@ -133,7 +134,10 @@ void itPromotes() {
                   n.standby->status().role == ReplicationStatus::Role::Primary, "and it is open");
         CHECK(!fs::exists(Standby::markPath(f.journal)), "it is nobody's standby");
         std::string err;
-        CHECK(!n.standby->append({log.data(), 1}, err), "it takes nothing of the old primary's");
+        // What the old primary would have sent next, which its journal would take.
+        JournalEntry late = log.back();
+        late.logIndex = log.size() + 1;
+        CHECK(!n.standby->append({&late, 1}, err), "it takes nothing of the old primary's");
         CHECK(n.standby->promote(term, err) && term == 2 && n.opened == 1, "asked twice, done once");
 
         CHECK(n.engine.submitOrder(2, gatewayOrderId(1, 500), 1, Side::Buy, 1000, 5, OrderType::Limit).isAccepted(),
@@ -380,6 +384,37 @@ void whileItFollowsItDoesNothingOfItsOwn() {
     std::puts("PASS idle");
 }
 
+// The session's end arrives as the primary's records: the close, then a cancel
+// for each DAY order. Between the two the standby has closed and swept nothing.
+void itLeavesTheDaySweepToThePrimary() {
+    Files p("sweep_primary"), f("sweep");
+    const OrderId day = gatewayOrderId(1, 7);
+    {
+        MatchingEngine e;
+        configureNode(e);
+        CHECK(boot(e, p.journal, false) == 0, "boot");
+        e.start();
+        CHECK(e.submitOrder(0, day, 1, Side::Buy, 1000, 5, OrderType::Limit, 0, 0, TimeInForce::DAY)
+                  .isAccepted(), "a DAY order");
+        (void)e.endTradingSession({0});
+        CHECK(!e.getOrderBook(0)->getOrder(day), "the primary sweeps it");
+        e.stop();
+    }
+    const std::vector<JournalEntry> log = logOf(p.journal);
+    size_t close = 0;
+    while (log[close].entryType != JournalEntry::Type::TradingStateChange) ++close;
+    CHECK(close + 1 < log.size(), "the sweep's cancel follows the close");
+    Node n(f);
+    CHECK(n.ok(), n.err.c_str());
+    CHECK(n.standby->append({log.data(), close + 1}, n.err), n.err.c_str());
+    CHECK(n.engine.getOrderBook(0)->getTradingState() == TradingState::PostClose, "it has closed");
+    CHECK(n.engine.getOrderBook(0)->getOrder(day), "it swept by itself");
+    CHECK(logOf(f.journal).size() == close + 1, "and journaled it");
+    CHECK(n.standby->append({log.data() + close + 1, log.size() - close - 1}, n.err), n.err.c_str());
+    CHECK(!n.engine.getOrderBook(0)->getOrder(day), "the primary's cancel takes it");
+    std::puts("PASS day sweep");
+}
+
 }  // namespace
 
 int main() {
@@ -391,5 +426,6 @@ int main() {
     itIsPromotedWhileRecordsArrive();
     noReportNumberIsUsedTwice();
     whileItFollowsItDoesNothingOfItsOwn();
+    itLeavesTheDaySweepToThePrimary();
     return 0;
 }

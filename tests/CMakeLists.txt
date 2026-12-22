@@ -2134,3 +2134,8 @@ target_link_libraries(StandbyPromoteTest PRIVATE OrderMatcher)
 enable_assertions(StandbyPromoteTest)
 add_test(NAME StandbyPromoteTest COMMAND StandbyPromoteTest)
 set_tests_properties(StandbyPromoteTest PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")
+
+# The same on the real binary: what main.cpp opens at a promotion and not before.
+add_test(NAME EngineStandbyTest
+         COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/engine_standby.py $<TARGET_FILE:OrderEngine>)
+set_tests_properties(EngineStandbyTest PROPERTIES TIMEOUT 900 LABELS "project;integration;recovery")

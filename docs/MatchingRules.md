@@ -93,7 +93,7 @@ truncate the product back to `Price`, and compare integers from then on.
 > `src/OrderBook.cpp:375-377` and `src/OrderBook.cpp:604-606` — price band. Both sites carry
 > the comment *"Use integer math against an absolute deviation rather than floating-point
 > ratio to keep the check exact at the tick grid and stable under hot-loop reordering."*
-> `src/OrderBook.cpp:1127-1128` — market-order protection bound, same shape.
+> `src/OrderBook.cpp:1137-1138` — market-order protection bound, same shape.
 
 The one genuine floating-point **ratio** is the circuit-breaker deviation. Both its operands
 are `int64_t`; the division to a ratio is the only floating-point step, and its result is
@@ -111,9 +111,9 @@ The proportional share each resting order receives at a price level is computed 
 `double` and truncated toward zero. The DMM/LMM floor is likewise a `double` multiply,
 rounded half-up.
 
-> `src/OrderBook.cpp:1542-1544` —
+> `src/OrderBook.cpp:1553-1555` —
 > `share = static_cast<Quantity>(static_cast<double>(avail) / totalLevelQty * toFill)`
-> `src/OrderBook.cpp:1559` — `floor = static_cast<Quantity>(avail * DMM_FLOOR_PCT + 0.5)`
+> `src/OrderBook.cpp:1570` — `floor = static_cast<Quantity>(avail * DMM_FLOOR_PCT + 0.5)`
 
 This is a **quantity**, not a price, so it does not compromise Rule 1.1. It does mean
 allocation is only exact while quantities stay below 2^53. At realistic venue sizes that is
@@ -176,8 +176,8 @@ book construction or by `setMatchAlgorithm`, and the same branch selects it at e
 entry point.
 
 > `include/Types.h:187-190` — `enum class MatchAlgorithm { PriceTime, ProRata }`
-> `src/OrderBook.cpp:1014-1017` — the branch in `addOrder`
-> `src/OrderBook.cpp:2073-2076` — the same branch in `cancelReplace`
+> `src/OrderBook.cpp:1023-1026` — the branch in `addOrder`
+> `src/OrderBook.cpp:2084-2087` — the same branch in `cancelReplace`
 
 ### Rule 2.2 — Price priority is absolute in both algorithms
 
@@ -185,7 +185,7 @@ Both algorithms consume the opposite book strictly one price level at a time, be
 and stop the moment the next best level is worse than the incoming order's limit. Neither
 algorithm ever allocates across two price levels simultaneously.
 
-> `src/OrderBook.cpp:1256-1262` (price-time) and `src/OrderBook.cpp:1449-1454` (pro-rata)
+> `src/OrderBook.cpp:1266-1272` (price-time) and `src/OrderBook.cpp:1460-1465` (pro-rata)
 
 ### Rule 2.3 — Within a price level, price-time is strict FIFO by book-entry time
 
@@ -200,21 +200,21 @@ Pro-rata at one level runs in this exact order:
 1. **STP pre-pass** (see [§4](#4-self-trade-prevention)). If it removed or reduced anything,
    abandon everything computed so far and restart at step 2 from the new book state.
 2. Sum the **available** quantity of every order at the level. Available means the displayed
-   slice for an iceberg and the full leaves for everything else (`src/OrderBook.cpp:1521-1524`).
-3. `toFill = min(incoming leaves, level total)` (`src/OrderBook.cpp:1531`).
+   slice for an iceberg and the full leaves for everything else (`src/OrderBook.cpp:1532-1535`).
+3. `toFill = min(incoming leaves, level total)` (`src/OrderBook.cpp:1542`).
 4. For **every** order at the level in list order, `share = floor(available / total × toFill)`.
    This used to stop at the first 1024 orders — see [defect B1](#b1--pro-rata-silently-allocates-only-the-first-1024-orders-at-a-level-fixed).
 5. **DMM/LMM floor.** Any order whose owner is a Designated or Lead Market Maker is topped up
    to at least 40% of its available quantity (capped at `toFill`). The top-up is *taken from*
    Regular participants' allocations, first-come in list order, and does not create new
-   volume (`src/OrderBook.cpp:1549-1576`).
+   volume (`src/OrderBook.cpp:1560-1587`).
 6. **Rounding remainder.** `toFill − Σ shares` is distributed in two passes: DMM/LMM first, in
-   list order, then Regular, in list order (`src/OrderBook.cpp:1578-1599`). This is the only
+   list order, then Regular, in list order (`src/OrderBook.cpp:1589-1610`). This is the only
    point at which queue position affects a pro-rata outcome.
 7. Execute every non-zero allocation. Zero allocations produce no trade and no message
-   (`src/OrderBook.cpp:1605-1606`).
+   (`src/OrderBook.cpp:1616-1617`).
 
-> The 40% floor is `src/OrderBook.cpp:1553` — `static constexpr double DMM_FLOOR_PCT = 0.40;`
+> The 40% floor is `src/OrderBook.cpp:1564` — `static constexpr double DMM_FLOOR_PCT = 0.40;`
 
 **Status: Deliberate — pinned, partly uncommented.** The mechanics are pinned by
 `tests/TestLmmDmmAllocation.cpp` (DMM floor, large and small incoming, Regular-only
@@ -418,9 +418,9 @@ slice of an iceberg in a single fill, under either algorithm. In pro-rata the sl
 the **allocation weight**: the hidden reserve contributes nothing to the level total and
 nothing to the ratio.
 
-> `src/OrderBook.cpp:1334-1335` (price-time: `available` is `visibleQty` for an iceberg)
-> `src/OrderBook.cpp:1521-1524` (pro-rata: the level total sums `visibleQty` for an iceberg)
-> `src/OrderBook.cpp:1540-1541` (pro-rata: so does each order's numerator)
+> `src/OrderBook.cpp:1345-1346` (price-time: `available` is `visibleQty` for an iceberg)
+> `src/OrderBook.cpp:1532-1535` (pro-rata: the level total sums `visibleQty` for an iceberg)
+> `src/OrderBook.cpp:1551-1552` (pro-rata: so does each order's numerator)
 
 This is the answer to "displayed or total?": **displayed, for both the fill cap and the
 pro-rata weight.**
@@ -442,7 +442,7 @@ to be treated as a **new arrival**. It is unlinked from its position and appende
 of its price level. Any order that arrived after the iceberg was originally placed, but
 before the refresh, now fills ahead of it.
 
-> `src/OrderBook.cpp:1390-1404` — `level->remove(bookOrder); level->push_back(bookOrder);`
+> `src/OrderBook.cpp:1401-1415` — `level->remove(bookOrder); level->push_back(bookOrder);`
 
 **Status: Deliberate — commented and pinned.** The code cites the convention by name, and
 `tests/TestOrderBook.cpp:853` (`IcebergPriority_PriceTime_LosesPriorityOnRefresh`) fails if
@@ -462,7 +462,7 @@ slice as a new order for time priority. This engine matches that.
 Under pro-rata, the slice is replenished **in place**. The order does not move in the level
 list.
 
-> `src/OrderBook.cpp:1645-1663`
+> `src/OrderBook.cpp:1656-1674`
 
 The engine's stated reasoning: pro-rata allocates by volume weight, not by time, so list
 position affects nothing except the rounding-remainder distribution (Rule 2.4 step 6). An
@@ -488,9 +488,9 @@ The uncross is the one place where the reserve is exposed. An auction fills agai
 quantity at once. The slice is re-derived and re-announced after every fill so the public
 feed can follow a fill that exceeded the slice it was displaying.
 
-> `src/OrderBook.cpp:2477-2483` (`resliceIceberg`)
-> `src/OrderBook.cpp:2574` — `fillQty = min({buyer->remainingQty, seller->remainingQty, remainingVolume})`
-> `src/OrderBook.cpp:2790-2792` — price discovery likewise sums `remainingQty`, so hidden size
+> `src/OrderBook.cpp:2488-2494` (`resliceIceberg`)
+> `src/OrderBook.cpp:2585` — `fillQty = min({buyer->remainingQty, seller->remainingQty, remainingVolume})`
+> `src/OrderBook.cpp:2801-2803` — price discovery likewise sums `remainingQty`, so hidden size
 > counts toward the discovered volume and the published imbalance.
 
 **Status: Deliberate — commented and pinned.** `tests/CriticalFixesTest.cpp:1100`.
@@ -551,8 +551,8 @@ every same-participant order it finds. If that pass removed or reduced anything,
 and remainder and recomputes them from the post-STP book. If the level was emptied entirely,
 the same `continue` picks up the next best price.
 
-> `src/OrderBook.cpp:1458-1518` — the pre-pass
-> `src/OrderBook.cpp:1513-1517` — *"Quantities at this level moved: restart the outer loop so
+> `src/OrderBook.cpp:1469-1529` — the pre-pass
+> `src/OrderBook.cpp:1524-1528` — *"Quantities at this level moved: restart the outer loop so
 > the level totals and allocations are computed from the new state."*
 
 Two properties fall out of doing it first rather than inline:
@@ -561,7 +561,7 @@ Two properties fall out of doing it first rather than inline:
   included an order STP subsequently removed.
 - **No use-after-free.** Removing a resting order mid-allocation-walk would free the node
   whose `->next` the loop is about to read. The pre-pass reads `o->next` before any teardown
-  (`src/OrderBook.cpp:1473`).
+  (`src/OrderBook.cpp:1484`).
 
 **Status: Deliberate — commented and pinned.**
 `tests/StpSemanticsTest.cpp:363` (`CancelRestingRemovesMakerAndLetsTakerContinue`) is the
@@ -582,17 +582,17 @@ The price-time path has no pre-pass and needs none: it takes one resting order a
 there is no batch of ratios to invalidate. `CancelResting` and `DecreaseResting` `continue`
 to the next resting order; every other action stops the sweep.
 
-> `src/OrderBook.cpp:1275-1331`
+> `src/OrderBook.cpp:1285-1342`
 
 The `switch` has **no `default:` case**, deliberately. A missing case is a `-Wswitch -Werror`
-compile error rather than a new silent phantom fill (`src/OrderBook.cpp:1283-1288`).
+compile error rather than a new silent phantom fill (`src/OrderBook.cpp:1293-1298`).
 
 The whole block is skipped on the common path by an O(1) per-participant occupancy counter
 that answers "does this participant have *any* resting order in this book?" without a scan.
 The counter can overcount (harmless extra STP pass) but never undercount, so a self-trade
 cannot slip past it.
 
-> `src/OrderBook.cpp:1133-1157`; parity between the counter and a brute-force rescan is
+> `src/OrderBook.cpp:1143-1167`; parity between the counter and a brute-force rescan is
 > asserted in `tests/StpOccupancyTest.cpp`.
 
 ### Rule 4.4 — In an auction cross, "incoming" means the later-arriving order
@@ -736,7 +736,7 @@ order, or one repriced replace, can execute up to 128 elections in total.
 
 > `include/OrderBook.h:645` — the constant, with the full measurement table at
 > `include/OrderBook.h:612-644`
-> `src/OrderBook.cpp:2257-2263` and `src/OrderBook.cpp:2347-2351` — the two budget checks
+> `src/OrderBook.cpp:2268-2274` and `src/OrderBook.cpp:2358-2362` — the two budget checks
 
 ### Rule 5.5 — The election is latched BEFORE the budget is consulted
 
@@ -751,12 +751,12 @@ if (triggered) {
 }
 ```
 
-> `src/OrderBook.cpp:2253-2264` (stops), `src/OrderBook.cpp:2343-2351` (trailing stops)
+> `src/OrderBook.cpp:2264-2275` (stops), `src/OrderBook.cpp:2354-2362` (trailing stops)
 
 Because the latch happens first, the set of stops that were *elected* by a print is exactly
 the set the print's price justified — independent of how many the engine had budget to run.
 On every subsequent sweep the latch is read before the trigger test is re-evaluated
-(`src/OrderBook.cpp:2230`, `src/OrderBook.cpp:2324`), so:
+(`src/OrderBook.cpp:2241`, `src/OrderBook.cpp:2335`), so:
 
 **A deferred stop is never un-elected.** If the market moves back through the trigger level
 before the deferred stop gets its turn, it still fires. Without the latch the bound would
@@ -782,7 +782,7 @@ This is the part a participant needs to know and the part the engine does not te
   rewritten at execution. The `Triggered` report is what tells the owner.
 - **It remains cancellable, and a cancel wins.** A cancel arriving before the deferred
   execution removes the order and discards the election, silently
-  (`src/OrderBook.cpp:1879` → `src/OrderBook.cpp:1843-1846`). The owner is never told their
+  (`src/OrderBook.cpp:1890` → `src/OrderBook.cpp:1854-1857`). The owner is never told their
   stop had already been elected.
 - **Deferral is measured in sweeps, not in time.** The sweep runs from `addOrder`, for an
   order that reaches matching, from a `cancelReplace` that changes price, both in
@@ -876,7 +876,7 @@ the 16,384 array cap. The same is true of `checkStopOrders`: **O(S)** per submit
 which the code flags in its own ponytail comment as a *second* latency term, independent of
 the execution bound:
 
-> `src/OrderBook.cpp:2207-2215` — *"the scan is O(all resting stops) on every sweep, ~1.8 ns
+> `src/OrderBook.cpp:2218-2226` — *"the scan is O(all resting stops) on every sweep, ~1.8 ns
 > each here, so a full 16384-entry `stopOrders_` costs ~30 us of pure scanning whether or not
 > anything is elected."*
 
@@ -1103,7 +1103,7 @@ levels the ask levels were dropped and the true clearing price was never evaluat
 1.8-H6, AUCT-6; pinned by `tests/AuctionCapacityTest.cpp`).
 
 Parked market orders participate at **every** candidate price, since they have no limit to
-anchor on, and so add uniformly to both cumulants (`src/OrderBook.cpp:2759-2765`).
+anchor on, and so add uniformly to both cumulants (`src/OrderBook.cpp:2770-2776`).
 
 **Market orders alone cross at the last trade price.** With no limit level on either side
 there is no candidate price, but parked market orders on both sides still pair: they cross for
@@ -1116,14 +1116,14 @@ there is no cross. Parked market orders and unfilled LOC orders are cancelled, a
 imbalance figure is still published so the indicative feed carries something meaningful for a
 one-sided book.
 
-> `src/OrderBook.cpp:2456-2464`, `src/OrderBook.cpp:2777-2781`, `src/OrderBook.cpp:2849-2853`
+> `src/OrderBook.cpp:2467-2475`, `src/OrderBook.cpp:2788-2792`, `src/OrderBook.cpp:2860-2864`
 
 **The indicative price the market sees before the cross and the price the cross executes at
 are the same function.** `computeAuctionState()` (published pre-cross) and `uncross()` both
 call `discoverUncrossPrice()`, which is a pure read and never mutates the book. They cannot
 disagree.
 
-> `src/OrderBook.cpp:2864-2867`, `src/OrderBook.cpp:2453-2456`
+> `src/OrderBook.cpp:2875-2878`, `src/OrderBook.cpp:2464-2467`
 
 **Complexity.** Each level's quantity is summed once and the cumulative curves come from one
 ascending sweep: O(orders + L), with a heap-allocated list of `L` levels per call.
@@ -1148,7 +1148,7 @@ Regardless of the book's configured algorithm, the uncross pairs the front of th
 level against the front of the best ask level, repeatedly, until the discovered paired volume
 is exhausted. Every trade prints at `bestUncrossPrice`.
 
-> `src/OrderBook.cpp:2495-2651`
+> `src/OrderBook.cpp:2506-2662`
 
 Parked market orders (and released `MOC`) outrank every limit on their side, whatever the
 limit's price: each side's next order is its oldest unfilled parked market order, and only
@@ -1354,21 +1354,21 @@ The mechanism end to end:
    `expireOrdersFromClock()`. **Default interval: 1000 ms.** `OrderEngine` starts it after
    `startAsync()`. A synchronous engine must not use it (the sweep would race the thread that
    runs orders); its owner calls `expireOrdersFromClock()` from that thread instead. `expiryTime` is **Unix-epoch nanoseconds, wall clock** (`system_clock`).
-   > `include/MatchingEngine.h:194`, `src/MatchingEngine.cpp:461-484`
+   > `include/MatchingEngine.h:194`, `src/MatchingEngine.cpp:462-485`
 2. In async mode the sweep is posted as an `ExpireCheck` control message to every worker; in
    sync mode it runs inline. The public `expireOrders(t)` does the same: on an async engine it
    used to sweep every book on the caller's thread, under the workers (pinned by
    `tests/DaySweepWorkerTest.cpp`).
-   > `src/MatchingEngine.cpp:499-518`, `src/MatchingEngine.cpp:936-957`, `src/MatchingEngine.cpp:1960-1983`
+   > `src/MatchingEngine.cpp:500-519`, `src/MatchingEngine.cpp:947-968`, `src/MatchingEngine.cpp:2021-2044`
 3. Each book takes its **exclusive** `bookLock_` and calls `orderLookup_.forEach` — which walks
    **every slot of the hash table's capacity**, live or empty, testing each live order's
    `timeInForce` and `expiryTime`.
-   > `src/OrderBook.cpp:2181-2201`, `include/FlatHashMap.h:222-237`
+   > `src/OrderBook.cpp:2192-2212`, `include/FlatHashMap.h:222-237`
 4. Expired ids are collected into a **4096-entry stack buffer** and then cancelled one at a
    time, still under the lock, with the journal callback fired *before* each cancel so replay
    reproduces expirations deterministically without a virtual clock. A record the journal
    refuses stops the sweep there: that order and the rest stay, as the disk has them (Rule 2.7).
-   > `src/OrderBook.cpp:2186-2200`
+   > `src/OrderBook.cpp:2197-2211`
 
 ### Rule 8.2 — What it costs, and who pays
 
@@ -1430,7 +1430,7 @@ The stack buffer is fixed at 4096. Once full, the scan keeps running but collect
 more; the overflow waits for the **next** interval rather than triggering an immediate second
 pass.
 
-> `src/OrderBook.cpp:2186`, `src/OrderBook.cpp:2190`
+> `src/OrderBook.cpp:2197`, `src/OrderBook.cpp:2201`
 
 With the example pool capacity of 10,000 this is reachable — a session-end cohort of 5,000 DAY
 orders takes two sweeps, i.e. an extra second, to clear.
@@ -1529,7 +1529,7 @@ is never reported as a fill. Before 1.5-E1 the total stayed put, and a 50 cut to
 
 An iceberg's slice is clamped to the new leaves, and only the *displayed* shrink is published.
 A modify-down that consumes hidden reserve without touching the slice emits nothing the market
-can see (`src/OrderBook.cpp:1936-1952`).
+can see (`src/OrderBook.cpp:1947-1963`).
 
 ### Rule 9.2 — `cancelReplace` loses priority on a price change or a same-size re-add, keeps it on a shrink
 
@@ -1569,7 +1569,7 @@ A repriced order is **off the book while it matches** and acts as an aggressor. 
 entry is removed before the match so its fills surface through the resting maker's execution
 only, as any aggressor's do.
 
-> `src/OrderBook.cpp:2050-2059`
+> `src/OrderBook.cpp:2061-2070`
 
 A repriced iceberg that rests afterwards is re-sliced to `min(remainingQty, displayQty)`,
 the same way as on every other rest path. Before this, it kept its old slice. When the match
@@ -1585,7 +1585,7 @@ test. A rejected replace leaves the
 original order untouched and resting, and returns the *specific* reason rather than
 "not found".
 
-> `src/OrderBook.cpp:2025-2041`
+> `src/OrderBook.cpp:2036-2052`
 
 Pool pressure is excluded, and correctly so: a replace reuses the existing `Order` and never
 allocates, so there is nothing to shed.
@@ -1775,7 +1775,7 @@ relative. Both are behaviour changes.
 
 Step 4 of the cascade (Rule 7.2) is:
 
-> `src/OrderBook.cpp:2838-2841` — `better = bestBuySurplus ? (p > bestPrice) : (p < bestPrice);`
+> `src/OrderBook.cpp:2849-2852` — `better = bestBuySurplus ? (p > bestPrice) : (p < bestPrice);`
 
 `bestBuySurplus` is the surplus direction of the **current incumbent**, not of the candidate
 `p` being evaluated. On a tie in volume *and* imbalance where the two candidates have surplus
@@ -1809,7 +1809,7 @@ When more than 4096 orders expire in one interval, the sweep collects 4096, keep
 rest of the table doing nothing (the guard `return`s from the lambda, not the loop), and the
 overflow waits a **full interval** rather than being swept again immediately.
 
-> `src/OrderBook.cpp:2186-2196`
+> `src/OrderBook.cpp:2197-2207`
 
 **Severity: low.** It only shows up at session boundaries with large DAY cohorts, and the
 consequence is a bounded delay rather than an incorrect fill. Listed because Rule 8.4 would

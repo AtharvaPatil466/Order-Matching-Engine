@@ -89,7 +89,7 @@ inline uint32_t computeCRC32(const void* data, size_t length) {
 // ever written here".
 //
 // LEGACY DISCRIMINATION. A pre-header file begins with a JournalEntry, whose
-// first byte is entryType — always 1..9. `magic` begins with 'O' (0x4F), which
+// first byte is entryType — always 1..10. `magic` begins with 'O' (0x4F), which
 // no entryType can be, so "starts with the magic" separates a headered file
 // from a pre-header one with certainty rather than by probability. Files
 // written before this header are still read, as bare records.
@@ -1968,7 +1968,7 @@ private:
         const bool got = std::fread(&h, sizeof(h), 1, file_) == 1;
         if (!got || std::memcmp(h.magic, JOURNAL_MAGIC, sizeof(h.magic)) != 0) {
             // Pre-header file: a bare array of records, still readable. Its
-            // first byte is an entryType (1..9) and the magic starts with 'O',
+            // first byte is an entryType (1..10) and the magic starts with 'O',
             // so this is a definite answer, not a guess.
             dataOffset_ = 0;
             // Older than the header itself, so certainly older than the build

@@ -496,6 +496,11 @@ Checkpoints run:
 
 There is no other way to trigger one.
 
+With `--report-store`, a checkpoint first waits until the reports of the records
+it drops are stored, since they could not be made again without them. If the
+store has failed the checkpoint is refused, `checkpoint_refused_reports_unstored`
+in the log, and the journal keeps growing until the restart §8 asks for.
+
 ### Inspecting a journal
 
 `JournalReplayCLI` reads a journal without starting the engine. Point it at
@@ -1074,16 +1079,32 @@ client never sees one the store does not hold) and every request on the order
 port is refused with "report store failed; restart required", as a halted
 journal refuses them. Free space, stop the engine and start it: the store
 reopens, a torn tail from a crash is cut (`report_store_torn_tail`) and
-numbering carries on from the last stored report. The reports withheld in
-between are lost; the book and the journal are not affected.
+the reports withheld in between are made again from the journal, with the
+numbers they would have had. The book and the journal are not affected.
 
-**What it does not hold.** A report the order port's queue dropped under load
-(`gatewayReportsDropped`) never reaches the store: its participant gets
-nothing for it and sees no gap, because numbers are given as reports are
-stored. A report released but not yet stored when the process dies (at most
-what one pass of the event loop releases) is lost as well: a restart replays
-the journal into the books and replay produces no reports. A store with a
-damaged record that has whole records after it refuses to boot, naming the
+**After a crash.** With a journal, a stream is a function of it: a participant's
+reports in the order of the records that caused them. A refusal the engine
+decides after its Ack (post-only, FOK, a cancel of an unknown order) changes no
+book and gets a small `Outcome` record of its own, so the journal grows by one
+record for each. A report's timestamp is its record's. The boot replays the
+journal and stores every report a crash kept from the store, once and with its
+number, before the order port opens; the boot log's report store line then says
+"N of them made again from the journal". Reports are never dropped on a full
+queue in this mode: the queue spills to memory.
+
+Keep a store with its journal, and archive or restore them together. Where they
+do not belong together the boot does not guess: it logs
+`report_store_marked_at_journal_end` with the reason, adds nothing, and numbers
+on from what the store holds. That happens once for a store written before this
+build (`the store has no mark`), and for a journal that ends before its store.
+A new, empty store beside a whole journal gets every report from the first
+record; beside a checkpointed one (the rotation above) its streams start at 1
+from there.
+
+**What can still be lost.** The unstored reports of a crash under an older build;
+those of a store deleted after a checkpoint; and nothing notices a journal
+replaced by another that has since grown past the store's last mark. A store with
+a damaged record that has whole records after it refuses to boot, naming the
 record; so does a store written by a build with another report layout.
 
 ---
@@ -1306,9 +1327,10 @@ and GTD expiries.
 
 `summary.txt` starts with the verdict and every reason for it. A `warning:`
 is a check the run was too short to judge: a short run judges no footprint
-and no drift. Worth reading even on a PASS: "acked orders whose reports a
-crash lost" (the crash window of §8; a few per kill), "models corrected" (a
-fill report lost the same way), and the reconnect counts below. ITCH "numbers
+and no drift. "Acked orders whose reports a crash lost" and "models corrected"
+must be 0: any other count is a FAIL (`crash_lost_reports`). "Reports made again
+from the journal" is how many the restarts stored that the kills had kept from
+the store. Worth reading even on a PASS: the reconnect counts below. ITCH "numbers
 missing" is UDP on loopback, which may drop under load, and is not judged.
 
 ### What the soak's clients do that yours must too

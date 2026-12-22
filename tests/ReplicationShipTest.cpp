@@ -48,8 +48,11 @@ void randomFlow(uint32_t seed, bool faults = false) {
         assert(receiver.start(err));
         until([&] { return shipper.status().connected; });
         const auto remember = [&] {
+            // All of it on disk, for a checkpoint to drop: the sync of one more
+            // record covers what a fault left written and not synced.
             arm(false);
-            primary.flush();   // all of it, for a checkpoint to drop
+            addOrder(primary, ++id);
+            primary.flush();
             for (const auto& e : primary.readAll(true, true)) {
                 if (e.logIndex > history.size()) history.push_back(e);
             }
@@ -69,8 +72,6 @@ void randomFlow(uint32_t seed, bool faults = false) {
                 arm(true);
             }
         }
-        remember();
-        addOrder(primary, ++id);   // its sync covers whatever a fault left unsynced
         remember();
         until([&] { return shipper.status().ackedIndex == primary.lastIndex(); });
         const ReplicationStatus p = shipper.status(), s = receiver.status();

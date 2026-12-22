@@ -1029,6 +1029,15 @@ enable_assertions(CrashRecoveryE2ETest)
 add_test(NAME CrashRecoveryE2ETest
          COMMAND CrashRecoveryE2ETest $<TARGET_FILE:OrderEngine>)
 set_tests_properties(CrashRecoveryE2ETest PROPERTIES TIMEOUT 120 LABELS "project;recovery")
+# Lane pipeline: the binary syncs its journal in groups by default; the same
+# kill -9 checks with one sync per append. One at a time: both take ports
+# from 31540 up.
+add_test(NAME CrashRecoveryE2ETest_Immediate
+         COMMAND CrashRecoveryE2ETest $<TARGET_FILE:OrderEngine>)
+set_tests_properties(CrashRecoveryE2ETest_Immediate PROPERTIES TIMEOUT 120
+                     ENVIRONMENT "OB_JOURNAL_SYNC=immediate" LABELS "project;recovery")
+set_tests_properties(CrashRecoveryE2ETest CrashRecoveryE2ETest_Immediate PROPERTIES
+                     RESOURCE_LOCK crash_recovery_e2e_ports)
 
 # A GTD order entered on the order port must be gone once its time passes.
 # Black-box: a GTD due in 1 s, a GTD due in 1 h and a GTC; after the wait, /book

@@ -55,8 +55,9 @@ public:
     MpscQueue(const MpscQueue&) = delete;
     MpscQueue& operator=(const MpscQueue&) = delete;
 
-    // Push (multiple producers). Returns false if queue is full.
-    bool push(const T& item) {
+    // Push (multiple producers). Returns false if queue is full. `claimed`,
+    // if given, gets the item's position (pops before it: its pop count - 1).
+    bool push(const T& item, size_t* claimed = nullptr) {
         // Fault injection: simulate a spurious "queue full" return even when
         // capacity is available. Exercises the engine's retry loop and the
         // QueueBackpressure rejection path; never causes lost or duplicated
@@ -76,6 +77,7 @@ public:
                 if (writePos_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
                     slot.data = item;
                     slot.sequence.store(pos + 1, std::memory_order_release);
+                    if (claimed) *claimed = pos;
                     return true;
                 }
                 // CAS failed, pos was updated by compare_exchange_weak, retry
@@ -133,6 +135,12 @@ public:
         size_t rp = readPos_.load(std::memory_order_acquire);
         return wp >= rp ? (wp - rp) : 0;
     }
+
+    // Positions claimed by producers so far (a push that returned true: at
+    // least its position + 1). And items popped so far (the consumer's own
+    // count; exact on the consumer's thread).
+    size_t pushedCount() const { return writePos_.load(std::memory_order_acquire); }
+    size_t poppedCount() const { return readPos_.load(std::memory_order_acquire); }
 
 private:
     struct Slot {

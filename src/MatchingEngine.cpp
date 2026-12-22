@@ -275,6 +275,8 @@ void MatchingEngine::leave(size_t threadIndex) {
 // RMWs for `submitted`. If they ever show up in a profile, fold the closed bit
 // into `submitted` itself (bump before the push, undo on failure) — that needs
 // waitForDrain and the worker backstop to tolerate the undo.
+thread_local uint64_t MatchingEngine::tlsQueuedEnd_ = 0;
+
 bool MatchingEngine::enqueueSafe(size_t threadIndex, const OrderRequest& req) {
     if (!admit(threadIndex)) return false;
     const bool queued = pushWithBackpressure(threadIndex, req);
@@ -293,7 +295,9 @@ bool MatchingEngine::pushWithBackpressure(size_t threadIndex, const OrderRequest
     }
 
     for (uint32_t i = 0; i < maxPushRetries_; ++i) {
-        if (requestQueues_[threadIndex]->push(req)) {
+        size_t claimed = 0;
+        if (requestQueues_[threadIndex]->push(req, &claimed)) {
+            tlsQueuedEnd_ = claimed + 1;
             threadStats_[threadIndex].submitted.fetch_add(1, std::memory_order_relaxed);
             queueWakeups_[threadIndex].fetch_add(1, std::memory_order_release);
             queueWakeups_[threadIndex].notify_one();

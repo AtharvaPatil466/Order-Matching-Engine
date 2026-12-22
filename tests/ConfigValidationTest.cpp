@@ -254,6 +254,20 @@ void test_gateway_bind() {
     PASS();
 }
 
+// Lane pipeline: --journal-sync takes group or immediate, nothing else.
+void test_journal_sync() {
+    SECTION("journal sync: group or immediate");
+    ConfigValidationResult r;
+    assert(validateJournalSync("group", r) == JournalSyncSetting::Group && r.ok);
+    assert(validateJournalSync("immediate", r) == JournalSyncSetting::Immediate && r.ok);
+    for (const char* bad : {"", "Group", "fsync", "none"}) {
+        ConfigValidationResult rb;
+        validateJournalSync(bad, rb);
+        assert(!rb.ok && hasError(rb, "want group or immediate"));
+    }
+    PASS();
+}
+
 int main() {
     std::cout << "\n═══ Config Validation (P3-7) Tests ═══\n\n";
 
@@ -270,6 +284,7 @@ int main() {
     test_journal_path_writable();
     test_worker_cores();
     test_gateway_bind();
+    test_journal_sync();
 
     std::cout << "\n─── Results: " << passed << " passed ───\n";
     std::cout << "\nAll config validation tests passed.\n\n";

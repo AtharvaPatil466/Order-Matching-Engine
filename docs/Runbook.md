@@ -21,7 +21,7 @@ ran, and passed, on that round's pull request.
 
 | Binary | Takes client orders | Admin HTTP port | Journal | Market data |
 |---|---|---|---|---|
-| `OrderEngine` | Yes: a TCP port (default 9001) speaking the native binary protocol in `include/TcpGateway.h` (§8). Also the admin port's `/chaos/order`, off unless `OB_CHAOS_INJECT=1` and `OB_CHAOS_TOKEN` are set | Yes (default 8080) | Required (`--journal`) unless `--no-journal`, each entry synced; the order port acks once its entry is on disk | Shared memory `orderbook_md`, read by `MdSubscriber orderbook_md`. ITCH 5.0 over MoldUDP64 with `--itch-dest` (§8, "ITCH market-data feed") |
+| `OrderEngine` | Yes: a TCP port (default 9001) speaking the native binary protocol in `include/TcpGateway.h` (§8). Also the admin port's `/chaos/order`, off unless `OB_CHAOS_INJECT=1` and `OB_CHAOS_TOKEN` are set | Yes (default 8080) | Required (`--journal`) unless `--no-journal`, synced in groups (`--journal-sync`); the order port acks once its entry is on disk | Shared memory `orderbook_md`, read by `MdSubscriber orderbook_md`. ITCH 5.0 over MoldUDP64 with `--itch-dest` (§8, "ITCH market-data feed") |
 
 `OrderEngine` runs a multi-threaded engine (`--threads`) over `--symbols`
 symbols numbered from 0. FIX, OUCH, SBE, the DPDK path and the separate
@@ -196,6 +196,7 @@ grep -F "Order Gateway listening on 127.0.0.1:9001" /var/lib/orderengine/engine.
 | `--no-price-band` | `OB_NO_PRICE_BAND=1` | off | Let a symbol with no configured band centre it on its first rest, on purpose |
 | `--no-risk-limits` | `OB_NO_RISK_LIMITS=1` | off | Serve participants that have no position limit, on purpose |
 | `--journal-max-mb MB` | `OB_JOURNAL_MAX_SIZE_MB` | off | Checkpoint once the journal reaches MB megabytes |
+| `--journal-sync group\|immediate` | `OB_JOURNAL_SYNC` | group | `group`: a worker syncs at the end of a request, or of a run of requests queued behind one another, which share the sync. `immediate`: a sync inside every append. Either way the order port answers a request once its entry is synced (§8, "What it costs"). Also `journal_sync` |
 | `--replay-legacy-journal` | `OB_REPLAY_LEGACY_JOURNAL=1` | off | Replay an epoch-0 journal (§2) |
 | `--session-schedule PRE,OPEN,CLOSE_AUCTION,CLOSE` | `OB_SESSION_SCHEDULE` | off | Session timetable, HH:MM UTC |
 | `--itch-dest IPV4:PORT` | `OB_ITCH_DEST` | off | Publish ITCH over MoldUDP64 to this address (§8, "ITCH market-data feed"). Also `itch_dest` |

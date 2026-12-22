@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <condition_variable>
+#include <deque>
 #include <variant>
 
 // POSIX networking
@@ -375,6 +376,32 @@ private:
         // live reports wait in the store until `next` passes its end.
         struct Replay { ParticipantId participant; uint64_t next; };
         std::vector<Replay> replays;
+        // Acks at the durable point (D7): what this session is owed, in the
+        // order it was owed. An answer whose request is not yet durable waits
+        // here, and every answer after it waits behind it, so answers keep
+        // their requests' order. A report waits only behind a frame already
+        // held (heldFrames()): its own request's answer was released before
+        // it, so if that answer is not out it is held. A report never waits
+        // behind a later request's answer alone: a session that pipelines
+        // always has one waiting, and would buffer every report here.
+        // Each frame keeps the framing of its moment.
+        struct Owed {
+            bool waiting{false};          // an answer awaiting its step end
+            uint64_t answerNo{0};
+            GatewayResponse resp{};
+            uint64_t clientRequestId{0};
+            uint16_t version{GATEWAY_PROTOCOL_V1};
+            bool hasStream{false};
+            GatewayReportStream stream{};
+        };
+        std::deque<Owed> owed;
+        size_t waiting{0};                // answers in `owed` still waiting
+        uint64_t answersOwed{0};          // numbers this session's answers
+        uint64_t connId{0};               // tells a reused fd from this session
+        bool readsPaused{false};          // kMaxWaitingAnswers reached
+        bool writeArmed{false};           // epoll: EPOLLOUT is registered
+        // Frames in `owed` released but held behind a waiting answer.
+        size_t heldFrames() const { return owed.size() - waiting; }
     };
 
     // One event a worker produced, or the end of one request (StepEnd).
@@ -382,8 +409,12 @@ private:
         enum class Kind : uint8_t { Trade, Update, MarketData, BookVisible, Uncross,
                                     TradingState, Snapshot, StepEnd };
         Kind kind{Kind::StepEnd};
-        bool durable{false};           // StepEnd: may this request's events be shown?
+        // StepEnd: did it sync (it may defer to the worker's next one), and if
+        // so may every request up to it on this worker be shown?
+        bool synced{false};
+        bool durable{false};
         uint32_t worker{0};
+        uint64_t taken{0};             // StepEnd: requestsTaken(worker) there
         EventListener* downstream{nullptr};
         // ponytail: a snapshot rides the ring by value; its orders stay
         // allocated in the slot until the ring laps it. Rare, so no pool.
@@ -429,6 +460,16 @@ private:
     // worker's books awaiting one.
     void queueResyncs(size_t worker);
     void pumpReports();
+    // A synced step end of `worker` covers every request up to `taken`: their
+    // answers go out, Ack if `durable`, else Error (JournalHalted).
+    void releaseAnswers(size_t worker, uint64_t taken, bool durable);
+    // Synced step ends a full queue dropped, released as if they had arrived.
+    void answerWhatWasRead();
+    void releaseLostStepEnds();
+    // Write what `state` is owed up to its first answer still waiting.
+    void flushOwed(int fd, ClientState& state);
+    void resumePausedReads();
+    void setReadInterest(int fd, ClientState& state, bool on);
     void deliver(const Report& r);
     void deliverTrade(const Trade& t, OrderId own, Side side);
     void deliverUpdate(const OrderUpdate& u);
@@ -466,6 +507,7 @@ private:
     // share one framer. Returns false if the client was removed (caller stops).
     bool feedBytes(int fd, ClientState& state);
     void processMessage(int fd, ClientState& state, const OrderRequest& req);
+    static GatewayResponse answerTo(OrderId clientId, const SubmitResult& result);
     // Returns false when the connection must be closed. It does NOT remove the
     // client itself: feedBytes still holds a reference into clients_ for this
     // fd, so the caller does the removal once it is done with `state`.
@@ -474,8 +516,14 @@ private:
     void removeClient(int fd);
     // `unsolicited`: an execution report, sent with clientRequestId 0;
     // `stream`: and tagged with its stream (GATEWAY_RESPONSE_FLAG_STREAM).
+    // An answer behind one still waiting, or a report behind a held frame,
+    // waits too (ClientState::owed).
     bool sendResponse(int fd, const GatewayResponse& resp, bool unsolicited = false,
                       const GatewayReportStream* stream = nullptr);
+    // Frame and write one response now, as `version` frames it.
+    bool writeResponse(int fd, ClientState& state, const GatewayResponse& resp,
+                       uint16_t version, uint64_t clientRequestId,
+                       const GatewayReportStream* stream);
     bool decodeFrame(ClientState& state, uint32_t msgLen, DecodedFrame& out,
                      GatewayResponse& errorResp);
     bool isIPAllowed(uint32_t ip) const;
@@ -535,7 +583,33 @@ private:
     static constexpr size_t kReportQueueSlots = 1u << 15;
     std::unique_ptr<MpscQueue<Report>> reports_;
     std::vector<std::unique_ptr<BookTap>> taps_;
-    std::vector<std::vector<Report>> held_;            // per worker, awaiting its StepEnd
+    std::vector<std::vector<Report>> held_;            // per worker, awaiting a synced StepEnd
+
+    // Acks at the durable point (D7); event thread only, the lost list aside.
+    // A request accepted on an async engine is answered when a synced step end
+    // of its worker covers it (Report::taken >= its target), in its session's
+    // order. Per worker, in submission order:
+    struct Awaited { int fd; uint64_t connId; uint64_t answerNo; uint64_t target; };
+    std::vector<std::deque<Awaited>> awaited_;
+    // Per worker: the latest synced step end seen, and whether it was durable.
+    std::vector<uint64_t> syncedThrough_;
+    std::vector<uint8_t> syncedDurable_;
+    std::vector<int> resumeReads_;      // sessions to read again after this pump
+    uint64_t nextConnId_{1};
+    // A synced step end the queue had no room for: the worker files it here.
+    struct LostStepEnd { uint32_t worker; uint64_t taken; bool durable; };
+    std::mutex lostMu_;
+    std::vector<LostStepEnd> lost_;     // under lostMu_
+    std::atomic<uint64_t> stepEndsLost_{0};
+    uint64_t stepEndsLostSeen_{0};
+    // A session with this many answers waiting is not read until half have
+    // gone out, so a client that pipelines without bound is slowed by TCP, as
+    // when each request was answered before the next was read, rather than
+    // filling the workers' rings (their overflow answers QueueBackpressure).
+    static constexpr size_t kMaxWaitingAnswers = 256;
+    // Under a batching journal a step end defers its sync while its worker's
+    // next request is already queued, at most this many in a row.
+    static constexpr uint32_t kMaxDeferredSyncs = 64;
     std::unordered_map<OrderId, Leg> legs_;
     std::atomic<uint64_t> reportsDropped_{0};
     std::atomic<uint64_t> reportsWithheld_{0};

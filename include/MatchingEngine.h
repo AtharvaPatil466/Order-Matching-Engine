@@ -496,6 +496,28 @@ public:
     // what produced those entries must never be shown. True with no journal.
     bool syncJournalForReports();
 
+    // Async only: positions in worker `w`'s request ring, for a caller that
+    // answers a request once the step end that ran it says so (TcpGateway, D7).
+    // After an accepted submitOrder/Cancel/Modify/CancelReplace,
+    // lastQueuedEnd() is that request's position + 1, for the calling thread;
+    // in the step-end hook, requestsTaken(w) is the position + 1 of the
+    // request that just ran. requestsQueued(w) is every position claimed so
+    // far, and requestsDone(w) counts the requests whose step end returned.
+    static uint64_t lastQueuedEnd() { return tlsQueuedEnd_; }
+    uint64_t requestsQueued(size_t w) const { return requestQueues_[w]->pushedCount(); }
+    uint64_t requestsTaken(size_t w) const { return requestQueues_[w]->poppedCount(); }
+    uint64_t requestsDone(size_t w) const {
+        return threadStats_[w].processed.load(std::memory_order_acquire);
+    }
+    // In the step-end hook: the next request for this worker is already in its
+    // ring, so a sync now could wait and cover it too. False once stopAsync
+    // has closed the ring (what follows may be its Shutdown, which runs no
+    // step end).
+    bool moreQueued(size_t w) const {
+        return !requestQueues_[w]->empty() &&
+               (threadStats_[w].admission.load(std::memory_order_acquire) & kQueueClosed) == 0;
+    }
+
     // Every symbol added so far. Not while symbols are being added.
     const std::vector<SymbolId>& symbolIds() const { return symbolIds_; }
     // The worker that owns `symbol`'s book. Async only.
@@ -700,6 +722,7 @@ private:
     std::unique_ptr<Journal> journal_;
     DurabilityGate           durabilityGate_;
     std::function<void(size_t)> stepEndHook_;
+    static thread_local uint64_t tlsQueuedEnd_;   // lastQueuedEnd()
     // Atomic because Journal's io_uring path fires onDurable_ from its reaper
     // thread. The callback now only publishes here; draining the gate is the
     // order-processing thread's job. See enableDurableClientAcks.

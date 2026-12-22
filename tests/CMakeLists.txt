@@ -1070,6 +1070,14 @@ enable_assertions(JournalImmediateDurableTest)
 add_test(NAME JournalImmediateDurableTest COMMAND JournalImmediateDurableTest)
 set_tests_properties(JournalImmediateDurableTest PROPERTIES TIMEOUT 60 LABELS "project;recovery")
 
+# Journal::lastIndex() names the same record for ever: across batches, restarts
+# and refused commits.
+add_executable(JournalIndexAcrossCheckpointTest JournalIndexAcrossCheckpointTest.cpp)
+target_link_libraries(JournalIndexAcrossCheckpointTest PRIVATE OrderMatcher)
+enable_assertions(JournalIndexAcrossCheckpointTest)
+add_test(NAME JournalIndexAcrossCheckpointTest COMMAND JournalIndexAcrossCheckpointTest)
+set_tests_properties(JournalIndexAcrossCheckpointTest PROPERTIES TIMEOUT 120 LABELS "project;recovery")
+
 # Journal replay determinism property test
 add_executable(JournalReplayPropertyTest JournalReplayPropertyTest.cpp)
 target_link_libraries(JournalReplayPropertyTest PRIVATE OrderMatcher)

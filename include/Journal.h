@@ -836,6 +836,15 @@ public:
 
     uint64_t getSequence() const { return sequence_; }
 
+    // The log index of the entry most recently appended: 1 for the first record
+    // this journal ever held, plus 1 per record. Read it where you appended,
+    // under the same lock. Batched entries count: a number is given back when
+    // its commit fails and taken again when the entry is retried, so the sum
+    // does not move. A HALTED journal holds entries that never reached the
+    // disk; their indexes are not records, and a restart uses them again. Not
+    // meaningful inside onDurable, which fires in the middle of a commit.
+    uint64_t lastIndex() const { return sequence_ + batch_.size(); }
+
     // True when the journal opened a file it could not read at all and is
     // therefore refusing to append. See checkRecoverable().
     bool recoveryFailed() const { return recoveryFailed_; }

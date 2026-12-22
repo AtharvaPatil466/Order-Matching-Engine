@@ -455,8 +455,9 @@ public:
     // participant's position-limit exposure from the restored books.
     void setReplayModeAllBooks(bool replay);
 
-    // Replay journal to rebuild order book state (crash recovery)
-    size_t replayJournal();
+    // Replay journal to rebuild order book state (crash recovery). A standby
+    // passes false: the books stay in replay mode, for the records that follow.
+    size_t replayJournal(bool finish = true);
     // Checkpoint orders replay could not put back, each logged as
     // checkpoint_restore_refused. A checkpoint is their only record, so
     // bootJournal refuses to start on any.
@@ -472,6 +473,17 @@ public:
     // Records whose sequence does not advance are skipped. Returns how many
     // were applied: a refused one is not (restoreRefusals, replayRefusals).
     size_t replayEntries(const std::vector<JournalEntry>& entries);
+
+    // Its three steps, which a boot takes at once and a standby (Standby.h)
+    // spreads over its life, so both apply a record with the same code.
+    // beginReplay puts every book in replay mode; applyRecord applies the
+    // record at log index `index`, false when the book refuses it (counted and
+    // logged as above); finishReplay gives the books their own listeners back
+    // and rebuilds what is derived from them (positions). One thread at a
+    // time, and never while the workers run: beginReplay throws then.
+    void beginReplay();
+    bool applyRecord(uint64_t index, const JournalEntry& entry);
+    void finishReplay();
 
     // Write full snapshot of all active orders to journal (checkpoint)
     void checkpoint();
@@ -800,6 +812,7 @@ private:
     // their place; and back.
     void beginReplay(OrderBook& book);
     void endReplay();
+    size_t applyEntries(const std::vector<JournalEntry>& entries);   // begin, then each record
     std::vector<std::pair<OrderBook*, EventListener*>> replayed_;
     // Index of the record before the first replayed; below 0 when a checkpoint's
     // image has more records than the journal has numbered.

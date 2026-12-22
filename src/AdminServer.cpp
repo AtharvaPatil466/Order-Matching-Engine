@@ -40,6 +40,36 @@ T parseQueryUInt(std::string_view query, std::string_view key, T defaultVal = 0)
     return value;
 }
 
+// The rest of a request's body, whose first bytes may have come with the
+// headers. False without a Content-Length of 1 to kMaxBodyBytes, or when the
+// client sends less than it says.
+bool readBody(int fd, const std::string& request, const std::string& contentLength,
+              std::string& body) {
+    constexpr size_t kMaxBodyBytes = 1024;
+    size_t want = 0;
+    const char* const end = contentLength.data() + contentLength.size();
+    const auto [ptr, ec] = std::from_chars(contentLength.data(), end, want);
+    if (ec != std::errc{} || ptr != end || want == 0 || want > kMaxBodyBytes) return false;
+    body = request.substr(request.find("\r\n\r\n") + 4);
+    char buf[256];
+    while (body.size() < want) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) return false;
+        body.append(buf, static_cast<size_t>(n));
+    }
+    return body.size() == want;
+}
+
+std::string peerAddress(int fd) {
+    sockaddr_in a{};
+    socklen_t len = sizeof(a);
+    char ip[INET_ADDRSTRLEN] = {};
+    if (::getpeername(fd, reinterpret_cast<sockaddr*>(&a), &len) != 0 ||
+        !::inet_ntop(AF_INET, &a.sin_addr, ip, sizeof(ip)))
+        return "unknown";
+    return std::string(ip) + ":" + std::to_string(ntohs(a.sin_port));
+}
+
 // Constant-time string equality for shared-secret token checks. A
 // short-circuiting == leaks the position of the first mismatching byte
 // through response timing, which lets an attacker recover the token
@@ -233,15 +263,16 @@ void AdminServer::handleConnection(int clientSocket) {
         return;
     }
 
-    // Minimal HTTP GET parser
-    if (request.compare(0, 3, "GET") != 0) {
+    // Minimal HTTP parser: GET everywhere, POST for /promote alone.
+    const bool isPromote = request.compare(0, 14, "POST /promote ") == 0;
+    if (request.compare(0, 3, "GET") != 0 && !isPromote) {
         std::string resp = buildHttpResponse("{\"error\":\"Method not allowed\"}");
         ::send(clientSocket, resp.c_str(), resp.size(), MSG_NOSIGNAL);
         return;
     }
 
     // Extract path: "GET /path?query HTTP/1.1"
-    size_t pathStart = 4; // skip "GET "
+    size_t pathStart = isPromote ? 5 : 4; // skip "GET " or "POST "
     if (pathStart >= request.size()) return;
     size_t pathEnd = request.find(' ', pathStart);
     if (pathEnd == std::string::npos) {
@@ -307,16 +338,24 @@ void AdminServer::handleConnection(int clientSocket) {
         const std::string authHeader = headerValue("Authorization");
         const std::string expected = "Bearer " + adminToken_;
         if (!constantTimeEquals(authHeader, expected)) {
-            const std::string body = "{\"error\":\"unauthorized\"}";
+            if (isPromote)
+                std::cerr << "[Promote] REFUSED: no valid admin token, from " << peerAddress(clientSocket)
+                          << "\n";
             const std::string resp =
-                "HTTP/1.1 401 Unauthorized\r\n"
-                "Content-Type: application/json\r\n"
-                "Content-Length: " + std::to_string(body.size()) + "\r\n"
-                "Connection: close\r\n"
-                "\r\n" + body;
+                httpResponse("401 Unauthorized", "{\"error\":\"unauthorized\"}");
             ::send(clientSocket, resp.c_str(), resp.size(), MSG_NOSIGNAL);
             return;
         }
+    }
+
+    if (isPromote) {
+        std::string confirmation;
+        const std::string resp =
+            readBody(clientSocket, request, headerValue("Content-Length"), confirmation)
+                ? handlePromote(confirmation, peerAddress(clientSocket))
+                : httpResponse("400 Bad Request", "{\"error\":\"a body with its Content-Length is needed\"}");
+        ::send(clientSocket, resp.c_str(), resp.size(), MSG_NOSIGNAL);
+        return;
     }
 
     std::string body;
@@ -370,6 +409,13 @@ void AdminServer::handleConnection(int clientSocket) {
         body = generateAuditResponse(sym);
     } else if (path == "/journal/head") {
         body = generateJournalHeadResponse();
+    } else if (path == "/replication") {
+        body = generateReplicationResponse();
+    } else if (path == "/promote") {
+        const std::string resp =
+            httpResponse("405 Method Not Allowed", "{\"error\":\"POST /promote\"}");
+        ::send(clientSocket, resp.c_str(), resp.size(), MSG_NOSIGNAL);
+        return;
     } else if (path == "/version") {
         body = generateVersionResponse();
     } else if (path == "/chaos/order") {
@@ -379,7 +425,7 @@ void AdminServer::handleConnection(int clientSocket) {
                "\"/metrics\",\"/prometheus\",\"/health\",\"/readyz\","
                "\"/otr?participantId=X\",\"/book?symbolId=Y\","
                "\"/auction?symbolId=Y\",\"/audit?symbolId=Y\","
-               "\"/journal/head\",\"/version\"]}";
+               "\"/journal/head\",\"/replication\",\"/version\"]}";
     }
 
     std::string resp = buildHttpResponse(body, contentType);
@@ -425,7 +471,11 @@ std::string AdminServer::generateReadyzResponse() const {
 }
 
 std::string AdminServer::serviceUnavailable(const std::string& body) {
-    return "HTTP/1.1 503 Service Unavailable\r\n"
+    return httpResponse("503 Service Unavailable", body);
+}
+
+std::string AdminServer::httpResponse(const char* status, const std::string& body) {
+    return std::string("HTTP/1.1 ") + status + "\r\n"
            "Content-Type: application/json\r\n"
            "Content-Length: " + std::to_string(body.size()) + "\r\n"
            "Connection: close\r\n"

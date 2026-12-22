@@ -262,7 +262,8 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 | Where | Numbers | Source | Raw artifact |
 |---|---|---|---|
 | Project_Overview.md:105,309 | 1 MiB | CODE | `TcpGateway::kMaxWriteBufBytes` |
-| Project_Overview.md:103,341 | 60 s | CODE | `TcpGateway::idleTimeout_` |
+| Project_Overview.md:103 | 60 s · 60 s | CODE | `TcpGateway::idleTimeout_` |
+| Project_Overview.md:341 | 60 s | CODE | `TcpGateway::idleTimeout_` |
 | Project_Overview.md:127 | 4 bytes | CODE | `ReportStore` index: one `uint32_t` record number per report |
 | Project_Overview.md:264 | 100 ms · 400k/s | PARAM | n/a: `SustainedLoadTest --max-backlog-ms` default and the offered rate |
 | Project_Overview.md:157 | ~41 ns | ARM-M3 | none: a property of the M3 clock |

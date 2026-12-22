@@ -131,6 +131,9 @@ int main(int argc, char* argv[]) {
         {"--config", "PATH", "config file, re-read on SIGHUP [OB_CONFIG_PATH]"},
         {"--journal", "PATH", "journal file, replayed at boot [OB_JOURNAL_PATH]"},
         {"--journal-max-mb", "MB", "checkpoint past this size [OB_JOURNAL_MAX_SIZE_MB]"},
+        {"--journal-sync", "group|immediate",
+         "sync appends in groups or one by one; answers wait for the sync either way "
+         "(default group) [OB_JOURNAL_SYNC]"},
         {"--no-journal", nullptr,
          "run with no journal: every acked order is lost on restart [OB_NO_JOURNAL=1]"},
         {"--no-price-band", nullptr,
@@ -362,6 +365,17 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
+    // The journal's sync policy (lane pipeline).
+    JournalSyncSetting journalSync = JournalSyncSetting::Group;
+    {
+        ConfigValidationResult vr;
+        journalSync = validateJournalSync(setting("--journal-sync", "journal_sync", "group"), vr);
+        if (!vr.ok) {
+            std::cerr << "[Engine] FATAL: refusing to start:\n";
+            for (const auto& e : vr.errors) std::cerr << "  - " << e << "\n";
+            return 1;
+        }
+    }
     // Execution reports a session missed, kept for its resume (lane dropcopy).
     const std::string reportStore = setting("--report-store", "report_store", "");
     {
@@ -457,13 +471,17 @@ int main(int argc, char* argv[]) {
 
     applyRateLimit(engine);
 
-    // Enable, refuse and replay the journal (JournalBoot.h). Immediate, not the
-    // default group commit: the order port's ack waits for the worker, and under
-    // Immediate that worker's append has synced by then, so kill -9 cannot lose an
-    // acked order. Group commit would leave it in a 64-entry user-space batch.
-    if (const int rc = bootJournal(engine, argc, argv, Journal::SyncPolicy::Immediate);
-        rc != 0)
-        return rc;
+    // Enable, refuse and replay the journal (JournalBoot.h). Group commit by
+    // default: the order port answers a request only once a synced step end of
+    // its worker covers it (TcpGateway, D7), so kill -9 cannot lose an acked
+    // order under either policy, and requests queued together share a sync.
+    const Journal::SyncPolicy syncPolicy = journalSync == JournalSyncSetting::Immediate
+                                               ? Journal::SyncPolicy::Immediate
+                                               : Journal::SyncPolicy::GroupCommit;
+    if (const int rc = bootJournal(engine, argc, argv, syncPolicy); rc != 0) return rc;
+    if (engine.getJournal())
+        std::cout << "[Engine] Journal sync: "
+                  << (journalSync == JournalSyncSetting::Immediate ? "immediate" : "group") << "\n";
     if (!engine.getJournal()) {
         std::cout << "[Engine] No journal (--no-journal). Every order the port\n"
                      "         acknowledges lives only in memory and is lost on any restart.\n";

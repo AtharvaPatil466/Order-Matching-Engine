@@ -14,6 +14,12 @@ name: TLA+ Model Checking
 #                        position ledger: LIBRARY ONLY. OrderEngine never calls
 #                        registerOco, mapParticipant, setRiskTierLimits or
 #                        setPositionLimit, so it never executes this code.
+#   - ReplicatedJournal: the replicated journal of docs/HighAvailability.md:
+#                        a DESIGN, no engine code implements it yet. Six broken
+#                        cfgs (one per finding of the deleted replication's
+#                        audit, one for Raft's own-term commit rule) and three
+#                        witnesses (promotion, a deposed primary writing, a
+#                        resync cutting a suffix) must fail.
 #
 # MatchingEngine.tla is checked at MatchingEngine.cfg (about a minute) and at
 # MatchingEngineDeep.cfg (one price, four orders: a fill reaches a level
@@ -88,6 +94,45 @@ jobs:
       - name: Check MatchingEngine at queue depth three (MatchingEngineDeep.cfg, ~2 min)
         working-directory: spec
         run: ./check.sh MatchingEngine MatchingEngineDeep.cfg
+
+      - name: Check ReplicatedJournal (HA design, no engine code; two bounds, seconds each)
+        working-directory: spec
+        run: |
+          set -e
+          ./check.sh ReplicatedJournal
+          ./check.sh ReplicatedJournal ReplicatedJournalTerms.cfg
+
+      - name: Non-vacuity checks (ReplicatedJournal; each audit finding and each witness must fail)
+        working-directory: spec
+        run: |
+          fail=0
+          while read -r cfg expect; do
+            set +e
+            ./check.sh ReplicatedJournal "$cfg" > "$cfg.log" 2>&1
+            status=$?
+            set -e
+            if [ "$status" -eq 0 ]; then
+              echo "::error::$cfg unexpectedly PASSED; its property is vacuous"
+              fail=1
+            elif ! grep -qF "$expect" "$cfg.log"; then
+              cat "$cfg.log"
+              echo "::error::$cfg failed for the wrong reason (expected: $expect)"
+              fail=1
+            else
+              echo "$cfg: $expect"
+            fi
+          done <<'EOF'
+          ReplicatedJournalBrokenFence.cfg Invariant DeposedCannotAck is violated
+          ReplicatedJournalBrokenOldStream.cfg Invariant AckedSurvives is violated
+          ReplicatedJournalBrokenAck.cfg Invariant AckedOnQuorum is violated
+          ReplicatedJournalBrokenResync.cfg Invariant ResyncedPrefix is violated
+          ReplicatedJournalBrokenEpoch.cfg Invariant OneAckerPerTerm is violated
+          ReplicatedJournalBrokenOldTerm.cfg Invariant AckedSurvives is violated
+          ReplicatedJournalWitnessFailover.cfg Invariant NoAckAfterFailover is violated
+          ReplicatedJournalWitnessDeposed.cfg Invariant NoLateWrite is violated
+          ReplicatedJournalWitnessResync.cfg Invariant NoDivergentSuffixCut is violated
+          EOF
+          exit "$fail"
 
       - name: Trace validation (the C++ book's traces are behaviours of MatchingEngine.tla)
         # tests/TraceValidationTest.cpp runs 300 seeded Limit/Cancel/Modify/

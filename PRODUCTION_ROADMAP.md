@@ -15,7 +15,7 @@ To achieve physical wire-to-wire low latency, the OS networking stack must be en
 
 ## 2. Distributed Consensus & High Availability (HA)
 A production exchange must survive catastrophic hardware failure without losing a single financial transaction. This engine does not: it is a single node that recovers from its journal. Primary-backup replication was deleted rather than finished (no fencing, a promoted backup kept applying the old primary's stream, its send blocked the commit path, resync only added orders), so everything here starts again from a design.
-- [ ] **Replicated State Machine (consensus):** Not implemented.
+- [ ] **Replicated State Machine (consensus):** Not implemented. Designed in `docs/HighAvailability.md` (three nodes, quorum acks, operator promotion fenced by a durable term), with its protocol model-checked in `spec/ReplicatedJournal.tla` and a plan in six phases.
 - [ ] **Hot Standby & Failover:** Not implemented. `--role` / `OB_NODE_ROLE` refuse to boot.
 - [ ] **Cross-DC Disaster Recovery:** Not implemented.
 - [ ] **Split-Brain Protection:** Not applicable to a single node; a prerequisite of any HA design.
@@ -40,7 +40,7 @@ Handling institutional money requires rigorous pre-trade and post-trade guardrai
 ## 5. Formal Verification & QA
 Unit tests are insufficient for lock-free concurrency. The engine must survive mathematical and adversarial scrutiny.
 - [x] **TLA+ Modeling:** 7 specs. `MatchingEngine.tla` (price-time matching with STP, modify and replace), checked in CI with broken variants that must fail. `MpscQueue.tla` checks no invented or duplicated item, per-producer FIFO and eventual consumption under sequentially consistent interleavings (not linearizability). `SnapshotLocked.tla` checks the snapshot fix. Also `EngineConsumer`, `Auction`, and the library-only `Oco`, `Risk`. Details and scope: docs/Verification.md.
-- [ ] **Long-Running Soak Tests:** Harness exists (`scripts/tsan_soak.sh`); 24h+ runs still clock time bound.
+- [ ] **Long-Running Soak Tests:** `scripts/soak_test.sh short|long` runs the real `OrderEngine` (journal, report store, drop copy, ITCH, session schedule) under order flow with kill -9 restarts, and judges RSS, fds and threads, latency drift, loss counters, bytes per request, the drop copy, the book across restarts and every report stream resumed from 0 (Runbook §12). The short mode passed on macOS and in a Linux container, and a 75-minute container run with three kill -9 restarts passed; no 24h+ run yet. `scripts/tsan_soak.sh` loops the concurrency tests under TSan.
 - [x] **Coverage-Guided Fuzzing (partial):** `fuzz_gateway_engine` drives client bytes through `TcpGateway` into the engine (10 minutes in CI). Journal replay fuzzer in `tools/`.
 - [ ] **Jepsen-Style Multi-Node Fault Injection:** Removed with replication: the multi-container suite only exercised that path. In-process fault injection (`FaultInjector`) remains.
 - [x] **Byte-Identical Determinism:** `JournalReplayPropertyTest` verifies randomized command streams replay to the original final book state. `JournalCrashTest` covers crash recovery determinism.

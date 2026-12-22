@@ -174,7 +174,15 @@ public:
         shutdownReportInterval_ = every;
     }
 
-    // Wait until all queued requests have been processed
+    // Wait until all queued requests have been processed. It blocks the
+    // caller's thread for every worker's queue, so no hot path calls it. The
+    // callers (lane pipeline, 2026-12): the kill switches (sweepAndVerify,
+    // on the caller's thread: the order port's runs on its event thread); the
+    // session batches (setTradingStateBatch and the uncross and volatility
+    // resumes, on the scheduler thread); checkpoints and gracefulShutdown;
+    // TcpGateway::stop(), and an async TcpGateway without execution reports
+    // after each request; PaperTrader. The order port with reports answers
+    // at its worker's synced step end instead (D7).
     void waitForDrain();
 
     bool isAsync() const { return async_; }
@@ -496,6 +504,28 @@ public:
     // what produced those entries must never be shown. True with no journal.
     bool syncJournalForReports();
 
+    // Async only: positions in worker `w`'s request ring, for a caller that
+    // answers a request once the step end that ran it says so (TcpGateway, D7).
+    // After an accepted submitOrder/Cancel/Modify/CancelReplace,
+    // lastQueuedEnd() is that request's position + 1, for the calling thread;
+    // in the step-end hook, requestsTaken(w) is the position + 1 of the
+    // request that just ran. requestsQueued(w) is every position claimed so
+    // far, and requestsDone(w) counts the requests whose step end returned.
+    static uint64_t lastQueuedEnd() { return tlsQueuedEnd_; }
+    uint64_t requestsQueued(size_t w) const { return requestQueues_[w]->pushedCount(); }
+    uint64_t requestsTaken(size_t w) const { return requestQueues_[w]->poppedCount(); }
+    uint64_t requestsDone(size_t w) const {
+        return threadStats_[w].processed.load(std::memory_order_acquire);
+    }
+    // In the step-end hook: the next request for this worker is already in its
+    // ring, so a sync now could wait and cover it too. False once stopAsync
+    // has closed the ring (what follows may be its Shutdown, which runs no
+    // step end).
+    bool moreQueued(size_t w) const {
+        return !requestQueues_[w]->empty() &&
+               (threadStats_[w].admission.load(std::memory_order_acquire) & kQueueClosed) == 0;
+    }
+
     // Every symbol added so far. Not while symbols are being added.
     const std::vector<SymbolId>& symbolIds() const { return symbolIds_; }
     // The worker that owns `symbol`'s book. Async only.
@@ -700,6 +730,7 @@ private:
     std::unique_ptr<Journal> journal_;
     DurabilityGate           durabilityGate_;
     std::function<void(size_t)> stepEndHook_;
+    static thread_local uint64_t tlsQueuedEnd_;   // lastQueuedEnd()
     // Atomic because Journal's io_uring path fires onDurable_ from its reaper
     // thread. The callback now only publishes here; draining the gate is the
     // order-processing thread's job. See enableDurableClientAcks.
@@ -1000,13 +1031,14 @@ private:
     std::atomic<bool> otrActive_{false};             // P2-11
     std::atomic<bool> anyRiskActive_{false};         // gates onRiskFill()
 
-    // P2-9 reservation ledger, roadmap 1.9 I2: signed filled net, and working
-    // quantity per side, plus the per-participant limit (0 = unlimited).
-    // Admission reserves an order's whole quantity before it reaches a book, a
-    // fill moves it from working to filled, and whatever leaves without trading
-    // comes back through OcoBookListener::onWorkingReleased.
+    // P2-9 reservation ledger, roadmap 1.9 I2: signed filled net, and per side
+    // how far the position could go that way if everything working there filled
+    // (working + filled in that direction), plus the per-participant limit (0 =
+    // unlimited). Admission adds an order's whole quantity to its side before it
+    // reaches a book, a fill takes its quantity off the other side, and whatever
+    // leaves without trading comes back through OcoBookListener::onWorkingReleased.
     std::atomic<int64_t> filled_[MAX_PARTICIPANTS]{};
-    std::atomic<int64_t> working_[MAX_PARTICIPANTS][2]{};  // [pid][sideIndex]
+    std::atomic<int64_t> reach_[MAX_PARTICIPANTS][2]{};  // [pid][sideIndex]
     std::atomic<int64_t> positionLimit_[MAX_PARTICIPANTS]{};
     static constexpr size_t sideIndex(Side side) { return side == Side::Buy ? 0 : 1; }
 

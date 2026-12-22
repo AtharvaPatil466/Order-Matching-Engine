@@ -477,4 +477,18 @@ inline void validateReportStore(const std::string& store, const std::string& jou
     }
 }
 
+// Lane pipeline: the journal's sync policy (--journal-sync). `group` batches
+// appends and syncs at a worker's step end, shared by the requests queued
+// behind it; `immediate` syncs inside every append. Either way the order port
+// answers a request only once its entry is synced (TcpGateway, D7).
+enum class JournalSyncSetting { Group, Immediate };
+
+inline JournalSyncSetting validateJournalSync(const std::string& text,
+                                              ConfigValidationResult& result) {
+    if (text == "group") return JournalSyncSetting::Group;
+    if (text == "immediate") return JournalSyncSetting::Immediate;
+    result.fail("--journal-sync '" + text + "': want group or immediate");
+    return JournalSyncSetting::Group;
+}
+
 }  // namespace OrderMatcher

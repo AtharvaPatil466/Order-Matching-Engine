@@ -25,7 +25,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 | Order ids scoped by participant | Yes | `GatewayParticipantIsolationTest` · `src/TcpGateway.cpp` |
 | Execution reports (fills, engine cancels, post-ack rejects, amend outcomes) | Yes, a stop's election included (`Triggered`) | `GatewayExecutionReportTest` · `src/TcpGateway.cpp`, MatchingRules Rule 2.6 |
 | Report streams: resume after a disconnect, a reap or a restart; drop copy | Resume only with `--report-store`; a drop-copy credential works without it, live only | `GatewayReportReplayTest`, `OrderEngineDropCopyTest`, `ReportStoreTest` · `include/ReportStore.h`, `src/TcpGateway.cpp` |
-| Ack only after the order's journal entry is synced | Yes, with `--journal` | `GatewayJournalRestartTest`, `CrashRecoveryE2ETest` · `src/main.cpp` (`SyncPolicy::Immediate`) |
+| Ack only after the order's journal entry is synced | Yes, with `--journal`, synced in groups or one by one (`--journal-sync`) | `GatewayJournalRestartTest`, `CrashRecoveryE2ETest`, `GatewayPipelineTest` · `src/TcpGateway.cpp` (`releaseAnswers`), `src/main.cpp` |
 | Reports and market data only after the entry behind them is synced | Yes | `GatewayExecutionReportTest` (`durable`), `JournalRecordBeforeEventTest` · `src/TcpGateway.cpp` |
 | Journal replay on boot; any refused entry stops the boot | Yes | `EngineReplaysJournalTest`, `ReplayRefusedEntryTest` · `include/JournalBoot.h` |
 | Checkpoint that restores the complete matching state | Yes (size trigger, compiled-in triggers, shutdown) | `CheckpointEquivalenceTest`, `CheckpointCompleteStateTest` · `src/MatchingEngine.cpp` |
@@ -59,7 +59,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 | Headers in `include/` | 76 |
 | Sources in `src/` | 11 (`OrderBook.cpp` and `MatchingEngine.cpp` are each over 3,000 lines) |
 | Binaries | `OrderEngine`, plus `MdSubscriber` (a feed reader) and the research library `OrderMatcherResearch` |
-| TLA+ specifications | 7, plus one trace-validation module; all 7 in `tla.yml` |
+| TLA+ specifications | 8, plus one trace-validation module; all 8 in `tla.yml` (one, `ReplicatedJournal`, models a design no code implements yet) |
 | Tests | `ctest -N` lists them; 715 on macOS at `a48cc27` (§11) |
 
 ---
@@ -100,6 +100,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 - **Transport.** The engine speaks no TLS, so no login or order leaves the host in plaintext unless the operator says so: the order port binds 127.0.0.1, and any other address refuses to boot without `--gateway-allow-plaintext`. TLS terminates in stunnel with `deploy/tls/stunnel.conf` in front of that port: a client logs in, trades and gets its execution reports through it, a plaintext connection to the TLS port gets no answer, and the engine's own port refuses a connection on the host's other addresses. <!-- claim:tls-sidecar-e2e --> The shipped config accepts TLS 1.2 and up (1.3 when offered) with forward-secret AEAD suites only, and uncommenting its two mTLS lines refuses a client without a certificate. <!-- claim:tls-sidecar-config --> Native TLS in the engine and encrypting the UDP market data are choices not made (§9, lane tls).
 - **Order ids** are the client's own, scoped by participant: the book holds `(participant << 54) | id`. Two firms may use the same id; neither can see or touch the other's order; a participant id of 1024 or more is refused on every request type, which closes the old "kill-all" sentinel. <!-- claim:gw-ids-per-participant -->
 - **What an Ack means.** The order port answers after the worker has run the request and its journal entry has synced. An Ack says the request is durable, **not that the book accepted it**: a reject decided while matching (post-only, FOK, a cancel of an unknown id) still answers Ack, and the outcome follows as an execution report.
+- **Pipelining.** The order port's one event thread does not wait for a sync. An answer waits in its session's queue until a synced step end of its request's worker covers it, and meanwhile the thread reads and answers every other session; the report store syncs on a thread of its own. A session's answers leave in its requests' order, a report never before its own request's answer, an answer whose session has left reaches no one, and `stop()` answers what the port read. <!-- claim:gw-pipeline --> A session with 256 answers waiting is not read until half have gone out. What lockstep and pipelined clients see on one disk is in `docs/Runbook.md` §8, "What it costs".
 - **Execution reports.** A `TradeNotification` goes to both sides of every fill; an `OrderUpdateNotification` goes to the owner for every status change, including the engine's own cancels (IOC/FOK/Market remainders, expiry, kill, session end, STP), a post-ack reject, and the outcome of each cancel, modify and replace. They leave only once the journal entry behind them is durable, and never if the journal refused it. <!-- claim:gw-exec-reports --> A session that stops reading is disconnected at 1 MiB of queued output.
 - **Stop elections and replaces.** A stop's election is reported once, as `Triggered` (status value 7 on the wire; not terminal, not an execution), before any fill it makes. A replace is restated before the sweep its new price causes, so its own fills carry the new leaves. (`GatewayExecutionReportTest`, case `elections`)
 - **Report streams** (`--report-store`). Each participant's reports are numbered from 1 with no gaps and written and synced to the store before they leave for any socket. A session that logs in and resumes after N is sent N+1 onward, once and in order, then its live reports, whether it disconnected, was reaped for not reading, or the engine restarted in between (kill -9 included). <!-- claim:gw-report-resume --> A drop-copy credential (`user:secret:ids:drop-copy`, or `*` for every participant) hears every report of the participants it covers, tagged with participant and number, can resume each, and has each order it sends refused. <!-- claim:gw-drop-copy --> A client that never resumes gets the frames it always got. Resume needs participant auth.
@@ -109,12 +110,12 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 
 ## 4. Durability and recovery
 
-> **Single node.** Recovery is from the journal on local disk. There is no replica.
+> **Single node.** Recovery is from the journal on local disk. There is no replica. A replicated journal (three nodes, an ack once a record is durable on two, operator-triggered promotion fenced by a durable term) is designed in `docs/HighAvailability.md`, with a phased plan, and its protocol is model-checked (`spec/ReplicatedJournal.tla`, §6); no code implements it.
 
-- **Journal.** A CRC-32-checked log of requests with a 24-byte header (magic, version, record size, epoch). `OrderEngine` runs it with Immediate sync: each entry is synced before the order port answers. <!-- claim:gw-durable-ack --> A torn final write is cut and kept in `<journal>.torn`; anything else that does not decode refuses boot. <!-- claim:journal-torn-tail --> A new journal file's directory is synced before its first record.
+- **Journal.** A CRC-32-checked log of requests with a 24-byte header (magic, version, record size, epoch). `OrderEngine` syncs it in groups by default (`--journal-sync immediate`: one sync per entry): either way each entry is synced before the order port answers. <!-- claim:gw-durable-ack --> A torn final write is cut and kept in `<journal>.torn`; anything else that does not decode refuses boot. <!-- claim:journal-torn-tail --> A new journal file's directory is synced before its first record.
 - **Write-ahead.** Every change to a book is recorded before it is applied:
   - a write or sync error halts the journal, and from then on **nothing changes a book**: cancels, modifies, replaces, the kill switch, expiry and session transitions are refused or suspended until a restart, and the admin book views answer 503; <!-- claim:journal-halt-freeze -->
-  - a new order, a cancel, a modify, a replace, a session transition and an uncross, on both engines, run their refusal checks, then the journal write under the book's lock, and only a write that stands lets them change anything; an operation that can trade first cancels every order due on its clock, each cancel written first, and reads no clock after its own record, so it applies as replay will; an expiry sweep and the engine's own cancels (kill, DAY close, OCO siblings) write each cancel first and stop at the first refusal. Under Immediate sync, which `OrderEngine` runs, the book in memory after a refused write is the book a restart replays. <!-- claim:journal-write-ahead --> (`JournalWriteAheadTest` compares the two for a new order that rests, trades, meets an expired maker or trips the breaker, two transitions, the opening uncross, the volatility reopen and an expiry sweep halted after its first cancel, on both engines; against the code before the change 20 of those 22 cases differed, and so did a replace that meets an expired maker with no write refused at all. `JournalRecordBeforeEventTest` covers cancels, modifies and replaces.) Under GroupCommit a write joins a batch and the operation is applied before the batch is written, so a batch that fails is cut whole with its operations still applied in memory until restart; nothing they produced is shown;
+  - a new order, a cancel, a modify, a replace, a session transition and an uncross, on both engines, run their refusal checks, then the journal write under the book's lock, and only a write that stands lets them change anything; an operation that can trade first cancels every order due on its clock, each cancel written first, and reads no clock after its own record, so it applies as replay will; an expiry sweep and the engine's own cancels (kill, DAY close, OCO siblings) write each cancel first and stop at the first refusal. Under Immediate sync (`--journal-sync immediate`) the book in memory after a refused write is the book a restart replays. <!-- claim:journal-write-ahead --> (`JournalWriteAheadTest` compares the two for a new order that rests, trades, meets an expired maker or trips the breaker, two transitions, the opening uncross, the volatility reopen and an expiry sweep halted after its first cancel, on both engines; against the code before the change 20 of those 22 cases differed, and so did a replace that meets an expired maker with no write refused at all. `JournalRecordBeforeEventTest` covers cancels, modifies and replaces.) Under GroupCommit (`OrderEngine`'s default) a write joins a batch and the operation is applied before the batch is written, so a batch that fails is cut whole with its operations still applied in memory until restart; nothing they produced is shown, and each is answered Error (`JournalHalted`);
   - on an async engine only a book's worker changes it: the kill, expiry and session-end DAY sweeps run there as requests, so an engine cancel reaches the order port and its feed only after the sync that covers its record, whatever the sync policy. <!-- claim:async-book-ownership --> The DAY sweep used to cancel on the caller's thread, where under GroupCommit a worker's step end could release a cancel before its record was synced (`DaySweepWorkerTest` reproduces it deterministically against the old code);
 - **Replay on boot.** Both the plain journal and a checkpoint are replayed before any port opens. <!-- claim:journal-replay-on-boot --> Replay now counts entries *applied*: any entry the live engine applied and replay refuses stops the boot with `replay_entry_refused` (a legacy journal under `--replay-legacy-journal` only warns). A cancel, modify or replace record whose own book lacks the order is a no-op; only a legacy journal falls back to searching the other books (`MIDS-10`). This closes the review's most severe finding, that a checkpoint of a closed or halted book restored zero orders and logged success.
 - **Checkpoints** replace the journal atomically <!-- claim:checkpoint-atomic --> and now carry everything later matching depends on: each order's age, the anchored band, the reference and last-trade price, the volatility auction's dwell clock, the engine kill switch and the graduated switch's scopes, stop latches and trail references, peg and LOC queue order, and session state. <!-- claim:checkpoint-restore --> `CheckpointEquivalenceTest` runs a random 400-operation flow, cuts it at a random point three ways (live, checkpoint, plain journal) and requires identical trades, updates and books after every later operation.
@@ -122,7 +123,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
   - **Not covered by that test:** the async checkpoint cut, GTD/DAY expiry and the dwell clock (they need the expiry clock).
   - The plain journal does not record the dwell start, so a restart without a checkpoint restarts the dwell.
 - **Graceful stop.** SIGTERM drains the queues and checkpoints every resting order, DAY orders included, in every trading state.
-- **Report store** (`--report-store`, lane dropcopy). A file of its own: fixed CRC-checked records, a torn tail cut at boot, a damaged record with whole records after it refusing the boot. Each pass of the order port's event loop that releases reports writes them in one `pwrite` and syncs once, before any of them is sent, so a lockstep client waits for two syncs per order (the journal's and the store's) and requests that arrive together share the store's. A store that cannot write or sync withholds every report and refuses every request until a restart. Its index (4 bytes a report) is in memory and rebuilt by reading the file at boot. Measured costs are in `docs/Runbook.md` §8, "Report streams".
+- **Report store** (`--report-store`, lane dropcopy). A file of its own: fixed CRC-checked records, a torn tail cut at boot, a damaged record with whole records after it refusing the boot. What a pass of the order port's event loop releases is written in one `pwrite` and synced once on the store's own thread, before any of it is sent; the loop goes on meanwhile, and what later passes release waits for the next sync (lane pipeline). A client's answer waits for the journal's sync, its reports for the store's too. A store that cannot write or sync withholds every report and refuses every request until a restart. Its index (4 bytes a report) is in memory and rebuilt by reading the file at boot. Measured costs are in `docs/Runbook.md` §8, "Report streams".
 
 ---
 
@@ -169,10 +170,11 @@ What that leaves:
 
 **Coverage** of the match path was measured once, by the review on `main`: about 95% of `OrderBook.cpp` lines and 86% of its branches. It has not been measured on this branch.
 
-**TLA+.** Seven specifications, checked by TLC at small bounds; `docs/Verification.md` gives each one's properties, bounds and the code it models. `spec/check.sh` now checks for deadlock (it used to disable that for every spec) and pins the TLC jar by hash.
+**TLA+.** Eight specifications, checked by TLC at small bounds; `docs/Verification.md` gives each one's properties, bounds and the code it models. `spec/check.sh` now checks for deadlock (it used to disable that for every spec) and pins the TLC jar by hash.
 - `MatchingEngine.tla`: price-time matching with STP, modify and replace; 2,732,033 distinct states at `MatchingEngine.cfg` (three orders) and 10,637,301 at `MatchingEngineDeep.cfg` (four orders at one price, so a fill reaches a level three deep). Eight broken configurations must fail. <!-- claim:tla-matching-engine -->
 - `Auction.tla` (199,348 distinct), `MpscQueue` (3,672), `EngineConsumer` (323), `SnapshotLocked` (221,140). <!-- claim:tla-concurrency-specs --> The queue property is "nothing invented or duplicated, per-producer FIFO, everything consumed" under sequentially consistent interleavings, not linearizability; the C++ uses weaker atomics.
 - `Oco` (198) and `Risk` (800) model library code the binary never calls. <!-- claim:tla-small-specs -->
+- `ReplicatedJournal` models the replicated journal of `docs/HighAvailability.md`, which no code implements yet: one primary per term, one acker per term, every acked record durable on a quorum and held by every later primary, nothing a deposed primary writes acked in its term, resynced replicas a prefix of the primary. A broken configuration per finding of the deleted replication's audit, and one that commits an older term's record by counting replicas, must fail on its property, and three witnesses must fail too, so promotion, acks after it, a deposed primary's writes and a resync that cuts a suffix are all reached; the deleted `Replication.tla` passed only because its backup could never promote. <!-- claim:tla-replicated-journal -->
 - **Trace validation, first cut.** `TraceValidationTest` runs 300 seeded `OrderBook` flows (limit orders, cancel, modify, replace) and has TLC check each trace against `MatchingEngine.tla`; a reordered sweep is rejected. It covers only what the spec models, drives `OrderBook` directly, and skips without Java.
 - What TLA+ does not give: a refinement proof. The specs model the design at small bounds; the trace check is sampled, not exhaustive.
 - `tla.yml` passed on the pull request at `88b8e32`, trace validation included, with the pinned `v1.7.4` TLC jar. Its first two runs failed for reasons in the workflow, not the specs: the hash first pinned was of a `v1.8.0` pre-release jar that is rebuilt in place, and one check expected a newer TLC's wording. The figures above are from one local run on 2026-11-14 and were reproduced with the pinned jar.
@@ -231,7 +233,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 4. `Accepted` updates are sent too; on the async path an Ack means "ran and journaled", not "booked".
 5. A full report queue drops and counts the event; the worker never blocks.
 6. The library's synchronous `TcpGateway` sends no reports.
-7. Under a non-Immediate journal, reports force a flush per request.
+7. Under a non-Immediate journal, reports force a flush per request; since lane pipeline, per run of requests queued behind one another on a worker (at most 64).
 8. Cancel, modify and replace must name the participant that entered the order; journals written before scoped ids hold unscoped ids, so after an upgrade those orders cannot be cancelled by id unless their participant is 0.
 9. An amend outcome is an `OrderUpdateNotification` whose `rejectReason` on a non-Rejected status means "refused"; "no such order" is `Rejected`/`OrderNotFound`.
 10. While the journal is halted the admin book views refuse; the in-process `getSnapshot` still serves memory.
@@ -300,6 +302,39 @@ Each lane of this round chose a rule where the review did not settle one. They a
 6. Client certificates are off by default and a two-line switch; a certificate is not tied to a participant credential (the `user:secret` login still decides who a session may act for), and no revocation list is configured.
 7. In compose the sidecar shares the engine container's network namespace, so the engine stays on loopback even there; the cost is that an engine container restarted outside compose needs the sidecar restarted.
 
+**Lane pipeline**
+1. With execution reports on (`OrderEngine`), the order port answers a request once a synced step end of its worker covers it, instead of waiting on the event thread for every worker to drain (roadmap D7). An async engine without reports (the library) and the sync engine answer as before; so does the kill switch, which drains every worker inside `killSwitch()` and is rare.
+2. A session's answers leave in its requests' order, even when a later request's worker is durable first: a session whose requests span workers waits for the slowest. Answering out of order would need every client to match answers by `clientRequestId` (V2 only).
+3. A report waits only behind a frame already held for its session (its own request's answer, if that is held), not behind a later request's answer still waiting: a session that pipelines always has one waiting, and holding every report behind it filled the session's 1 MiB cap and disconnected a client that was reading. Each answer's target is its exact ring position (`MatchingEngine::lastQueuedEnd()`), so a report cannot pass its own answer when another thread queues to the same worker at the same moment.
+4. `OrderEngine` syncs the journal in groups by default (`--journal-sync group|immediate`): a step end whose worker has its next request queued leaves the sync to that request's, at most 64 in a row, and a lone request syncs at once. On the two disks measured (Runbook §8, "What it costs") a session with many requests in flight went many times faster than under Immediate, and lockstep was no slower. Immediate stays a flag away. With group the GroupCommit halted-batch case (§10, Durability) applies to the binary.
+5. A session with 256 answers waiting is not read until 128 have gone out: TCP pushes back on the client, as when each request waited. It is not refused. Many sessions pipelining at once can still fill a worker's 8192-slot ring, which answers `QueueBackpressure` as before.
+6. A synced step end lost to a full report queue is filed on the side (a short mutex-guarded list) and released as if it had arrived, so no answer waits for a step end that may never come; its events stay lost, as before.
+7. The event thread is woken (a pipe) at the end of a worker's run of queued requests and every 64 step ends within one, not at each: a pass carries many answers, and the ITCH feed still packs a pass's messages into shared datagrams.
+8. `stop()` waits for the workers to run what the port read, syncs once and answers it (Error if that sync fails), then stores and sends its reports; `OrderEngine` stops the gateway before the engine. A request still unread in the kernel gets no answer, as before.
+9. The report store's sync runs on a thread of its own, one sync in flight: the event thread hands it what a pass released and goes on, and sends it once synced, in release order. A store that fails withholds everything, as before. A resume during a sync is answered at the stored end; the report being synced reaches that session live after it.
+
+**Lane soak**
+1. The soak harness (`tools/SoakHarness`, Runbook §12) is C++ linked against the engine library, so that after a kill -9 it reads a copy of the journal and the report store the way the engine does; it drives `OrderEngine` only through its flags, its order port and its admin port. `scripts/soak_test.sh short|long` runs it.
+2. The short mode is the ctest `SoakShort`, labelled `soak` and not `project`, so CI does not run it: it takes minutes of clock time and four fixed ports. No scheduled workflow was added. `SoakHarnessSelfTest` (label `project`) checks the judging rules.
+3. Its thresholds (Runbook §12) are set to catch a leak or a loss on a shared host, not to measure: RSS growth projected over a day, a few fds or threads, a fourfold drift of the median round trip, bytes per request outside two thirds to one and a half times the start. The p99 drift is a warning only.
+4. Rate-limit and backpressure refusals are recorded, not failures (the client is told); ITCH gaps on loopback UDP are not judged; reports to an absent session are not failures with the report store on (it replays them).
+5. Reports a kill -9 loses between their release and the store's sync (§10) are counted and reported, not failed. What fails is an acked order missing from the journal, an order the journal holds that its owner was told had ended, a stream gap or duplicate, a drop copy that differs, or a book that differs from the reports.
+6. `benchmarks/RealisticWorkload.h` is not reused: it pre-generates a fixed stream on one symbol with cancels only. The harness draws a similar mix online, with replaces, IOC, market, DAY and GTD orders, on several symbols.
+7. A run of a day or more schedules the close for 23:58 UTC and the next day's open inside the run, so the market is closed for the rest of that night; the long run is best started just after midnight UTC on a weekday.
+8. The soak found the order port closing a listen-only drop copy every minute; a drop copy is now exempt from the idle timeout, and TCP keepalive finds one whose peer has gone. Two client rules stay, in `include/TcpGateway.h` and Runbook §12: a participant's session that sends nothing for a minute is closed (the protocol has no heartbeat message), and a client drops the live reports it hears between its login and its resume's Ack, which the replay repeats.
+
+**Lane ha** (high availability; a design and a model, no code: `docs/HighAvailability.md` §13)
+1. Replication is to be hand-written and held to `spec/ReplicatedJournal.tla`, not taken from NuRaft or braft: the journal is already the engine's total order with its own durability rules.
+2. Three nodes, the third a journal-only witness that votes and stores the journal but never leads.
+3. The operator triggers a promotion (`POST /promote`, which runs a vote); automatic elections are an optional last phase. Safety does not depend on the trigger: the model promotes any node at any moment.
+4. An ack waits until the record is durable on the primary and on one of two replicas; a primary without a quorum stops acking and never falls back to asynchronous replication by itself.
+5. A primary that hears of a newer term halts its order port and restarts as a replica, rather than rolling its book back.
+6. Execution reports are to be numbered in journal order so every node derives the same streams and a client resumes against the new primary; this also lets a restart regenerate a report that was released but not stored.
+7. Market data starts a new MoldUDP64 session per term, from 1, with the snapshot service; subscribers may miss the old primary's last trade messages.
+8. Clients find the new primary through one floating address, so existing clients need no change.
+9. Phase 1, a warm standby with an asynchronous stream, ships with a stated loss window and requires killing the old primary before promoting; skipping it for the quorum phase is the alternative.
+10. Cross-site disaster recovery stays outside the quorum (a later, asynchronous node with a stated loss window).
+
 ---
 
 ## 10. Known gaps
@@ -314,19 +349,27 @@ Open on this commit.
 - Pro-rata and market-maker roles cannot be enabled in the binary.
 
 **Order entry**
-- Without `--report-store` reports to an absent session are lost. With it: a report dropped on a full queue leaves no mark in its participant's stream; reports released but not yet stored when the process dies are lost, and the journal cannot regenerate them (replay emits no events); a lockstep client waits for two syncs per order.
+- Without `--report-store` reports to an absent session are lost. With it: a report dropped on a full queue leaves no mark in its participant's stream; reports released but not yet stored when the process dies are lost, and the journal cannot regenerate them (replay emits no events); a lockstep client still waits for about two syncs per order (below, lane pipeline).
 - Admin reads of a book (`/book`, `/audit`, `/auction`, `/otr`) take that book's lock and wait behind its worker. While the worker is saturated a read is slowed by orders of magnitude, though not starved (seen once in a local flood on Linux, not recorded as a measurement).
 - Refusal and "no such order" updates from the engine carry sequence id 0.
 - An early return in `main` after `startAsync` destroys the gateway before the workers stop (error paths only).
 - Each report scans all sessions; one MPSC queue serves all workers.
 
 **Durability**
-- Under GroupCommit (library; `OrderEngine` runs Immediate) a batch whose write or sync fails is cut whole, and the operations in it stay applied in memory until restart (LOW: contained by the halt freeze, and dropped by the restart).
+- Under GroupCommit (`OrderEngine`'s default since lane pipeline, and the library's) a batch whose write or sync fails is cut whole, and the operations in it stay applied in memory until restart (LOW: contained by the halt freeze, answered Error, and dropped by the restart).
 - The plain journal does not record the volatility dwell start.
-- Only one write-and-fdatasync chain can be outstanding under GroupCommit (`PERF-4`); `OrderEngine` uses Immediate and is not affected.
+- Only one write-and-fdatasync chain can be outstanding under GroupCommit (`PERF-4`), and `OrderEngine` now runs GroupCommit by default: the workers' step-end syncs take turns on the one journal file, under its mutex.
 - Concurrent synchronous submitters can journal out of apply order (`JOURNAL-8`, library sync mode).
 - `CheckpointEquivalenceTest` does not drive the async cut or the expiry clock.
 - Kill-switch throttle credit is not persisted.
+
+**Order port pipeline (lane pipeline)**
+- Every worker's step-end sync takes the one journal's mutex and syncs under it, so syncs of different workers take turns: more workers do not mean more syncs at once. Moving the sync out from under the mutex, or a journal per worker, is the upgrade.
+- A session's answers are in request order, so a session whose requests span workers waits for its slowest (head-of-line); a report may pass a later request's answer.
+- The kill switch still waits on the event thread for every worker to drain.
+- With `--report-store`, the store's sync now overlaps the next request's journal sync, and on the disks measured the two contend: on the Mac measured a lockstep client with the store still waits about two syncs per order, as before, and under `--journal-sync immediate` a pipelining one is slower than before (Runbook §8).
+- A session whose reads are paused (256 answers waiting) is seen to disconnect only once it is read again.
+- `stop()` waits for the workers with no bound: a wedged worker hangs it, as the event thread's wait did before.
 
 **Market data (ITCH)**
 - No A/B line redundancy: one MoldUDP64 stream, so a loss is recovered only by re-request.
@@ -362,6 +405,10 @@ Open on this commit.
 **Formal methods**
 - The two-price, four-order `MatchingEngine` bound has not been run; `MpscQueue` has no broken configuration.
 - Trace validation is sampled, limited to limit orders and their amendments, and drives `OrderBook` only.
+
+**High availability (lane ha)**
+- A single node: losing its host or disk stops trading until the journal is recovered on another machine by hand. The replicated journal that would remove this is designed in `docs/HighAvailability.md` (phases 0 to 5, each sized for one lane) and only its protocol is model-checked, at three nodes and journals of one or two records; no phase is implemented.
+- Today's single-node gap the design's phase 0 closes first: a report released but not yet stored when the process dies is lost (§3).
 
 **Research**
 - The BCS paper's Exp 4 does not reproduce on the current engine, and its headline is gross of fees (§8).
@@ -411,7 +458,7 @@ tests/          test sources, shell tests of the real binary, CTest registration
 benchmarks/     HonestBenchmark, RealisticFlow, CoordinatedOmission, ColdCache,
                 SustainedLoadTest and others
 fuzz/           fuzz_gateway_engine (libFuzzer) and a standalone driver
-spec/           7 TLA+ specifications, their broken configurations, trace module
+spec/           8 TLA+ specifications, their broken configurations, trace module
 tools/          journal replay CLI, journal mutation fuzzer, ITCH replay, time machine
 config/         engine.conf.example
 docs/           Runbook, MatchingRules, Compliance, Verification, CLAIMS,

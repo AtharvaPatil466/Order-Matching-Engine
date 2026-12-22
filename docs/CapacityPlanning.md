@@ -132,11 +132,11 @@ first.
 ### Disk IOPS Requirements
 | Sync Policy | IOPS Needed | Latency Impact |
 |-------------|-------------|----------------|
-| `GroupCommit` (library default) | ~1K-5K | one `fdatasync` per 64-entry batch — the only in-repo measurement is ~438 µs on x86 CI ext4 (`include/Journal.h`), not the withdrawn ~1-5 µs this table used to give |
-| `Immediate` (OrderEngine) | 10K-100K | one `fdatasync` per entry |
+| `GroupCommit` (library and `OrderEngine` default) | ~1K-5K | one `fdatasync` per 64-entry batch — the only in-repo measurement is ~438 µs on x86 CI ext4 (`include/Journal.h`), not the withdrawn ~1-5 µs this table used to give |
+| `Immediate` (`--journal-sync immediate`) | 10K-100K | one `fdatasync` per entry |
 
 There is no `None` or `EveryEntry` policy: `Journal::SyncPolicy` is
-`{Immediate, GroupCommit}`, and `OrderEngine` hard-codes `Immediate`: its order port acks only once an entry is synced.
+`{Immediate, GroupCommit}`. `OrderEngine` takes either with `--journal-sync` (default `group`, which syncs at a worker's step end, once per run of requests queued together); either way its order port acks only once an entry is synced.
 
 ### Recommended Disk
 - **Development**: Any SSD

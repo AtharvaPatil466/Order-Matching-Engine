@@ -24,3 +24,23 @@ if(BUILD_TESTS)
     set_tests_properties(NasdaqItchReplaySynthetic PROPERTIES TIMEOUT 60
                          LABELS "project;tools;replay")
 endif()
+
+# Soak harness (docs/Runbook.md §12): runs the OrderEngine binary as deployed,
+# drives it over the order port, kill -9s and restarts it, and judges the run.
+# Reuses the order-port framing of tests/GatewayStreamClient.h.
+add_executable(SoakHarness SoakHarness.cpp)
+target_include_directories(SoakHarness PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(SoakHarness PRIVATE OrderMatcher)
+if(BUILD_TESTS)
+    # The short soak (scripts/soak_test.sh short): six minutes, two kill -9
+    # restarts, through a session's close. Label `soak` only, so `-L project`
+    # (CI and the default suite) never runs it: `ctest -L soak`. Ports 30220-30223.
+    set(SOAK_SHORT_OUT ${CMAKE_BINARY_DIR}/soak-short)
+    add_test(NAME SoakShort
+             COMMAND sh -c "rm -rf '${SOAK_SHORT_OUT}' && exec '$<TARGET_FILE:SoakHarness>' --engine '$<TARGET_FILE:OrderEngine>' --out '${SOAK_SHORT_OUT}' --minutes 6 --interval 10 --warmup-min 1 --restart-every-min 2 --port-base 30220")
+    set_tests_properties(SoakShort PROPERTIES TIMEOUT 1200 LABELS "soak")
+    # The harness's judging rules on series with a known answer (a leak, a
+    # drift, a gap): seconds, so every lane runs it.
+    add_test(NAME SoakHarnessSelfTest COMMAND SoakHarness --self-test)
+    set_tests_properties(SoakHarnessSelfTest PROPERTIES TIMEOUT 60 LABELS "project;tools")
+endif()

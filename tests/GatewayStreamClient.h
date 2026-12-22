@@ -40,6 +40,7 @@ inline bool sendAll(int fd, const void* b, size_t n) {
     auto* p = static_cast<const char*>(b);
     while (n) {
         const ssize_t k = ::send(fd, p, n, MSG_NOSIGNAL);
+        if (k < 0 && errno == EINTR) continue;   // see TestClient::recvAll
         if (k <= 0) return false;
         p += k;
         n -= static_cast<size_t>(k);
@@ -51,6 +52,7 @@ inline bool recvAll(int fd, void* b, size_t n) {
     auto* p = static_cast<char*>(b);
     while (n) {
         const ssize_t k = ::recv(fd, p, n, 0);
+        if (k < 0 && errno == EINTR) continue;   // see TestClient::recvAll
         if (k <= 0) return false;
         p += k;
         n -= static_cast<size_t>(k);

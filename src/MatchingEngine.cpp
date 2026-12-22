@@ -275,6 +275,8 @@ void MatchingEngine::leave(size_t threadIndex) {
 // RMWs for `submitted`. If they ever show up in a profile, fold the closed bit
 // into `submitted` itself (bump before the push, undo on failure) — that needs
 // waitForDrain and the worker backstop to tolerate the undo.
+thread_local uint64_t MatchingEngine::tlsQueuedEnd_ = 0;
+
 bool MatchingEngine::enqueueSafe(size_t threadIndex, const OrderRequest& req) {
     if (!admit(threadIndex)) return false;
     const bool queued = pushWithBackpressure(threadIndex, req);
@@ -293,7 +295,9 @@ bool MatchingEngine::pushWithBackpressure(size_t threadIndex, const OrderRequest
     }
 
     for (uint32_t i = 0; i < maxPushRetries_; ++i) {
-        if (requestQueues_[threadIndex]->push(req)) {
+        size_t claimed = 0;
+        if (requestQueues_[threadIndex]->push(req, &claimed)) {
+            tlsQueuedEnd_ = claimed + 1;
             threadStats_[threadIndex].submitted.fetch_add(1, std::memory_order_relaxed);
             queueWakeups_[threadIndex].fetch_add(1, std::memory_order_release);
             queueWakeups_[threadIndex].notify_one();
@@ -1857,14 +1861,17 @@ void MatchingEngine::setPositionLimit(ParticipantId pid, int64_t maxAbsPosition)
 
 int64_t MatchingEngine::getPosition(ParticipantId pid) const {
     if (pid >= MAX_PARTICIPANTS) return 0;
-    return filled_[pid].load(std::memory_order_relaxed) +
-           working_[pid][sideIndex(Side::Buy)].load(std::memory_order_relaxed) -
-           working_[pid][sideIndex(Side::Sell)].load(std::memory_order_relaxed);
+    // filled + working buys - working sells
+    return reach_[pid][sideIndex(Side::Buy)].load(std::memory_order_relaxed) -
+           reach_[pid][sideIndex(Side::Sell)].load(std::memory_order_relaxed) -
+           filled_[pid].load(std::memory_order_relaxed);
 }
 
 int64_t MatchingEngine::getWorkingQty(ParticipantId pid, Side side) const {
     if (pid >= MAX_PARTICIPANTS) return 0;
-    return working_[pid][sideIndex(side)].load(std::memory_order_relaxed);
+    const int64_t filled = filled_[pid].load(std::memory_order_relaxed);
+    return reach_[pid][sideIndex(side)].load(std::memory_order_relaxed) -
+           (side == Side::Buy ? filled : -filled);
 }
 
 int64_t MatchingEngine::getFilledPosition(ParticipantId pid) const {
@@ -1878,38 +1885,35 @@ int64_t MatchingEngine::getFilledPosition(ParticipantId pid) const {
 // figure before any of them booked (THR-3); on the async path the add came a
 // whole queue later.
 //
-// Read order against settleFill, which moves a fill to `filled_` first and takes
-// it off `working_` second, with release: an acquire of working_ that sees the
-// decrement also sees the filled position it became. A read that misses the
-// decrement sees the fill at most twice, which refuses too much, never too
-// little; and a decrement between the read and the CAS fails the CAS.
+// That sum is one atomic, so the CAS covers all of what was checked. Kept as two
+// (working, filled), a fill and another admission between the reads and the CAS
+// put `working` back where it was with `filled` moved on, and the CAS passed a
+// stale sum: one order over the limit.
 bool MatchingEngine::tryReserveWorking(ParticipantId pid, Side side, Quantity qty) {
-    std::atomic<int64_t>& working = working_[pid][sideIndex(side)];
+    std::atomic<int64_t>& reach = reach_[pid][sideIndex(side)];
     const int64_t limit = positionLimit_[pid].load(std::memory_order_relaxed);
-    int64_t current = working.load(std::memory_order_acquire);
-    for (;;) {
-        const __int128 filled = filled_[pid].load(std::memory_order_relaxed);
-        const __int128 reach = current + (side == Side::Buy ? filled : -filled) + qty;
-        if (limit > 0 && reach > limit) return false;
-        if (working.compare_exchange_weak(current, current + static_cast<int64_t>(qty),
-                                          std::memory_order_acq_rel,
-                                          std::memory_order_acquire))
-            return true;
-    }
+    int64_t current = reach.load(std::memory_order_relaxed);
+    do {
+        if (limit > 0 && static_cast<__int128>(current) + qty > limit) return false;
+    } while (!reach.compare_exchange_weak(current, current + static_cast<int64_t>(qty),
+                                          std::memory_order_relaxed));
+    return true;
 }
 
 void MatchingEngine::releaseWorking(ParticipantId pid, Side side, Quantity qty) {
     if (!positionLimitsActive_.load(std::memory_order_relaxed) || pid >= MAX_PARTICIPANTS) return;
-    working_[pid][sideIndex(side)].fetch_sub(static_cast<int64_t>(qty), std::memory_order_release);
+    reach_[pid][sideIndex(side)].fetch_sub(static_cast<int64_t>(qty), std::memory_order_relaxed);
 }
 
+// A fill turns working into position on its own side, whose reach stays put, and
+// takes the position away from the other side's direction.
 void MatchingEngine::settleFill(ParticipantId pid, Side side, Quantity qty) {
     if (pid >= MAX_PARTICIPANTS) return;
     const int64_t q = static_cast<int64_t>(qty);
+    const Side other = side == Side::Buy ? Side::Sell : Side::Buy;
     filled_[pid].fetch_add(side == Side::Buy ? q : -q, std::memory_order_relaxed);
-    working_[pid][sideIndex(side)].fetch_sub(q, std::memory_order_release);
+    reach_[pid][sideIndex(other)].fetch_sub(q, std::memory_order_relaxed);
 }
-
 
 void MatchingEngine::setFatFingerLimits(SymbolId sym, Quantity maxQty,
                                         double maxDeviationPct, int64_t maxNotional) {
@@ -3205,8 +3209,8 @@ void MatchingEngine::setReplayModeAllBooks(bool replay) {
 
 void MatchingEngine::rebuildPositionsLocked() {
     // The P2-9 ledger: working = remaining qty of every live order, parked ones
-    // included, each counted once; filled = each book's per-participant net
-    // position, which every fill moves, replay included, and a checkpoint's
+    // included, each counted once (into its side's reach); filled = each book's
+    // per-participant net position (into both), which every fill moves, replay included, and a checkpoint's
     // Position record restores. Unconditional, so a limit set after the restart
     // also sees what is held.
     // ponytail: not atomic against a concurrent admission — an order a worker
@@ -3215,18 +3219,22 @@ void MatchingEngine::rebuildPositionsLocked() {
     // this walk there. Post it to the workers as a control message if a caller
     // ever leaves replay mode on a running engine.
     for (auto& f : filled_) f.store(0, std::memory_order_relaxed);
-    for (auto& sides : working_)
-        for (auto& w : sides) w.store(0, std::memory_order_relaxed);
+    for (auto& sides : reach_)
+        for (auto& r : sides) r.store(0, std::memory_order_relaxed);
     for (SymbolId symbolId : symbolIds_) {
         const OrderBook* book = getOrderBook(symbolId);
         if (!book) continue;
         book->forEachPositionLocked([this](const OrderBook::ParticipantPosition& p) {
-            if (p.participant < MAX_PARTICIPANTS)
-                filled_[p.participant].fetch_add(p.netPosition, std::memory_order_relaxed);
+            if (p.participant >= MAX_PARTICIPANTS) return;
+            filled_[p.participant].fetch_add(p.netPosition, std::memory_order_relaxed);
+            reach_[p.participant][sideIndex(Side::Buy)].fetch_add(p.netPosition,
+                                                                  std::memory_order_relaxed);
+            reach_[p.participant][sideIndex(Side::Sell)].fetch_sub(p.netPosition,
+                                                                   std::memory_order_relaxed);
         });
         book->forEachOrderLocked([this](const Order& o) {
             if (o.participantId < MAX_PARTICIPANTS)
-                working_[o.participantId][sideIndex(o.side)].fetch_add(
+                reach_[o.participantId][sideIndex(o.side)].fetch_add(
                     static_cast<int64_t>(o.remainingQty), std::memory_order_relaxed);
         });
     }

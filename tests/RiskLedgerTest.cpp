@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <random>
 #include <string>
@@ -172,6 +173,46 @@ TEST_P(RiskPath, ConcurrentAdmissionsNeverExceedALimit) {
     }
     EXPECT_LE(aFilled + static_cast<int64_t>(aResting), kLimit);
     EXPECT_LE(static_cast<int64_t>(bResting) - bFilled, kLimit);
+}
+
+// The same at the edge of many limits: a fill and another admission between an
+// admission's two reads left the working quantity where it was and the filled
+// position moved, so the admission passed on a stale sum and went one over.
+TEST_P(RiskPath, NoAdmissionPassesOnAStaleSum) {
+    constexpr int64_t kLimit = 6;
+    constexpr ParticipantId kPairs = 1500;
+    constexpr int kThreads = 8;
+    constexpr int kOrdersPerThread = 5;
+    for (ParticipantId p = 1; p <= 2 * kPairs; ++p) engine.setPositionLimit(p, kLimit);
+
+    std::atomic<OrderId> nextId{1};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            while (!go.load(std::memory_order_acquire)) {}
+            for (ParticipantId pair = 0; pair < kPairs; ++pair) {
+                for (int i = 0; i < kOrdersPerThread; ++i) {
+                    const bool buys = t % 2 != 0;
+                    (void)engine.submitOrder((i % 2) ? kSym : kSym2,
+                                             nextId.fetch_add(1, std::memory_order_relaxed),
+                                             2 * pair + (buys ? 1 : 2),
+                                             buys ? Side::Buy : Side::Sell, kPx, 1,
+                                             OrderType::Limit);
+                }
+            }
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& th : threads) th.join();
+    drain();
+
+    // Buyers and sellers only ever go one way, so what each could reach is what
+    // it holds plus what it has working.
+    int over = 0;
+    for (ParticipantId p = 1; p <= 2 * kPairs; ++p)
+        over += std::abs(engine.getPosition(p)) > kLimit;
+    EXPECT_EQ(over, 0) << "participants past their limit";
 }
 
 // ─── STP-10: every removal path releases ────────────────────────────────────

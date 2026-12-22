@@ -23,7 +23,7 @@
 [![TLA+](https://img.shields.io/badge/TLA%2B-7_specs-blueviolet.svg)](#formal-verification)
 [![Order entry](https://img.shields.io/badge/Order_entry-native_binary_over_TCP-blueviolet.svg)](#order-entry)
 
-A C++20 low-latency matching engine drawing on exchange design principles: O(1) price-level lookup via `FlatPriceMap`, lock-free MPSC queues, thread-per-symbol horizontal scaling, CRC-32 journaling with deterministic replay, one binary (`OrderEngine`) speaking one order-entry protocol (the native binary protocol over TCP), an ITCH 5.0 / MoldUDP64 market-data feed with SoupBinTCP and UDP gap recovery, an on-disk retransmission store and late-joiner snapshots (served with `--itch-dest`), TLA+ model checking (`MatchingEngine.tla`: price-time matching with STP and modify/replace, 2.7M distinct states at small bounds <!-- claim:tla-matching-engine -->), a token-authenticated order injection endpoint for tests, and an operational stack (config management, Prometheus metrics, `/version` build-metadata endpoint, Docker deployment; `AlertDispatcher` is implemented but has no TLS client, so it cannot deliver to any `https://` webhook — see Project_Overview §7). **7 TLA+ specifications** (5 of them model code `OrderEngine` runs).
+A C++20 low-latency matching engine drawing on exchange design principles: O(1) price-level lookup via `FlatPriceMap`, lock-free MPSC queues, thread-per-symbol horizontal scaling, CRC-32 journaling with deterministic replay, one binary (`OrderEngine`) speaking one order-entry protocol (the native binary protocol over TCP), an ITCH 5.0 / MoldUDP64 market-data feed with SoupBinTCP and UDP gap recovery, an on-disk retransmission store and late-joiner snapshots (served with `--itch-dest`), TLA+ model checking (`MatchingEngine.tla`: price-time matching with STP and modify/replace, 2.7M distinct states at small bounds <!-- claim:tla-matching-engine -->), a token-authenticated order injection endpoint for tests, and an operational stack (config management, Prometheus metrics, `/version` build-metadata endpoint, Docker deployment; `AlertDispatcher` is implemented but has no TLS client, so it cannot deliver to any `https://` webhook — see Project_Overview §7). **8 TLA+ specifications** (5 of them model code `OrderEngine` runs; one, `ReplicatedJournal.tla`, models a high-availability design no code implements yet).
 
 ## 🔬 Research
 
@@ -80,7 +80,7 @@ In `OrderEngine`, self-match prevention (cancel-incoming), the 5% circuit breake
 
 ### Reliability & Observability
 - **CRC-32 Journaling**: a journal replayed on boot <!-- claim:journal-replay-on-boot --> (one that does not decode is refused; a torn final write is cut off at boot and kept in `<journal>.torn`, never appended behind <!-- claim:journal-torn-tail -->), atomic checkpoint <!-- claim:checkpoint-atomic -->, and deterministic replay via virtual clock <!-- claim:gtd-replay -->. It is **not write-ahead**: the book applies an order before its entry is appended (`MatchingEngine.cpp`). `OrderEngine` syncs every entry and answers its order port, sends its execution reports and publishes its market data only after the worker has written it; the library's synchronous mode with durable client acks holds fills and order updates until the entry is synced. <!-- claim:gw-durable-events --> A write or sync error halts the journal, and from then on nothing changes a book: requests (the kill switch included) are refused `JournalHalted` and expiry and session sweeps are suspended until a restart (MatchingRules Rule 2.7). A checkpoint replaces the journal with a snapshot of resting orders, so it is not a retained history; monotonic `steady_clock` timestamps (NTP-skew-safe); stale `.tmp` cleanup on startup
-- **Single Node, Journal Recovery**: one `OrderEngine` and no replication or failover; a restart replays the journal. Replication was deleted rather than finished, and `--role` / `OB_NODE_ROLE` refuse to boot, saying so. <!-- claim:repl-refuses-role -->
+- **Single Node, Journal Recovery**: one `OrderEngine` and no replication or failover; a restart replays the journal. Replication was deleted rather than finished, and `--role` / `OB_NODE_ROLE` refuse to boot, saying so. Its replacement is designed, not built: [docs/HighAvailability.md](./docs/HighAvailability.md). <!-- claim:repl-refuses-role -->
 - **Deterministic Sequencing**: a book's `MarketDataUpdate` events carry strictly increasing `sequenceNumber`s, and a subscriber that applies only them holds the book's depth <!-- claim:md-l2-sequence -->. `Trade` and `OrderUpdate` carry one too; no test holds either to an order
 - **GTD Virtual Clock**: `setExpiryClock(ClockFn)` seam for cross-day replay — DAY/GTD expirations are journaled and replayed identically <!-- claim:gtd-replay -->
 - **Structured Logging**: Pluggable `StructuredSink` API with `NullSink` (zero-cost default), `JsonStderrSink` (dev), and `CapturingSink` (tests)
@@ -92,7 +92,7 @@ In `OrderEngine`, self-match prevention (cancel-incoming), the 5% circuit breake
 - **Docker Deployment**: Multi-stage `Dockerfile` + `docker-compose.yml` for a single node with health checks and a journal volume; `.dockerignore` excludes host build artifacts
 
 ### Formal Verification & Fault Injection
-- **TLA+ Specifications**: 7 specs total. `MatchingEngine.tla` — price-time matching with STP, modify and replace; 0 violations, 2,732,033 distinct states at `MatchingEngine.cfg` (MaxOrders=3) and 10,637,301 at `MatchingEngineDeep.cfg` (a fill reaches a level three deep), checked in CI with eight broken variants that must fail (see [docs/Verification.md](./docs/Verification.md)). <!-- claim:tla-matching-engine --> Plus `MpscQueue`, `EngineConsumer`, `SnapshotLocked`, `Auction`, and `Oco` / `Risk` (library code `OrderEngine` never calls).
+- **TLA+ Specifications**: 8 specs total. `MatchingEngine.tla` — price-time matching with STP, modify and replace; 0 violations, 2,732,033 distinct states at `MatchingEngine.cfg` (MaxOrders=3) and 10,637,301 at `MatchingEngineDeep.cfg` (a fill reaches a level three deep), checked in CI with eight broken variants that must fail (see [docs/Verification.md](./docs/Verification.md)). <!-- claim:tla-matching-engine --> Plus `MpscQueue`, `EngineConsumer`, `SnapshotLocked`, `Auction`, `Oco` / `Risk` (library code `OrderEngine` never calls), and `ReplicatedJournal` (a design: [docs/HighAvailability.md](./docs/HighAvailability.md)).
 - **Shadow Mode**: Dual-book divergence detection — validated against deliberate FIFO violations with trade-level and snapshot-level comparison <!-- claim:shadow-mode -->
 - **Fault Injection**: `FaultInjector` singleton with 10+ injection points — journal short-writes, bit-flips, fsync failures, pool exhaustion, gateway fragmentation, spurious queue failures; compiled out unless built with `ENABLE_FAULT_INJECTION` (`OB_ENABLE_FAULT_INJECTION`)
 - **Coverage-Guided Fuzzing**: a libFuzzer target, `fuzz_gateway_engine`, which feeds a client's bytes through `TcpGateway`'s framer into `MatchingEngine::submitOrder` and requires `validateIntegrity` on every book; CI's `gateway-engine-fuzz` job runs it for 10 minutes on every push and PR. See [fuzz/README.md](./fuzz/README.md)
@@ -262,9 +262,9 @@ OrderEngine --participant-credentials /etc/orderbook/participants.conf \
             --journal /var/lib/orderbook/engine.wal
 ```
 
-With a journal, **acks are durable**: the journal syncs every entry as it is
-written, and the order port answers only after the worker has run the request,
-so an order the client was told it has survives `kill -9` sent the moment the ack
+With a journal, **acks are durable**: the order port answers a request only
+once the worker has run it and a sync has covered its journal entry, so an
+order the client was told it has survives `kill -9` sent the moment the ack
 arrives — the scenario `GatewayJournalRestartTest`, `CrashRecoveryE2ETest` and
 `OrderEngineGatewayTest` run against the real binary. <!-- claim:gw-durable-ack -->
 In the library's synchronous mode with durable client acks on, fills and order
@@ -273,10 +273,13 @@ holds its execution reports and its market-data feed to the same rule: what a
 request produced leaves only once that request's journal entries are synced, and
 never if the journal refused them. <!-- claim:gw-exec-reports -->
 
-The cost is one fsync per order, and the order port's single event thread waits
-it out, so order-entry throughput is bounded by your disk's fsync latency.
-Measure it on the hardware you deploy to; this repository's published
-throughput figures do not apply to this configuration.
+The cost is one sync per order, or per run of orders queued together on a
+worker (`--journal-sync`, default `group`). The order port's event thread does
+not wait it out: it answers other sessions meanwhile, so a client that sends
+one order at a time is bounded by your disk's sync latency, and one that
+pipelines by how many orders a sync covers. Measure it on the hardware you
+deploy to (`benchmarks/ReportStoreBenchmark`, Runbook §8); this repository's
+published throughput figures do not apply to this configuration.
 
 ### Missed reports and drop copy
 
@@ -391,7 +394,7 @@ The CTest suite[^1] (`ctest -N` lists every target), by category:
 
 ### Formal Verification (TLA+)
 
-**7 TLA+ specifications**, model-checked with TLC (scope, and which run in `OrderEngine`: [docs/Verification.md](./docs/Verification.md)):
+**8 TLA+ specifications**, model-checked with TLC (scope, and which run in `OrderEngine`: [docs/Verification.md](./docs/Verification.md)):
 
 | Specification | States | Invariants |
 |--------------|--------|------------|
@@ -399,6 +402,7 @@ The CTest suite[^1] (`ctest -N` lists every target), by category:
 | `MpscQueue.tla` | 3,672 distinct | No item invented or duplicated, per-producer FIFO, every item eventually consumed (not linearizability) <!-- claim:tla-concurrency-specs --> |
 | `EngineConsumer.tla` | 323 distinct | Worker loop: no item invented or duplicated, every item eventually consumed, no lost wake-up (a broken cfg that samples the wake counter too late must deadlock) <!-- claim:tla-concurrency-specs --> |
 | `SnapshotLocked.tla` | 221,140 distinct | Holding `bookLock_` across the whole 2-step snapshot read prevents torn snapshots; a broken cfg without the lock must produce a torn one <!-- claim:tla-concurrency-specs --> |
+| `ReplicatedJournal.tla` | 265,440 and 579,685 distinct at two bounds | The high-availability **design** ([docs/HighAvailability.md](./docs/HighAvailability.md)), which no code implements yet: an acked record survives every failover, one acker per term, a deposed primary cannot ack; six broken cfgs and three witnesses must fail <!-- claim:tla-replicated-journal --> |
 | `Auction.tla` | **199,348 distinct, 0 violations** (`Auction.cfg`) | Every session transition goes through the table `OrderBook::transitionAllowed` enforces (Rule 7.7); no match outside Continuous except the uncross; no trade while halted or closed; volatility auction ends; once a session reaches its closing auction or close, nothing trades or auctions until the next PreOpen (a halt resumes only to the state it paused). Three broken cfgs with an illegal transition or a halt detour must fail, and one that never reopens a volatility auction; see [docs/Verification.md](./docs/Verification.md) <!-- claim:tla-auction --> |
 | `Oco.tla` | 198 distinct | OCO one-cancels-other atomicity. Library only: `OrderEngine` never registers an OCO pair <!-- claim:tla-small-specs --> |
 | `Risk.tla` | 800 distinct | Library only (`OrderEngine` sets no tier or position limit). Pre-trade risk cap enforcement + tier aggregation, modelled as a reduced two-tier (Firm/Trader) abstraction. The C++ `HierarchicalRiskManager` is four-tier (Trader/Strategy/Account/Firm); the extra tiers are additional instances of the same per-tier check. <!-- claim:tla-small-specs --> |
@@ -426,7 +430,7 @@ The CTest suite[^1] (`ctest -N` lists every target), by category:
 
 ## 🔮 Remaining Work
 
-The market-data codecs (ITCH, SoupBinTCP, MoldUDP64, retransmission) exist as library code with tests, but `OrderEngine` serves none of them. The honest list of what's still NOT done:
+What is not done:
 
 | Item | Status | Blocker |
 |------|--------|---------|
@@ -435,12 +439,17 @@ The market-data codecs (ITCH, SoupBinTCP, MoldUDP64, retransmission) exist as li
 | Solarflare/Onload | Architecture ready | Solarflare hardware |
 | Wire-to-wire latency measurement | E2E bench exists | Multi-host test rig |
 | Auction uncross price discovery | ✅ Auction state machines implemented (PreOpen, AuctionOpen, AuctionClose, Halted, VolatilityAuction) and cross verified <!-- claim:auction-uncross --> | Volume-maximization algorithm: max-qty uncross implemented |
-| TSan coverage | CI runs the project tests under TSan. 24h+ soak still pending | Clock time |
+| TSan coverage | CI runs the project tests under TSan (`scripts/tsan_soak.sh` loops them) | — |
+| Engine soak | `scripts/soak_test.sh short\|long` runs the real `OrderEngine` under order flow with kill -9 restarts and judges footprint, latency drift, loss counters, report streams and the book across restarts (Runbook §12). The short mode and a one-hour run have run in a Linux container; no 24h+ run yet | Clock time |
 | TLS on the admin port | Bearer token on every endpoint but `/health` and `/readyz`; plain HTTP, loopback by default | Design decision: reverse proxy vs mTLS |
 | TLS inside the engine | The order port is loopback-only with TLS in the shipped stunnel sidecar (`deploy/tls`); plaintext off loopback needs `--gateway-allow-plaintext`; ITCH over UDP is public data and stays unencrypted | Design decision: native TLS would link OpenSSL into the engine |
 | Regulatory submission (CAT / MiFID RTS 22) | Event pipeline + journal in place | Broker-dealer / venue registration |
 | Clearing integration (DTCC / OCC / CME) | Trade event surface in place | Clearing membership |
 
+## License
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](./LICENSE).
+
 ---
 *Developed for professional quantitative trading systems.*
-*C++20 · one binary, single node · 7 TLA+ specifications, all in `tla.yml`*
+*C++20 · one binary, single node · 8 TLA+ specifications, all in `tla.yml`*

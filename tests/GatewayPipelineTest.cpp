@@ -1,0 +1,543 @@
+// GatewayPipelineTest — the order port's event thread serves every session
+// while one session's request waits for its durability (lane pipeline).
+//
+// WHAT WAS WRONG. On an async engine TcpGateway::processMessage waited in
+// engine.waitForDrain() after each accepted request, so the one thread that
+// reads, answers and flushes every session sat out that request's journal
+// sync, and every other worker's queue with it. With --report-store the same
+// thread also ran the store's write and sync once per pass that released
+// reports. While either ran, no other session was read or answered.
+//
+// WHAT IS PINNED. Each case runs OrderEngine's shape (async engine, journal,
+// execution reports; Immediate unless it says) and holds threads on latches,
+// deterministic:
+//   stepEnd: a request on worker 0 is held at its step end, between its
+//            journal sync and its release (TcpGatewayTestAccess's step-end
+//            window); a request on another symbol, another worker, is
+//            answered meanwhile, and the held one once it is let go.
+//   store:   the report store's sync is held before it starts (the store-sync
+//            window); a second session's request is answered meanwhile, no
+//            report reaches a socket before its record is synced, and both
+//            sessions' reports arrive once it is let go.
+//   resume:  a resume while a sync is held is answered at the stored end, the
+//            replay runs meanwhile, and the report being synced reaches the
+//            resumed session once, live, after it.
+//   order:   one session's answers leave in request order across workers, and
+//            a request's report never before its answer.
+//   pipelined: 1500 requests in flight on one session, Immediate and group
+//            commit: all Acks, in order, reports after their answers.
+//   refused: a write the journal refuses (file-size limit) is answered Error
+//            (JournalHalted), never Ack, alone or in a shared group commit.
+//   lost:    a full report queue drops a burst's step ends, its only synced
+//            one among them: every request is answered, once, in order.
+//   disconnect: an answer whose session left goes nowhere, not to the
+//            session that takes its descriptor.
+//   stop:    stop() with a request read and its worker still on it answers
+//            it, and sends its stored report, before the close.
+// Each case's 5-second receive timeout only turns a hang into a failure.
+
+#include "GatewayStreamClient.h"
+#include "MatchingEngine.h"
+#include "ParticipantAuth.h"
+#include "TempPath.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <csignal>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace OrderMatcher {
+struct TcpGatewayTestAccess {
+    static void setStepEndWindow(TcpGateway& g, std::function<void(size_t)> fn) {
+        g.stepEndWindow_ = std::move(fn);
+    }
+    static void setStoreSyncWindow(TcpGateway& g, std::function<void()> fn) {
+        g.storeSyncWindow_ = std::move(fn);
+    }
+    // Answers waiting for their step end, over every session. Only while the
+    // event thread is parked in a test's Hold, whose mutex orders the read.
+    static size_t answersWaiting(TcpGateway& g) {
+        std::lock_guard<std::mutex> lock(g.clientsMutex_);
+        size_t n = 0;
+        for (const auto& entry : g.clients_) n += entry.second.waiting;
+        return n;
+    }
+};
+}  // namespace OrderMatcher
+
+using namespace OrderMatcher;
+
+namespace {
+
+// One thread stops at arrive() until release(); another waits for it to get there.
+struct Hold {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool reached{false}, released{false};
+    void arrive() {
+        std::unique_lock<std::mutex> lock(mu);
+        reached = true;
+        cv.notify_all();
+        cv.wait(lock, [&] { return released; });
+    }
+    void awaitArrival() {
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait(lock, [&] { return reached; });
+    }
+    void release() {
+        std::lock_guard<std::mutex> lock(mu);
+        released = true;
+        cv.notify_all();
+    }
+};
+
+OrderRequest restingBuy(ParticipantId p, SymbolId s, OrderId id) {
+    OrderRequest r{};
+    r.type = OrderRequest::Type::NewOrder;
+    r.symbolId = s;
+    r.orderId = id;
+    r.participantId = p;
+    r.side = Side::Buy;
+    r.price = 100;
+    r.qty = 10;
+    r.orderType = OrderType::Limit;
+    r.tif = TimeInForce::GTC;
+    return r;
+}
+
+bool isAnswer(const GatewayResponse& r) { return r.type == kAck || r.type == kError; }
+
+// A session that never logs in: V1 frames, answers and plain reports.
+struct Plain {
+    TestClient c;
+    std::vector<GatewayResponse> reports;
+    explicit Plain(uint16_t port) {
+        CHECK(c.connect(port), "connect");
+        c.setRecvTimeout(5);
+    }
+    // The next answer, keeping the reports before it; false if none came.
+    bool answer(GatewayResponse& out) {
+        while (c.recvResponse(out)) {
+            if (isAnswer(out)) return true;
+            reports.push_back(out);
+        }
+        return false;
+    }
+    bool awaitAccepted(OrderId id) {
+        for (const auto& r : reports)
+            if (r.type == kUpdate && r.orderId == id) return true;
+        GatewayResponse r{};
+        while (c.recvResponse(r)) {
+            reports.push_back(r);
+            if (r.type == kUpdate && r.orderId == id) return true;
+        }
+        return false;
+    }
+    // Nothing waiting on the socket right now.
+    bool quiet() {
+        char b;
+        return ::recv(c.fd(), &b, 1, MSG_PEEK | MSG_DONTWAIT) < 0;
+    }
+};
+
+struct Venue {
+    MatchingEngine engine;
+    TcpGateway gateway{engine};
+    std::string journal = uniqueTempPath("gw_pipeline_journal");
+    std::string store = uniqueTempPath("gw_pipeline_store");
+    // `queueSlots` 0: the default report queue. `feed0`: book 0's downstream
+    // (the market-data feed's place), whose callbacks run on the event thread.
+    explicit Venue(bool withStore,
+                   Journal::SyncPolicy policy = Journal::SyncPolicy::Immediate,
+                   size_t queueSlots = 0, EventListener* feed0 = nullptr) {
+        std::filesystem::remove(journal);   // a dead process's pid comes back
+        std::filesystem::remove(store);
+        engine.addSymbol(0);
+        engine.addSymbol(1);
+        CHECK(engine.enableJournal(journal, policy), "journal");
+        if (feed0) engine.getOrderBook(0)->setEventListener(feed0);
+        if (queueSlots) gateway.enableExecutionReports(queueSlots);
+        else gateway.enableExecutionReports();
+        std::string err;
+        if (withStore) CHECK(gateway.openReportStore(store, err), err.c_str());
+    }
+    void start() {
+        engine.startAsync(2);
+        CHECK(engine.workerOf(0) != engine.workerOf(1), "the two symbols share a worker");
+        CHECK(gateway.start(0), "gateway start");
+    }
+    ~Venue() {
+        gateway.stop();
+        engine.stopAsync();
+        std::filesystem::remove(journal);
+        std::filesystem::remove(store);
+    }
+};
+
+void anotherWorkerIsAnsweredWhileAStepEndIsHeld() {
+    Venue v(/*withStore=*/false);
+    Hold hold;
+    std::atomic<bool> armed{true};
+    const size_t held = v.engine.workerOf(0);   // fixed before start: identity hash
+    TcpGatewayTestAccess::setStepEndWindow(v.gateway, [&](size_t w) {
+        if (w == held && armed.exchange(false)) hold.arrive();
+    });
+    v.start();
+    Plain a(v.gateway.port()), b(v.gateway.port());
+    CHECK(a.c.sendOrder(restingBuy(1, 0, 1)), "send a");
+    hold.awaitArrival();
+    CHECK(b.c.sendOrder(restingBuy(2, 1, 1)), "send b");
+    GatewayResponse rb{};
+    const bool bAnswered = b.answer(rb);
+    hold.release();
+    CHECK(bAnswered, "symbol 1's request is answered while symbol 0's step end is held");
+    CHECK(rb.type == kAck && rb.orderId == 1, "and it is an Ack");
+    GatewayResponse ra{};
+    CHECK(a.answer(ra) && ra.type == kAck && ra.orderId == 1, "the held request's Ack follows");
+    std::puts("PASS anotherWorkerIsAnsweredWhileAStepEndIsHeld");
+}
+
+void anotherSessionIsAnsweredWhileAStoreSyncIsHeld() {
+    Venue v(/*withStore=*/true);
+    Hold hold;
+    std::atomic<bool> armed{true};
+    TcpGatewayTestAccess::setStoreSyncWindow(v.gateway, [&] {
+        if (armed.exchange(false)) hold.arrive();
+    });
+    v.start();
+    Plain a(v.gateway.port()), b(v.gateway.port());
+    CHECK(a.c.sendOrder(restingBuy(1, 0, 1)), "send a");
+    GatewayResponse ra{};
+    CHECK(a.answer(ra) && ra.type == kAck, "a's Ack");
+    hold.awaitArrival();   // a's Accepted report is in the store, its sync held
+    CHECK(b.c.sendOrder(restingBuy(2, 1, 1)), "send b");
+    GatewayResponse rb{};
+    const bool bAnswered = b.answer(rb);
+    const bool aQuiet = a.quiet();
+    hold.release();
+    CHECK(bAnswered, "a second session is answered while the store's sync is held");
+    CHECK(rb.type == kAck && rb.orderId == 1, "and it is an Ack");
+    CHECK(aQuiet && a.reports.empty(), "no report reaches a socket before its record is synced");
+    CHECK(a.awaitAccepted(1), "a's report arrives once the sync is let go");
+    CHECK(b.awaitAccepted(1), "and b's");
+    std::puts("PASS anotherSessionIsAnsweredWhileAStoreSyncIsHeld");
+}
+
+// A resume while a sync runs is answered at the stored end; the report being
+// synced reaches the resuming session live, once, after the replay.
+void aResumeDuringAStoreSyncEndsAtTheStoredEnd() {
+    ParticipantAuth auth;
+    auth.addCredential("p1", "s", {1});
+    Venue v(/*withStore=*/true);
+    v.gateway.setParticipantAuth(&auth);
+    Hold hold;
+    std::atomic<int> syncs{0};
+    TcpGatewayTestAccess::setStoreSyncWindow(v.gateway, [&] {
+        if (++syncs == 2) hold.arrive();
+    });
+    v.start();
+    OrderMatcher::Session a(v.gateway.port(), "p1", "s");
+    CHECK(a.request(restingBuy(1, 0, 1)).r.type == kAck, "order 1");
+    CHECK(a.await([](const Frame& f) { return f.r.type == kUpdate && f.r.orderId == 1; }),
+          "order 1's report, stored by the first sync");
+    CHECK(a.request(restingBuy(1, 0, 2)).r.type == kAck, "order 2");
+    hold.awaitArrival();   // order 2's report is being synced
+    OrderMatcher::Session c(v.gateway.port(), "p1", "s");
+    const Frame ack = c.resume(1, 0);
+    const bool replayed = c.await(streamSeq(1, 1));
+    hold.release();
+    CHECK(ack.r.type == kAck && ack.r.sequenceId == 1,
+          "the resume's end is the stored end, not the report being synced");
+    CHECK(replayed, "number 1 is replayed while number 2 is being synced");
+    CHECK(c.await(streamSeq(1, 2)), "number 2 reaches the resumed session once synced");
+    std::vector<uint64_t> seen;
+    for (const Frame& f : c.reports)
+        if (f.tagged && f.stream.participant == 1) seen.push_back(f.stream.streamSeq);
+    CHECK((seen == std::vector<uint64_t>{1, 2}), "1 then 2, once each");
+    std::puts("PASS aResumeDuringAStoreSyncEndsAtTheStoredEnd");
+}
+
+// One session's answers leave in its requests' order: a request on a free
+// worker that is durable first still waits for the one sent before it, and its
+// reports wait behind its answer.
+void answersKeepTheSessionsOrderAcrossWorkers() {
+    Venue v(/*withStore=*/false);
+    Hold hold;
+    std::atomic<bool> armed{true};
+    const size_t held = v.engine.workerOf(0);
+    TcpGatewayTestAccess::setStepEndWindow(v.gateway, [&](size_t w) {
+        if (w == held && armed.exchange(false)) hold.arrive();
+    });
+    v.start();
+    Plain s(v.gateway.port()), z(v.gateway.port());
+    CHECK(s.c.sendOrder(restingBuy(1, 0, 1)), "send X on symbol 0");
+    hold.awaitArrival();
+    CHECK(s.c.sendOrder(restingBuy(1, 1, 2)), "send Y on symbol 1");
+    CHECK(z.c.sendOrder(restingBuy(2, 1, 1)), "send Z on symbol 1, behind Y");
+    GatewayResponse rz{};
+    // Z answered: the event thread has taken worker 1's step ends through Y's.
+    const bool zAnswered = z.answer(rz);
+    const bool sQuiet = s.quiet();
+    hold.release();
+    CHECK(zAnswered && rz.type == kAck, "Z is answered while X is held");
+    CHECK(sQuiet, "Y's Ack and report wait behind X's Ack");
+    GatewayResponse first{}, second{};
+    CHECK(s.answer(first) && first.type == kAck && first.orderId == 1, "X's Ack first");
+    CHECK(s.reports.empty(), "nothing before X's Ack");
+    CHECK(s.answer(second) && second.type == kAck && second.orderId == 2, "then Y's");
+    CHECK(s.reports.empty(), "nothing of Y's before Y's Ack");
+    std::puts("PASS answersKeepTheSessionsOrderAcrossWorkers");
+}
+
+// A session that pipelines far past kMaxWaitingAnswers on both workers, under
+// a batching journal: every request is answered Ack, in order, none refused for
+// backpressure, and no report of a request arrives before its answer.
+void aPipelinedSessionIsAnsweredInOrder(Journal::SyncPolicy policy) {
+    constexpr OrderId kRequests = 1500;
+    Venue v(/*withStore=*/false, policy);
+    v.start();
+    Plain s(v.gateway.port());
+    std::thread writer([&] {
+        for (OrderId id = 1; id <= kRequests; ++id) {
+            OrderRequest r = restingBuy(1, static_cast<SymbolId>(id % 2), id);
+            r.price = 100 - static_cast<Price>(id % 10);
+            if (!s.c.sendOrder(r)) return;
+        }
+    });
+    OrderId answered = 0;
+    bool inOrder = true, reportsAfterAnswers = true;
+    GatewayResponse r{};
+    while (answered < kRequests && s.c.recvResponse(r)) {
+        if (!isAnswer(r)) {
+            if (r.orderId > answered) reportsAfterAnswers = false;
+            continue;
+        }
+        if (r.type != kAck || r.orderId != answered + 1) inOrder = false;
+        ++answered;
+    }
+    writer.join();
+    CHECK(answered == kRequests, "every pipelined request is answered");
+    CHECK(inOrder, "each an Ack, in request order");
+    CHECK(reportsAfterAnswers, "no report arrives before its request's Ack");
+    std::printf("PASS aPipelinedSessionIsAnsweredInOrder (%s)\n",
+                policy == Journal::SyncPolicy::Immediate ? "Immediate" : "GroupCommit");
+}
+
+// The journal refuses a write after admission said yes: each request it
+// covers is answered Error (JournalHalted), never Ack, under either policy.
+// In a child, whose file-size limit fails the journal's next write.
+void aRefusedWriteIsAnsweredError(Journal::SyncPolicy policy) {
+    std::fflush(stdout);
+    const pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (pid == 0) {
+        {   // ~Venue stops it and removes its files before the child exits
+        Venue v(/*withStore=*/false, policy);
+        v.start();
+        Plain s(v.gateway.port());
+        GatewayResponse r{};
+        for (OrderId id = 1; id <= 3; ++id) {
+            CHECK(s.c.sendOrder(restingBuy(1, 0, id)) && s.answer(r) && r.type == kAck,
+                  "orders before the limit are acked");
+        }
+        struct stat st{};
+        CHECK(::stat(v.journal.c_str(), &st) == 0, "journal size");
+        std::signal(SIGXFSZ, SIG_IGN);   // EFBIG instead of death
+        const rlim_t limit = static_cast<rlim_t>(st.st_size) + sizeof(JournalEntry) / 2;
+        struct rlimit rl{limit, limit};
+        CHECK(setrlimit(RLIMIT_FSIZE, &rl) == 0, "setrlimit");
+        // Three at once, so a batching journal syncs them together.
+        for (OrderId id = 4; id <= 6; ++id) CHECK(s.c.sendOrder(restingBuy(1, 0, id)), "send");
+        for (OrderId id = 4; id <= 6; ++id) {
+            CHECK(s.answer(r), "answered");
+            CHECK(r.type == GatewayResponse::Type::Error && r.orderId == id &&
+                      r.rejectReason == RejectReason::JournalHalted,
+                  "a request the journal refused is answered Error (JournalHalted)");
+        }
+        }
+        std::fflush(stdout);
+        _exit(0);
+    }
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid, "waitpid");
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "the child's checks");
+    std::printf("PASS aRefusedWriteIsAnsweredError (%s)\n",
+                policy == Journal::SyncPolicy::Immediate ? "Immediate" : "GroupCommit");
+}
+
+
+// Holds the event thread inside its first delivery of book 0's events.
+struct StuckFeed : EventListener {
+    Hold& hold;
+    std::atomic<bool> armed{true};
+    explicit StuckFeed(Hold& h) : hold(h) {}
+    void stick() {
+        if (armed.exchange(false)) hold.arrive();
+    }
+    void onOrderUpdate(const OrderUpdate&) override { stick(); }
+    void onMarketData(const MarketDataUpdate&) override { stick(); }
+    void onBookVisible(const BookVisibleUpdate&) override { stick(); }
+};
+
+template <typename Pred>
+void awaitTrue(Pred pred, const char* what) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!pred()) {
+        CHECK(std::chrono::steady_clock::now() < deadline, what);   // a hang, as a failure
+        std::this_thread::yield();
+    }
+}
+
+// A full report queue drops step ends, among them the only synced one of a
+// burst (group commit defers the rest to it): every request is still
+// answered, once, in order, Ack. While the event thread is stuck in book 0's
+// feed, worker 1 runs 40 requests into a 16-slot queue; nothing follows them
+// on worker 1, so no later step end would ever cover them.
+void aLostStepEndLeavesNoRequestUnanswered(Journal::SyncPolicy policy) {
+    constexpr OrderId kBurst = 40;
+    Hold stuck;
+    StuckFeed feed(stuck);
+    Venue v(/*withStore=*/false, policy, /*queueSlots=*/16, &feed);
+    std::atomic<bool> first0{true}, first1{true};
+    TcpGatewayTestAccess::setStepEndWindow(v.gateway, [&](size_t w) {
+        // workerOf(1) is fixed once the workers run (it hashes over them).
+        const size_t w0 = v.engine.workerOf(0), w1 = v.engine.workerOf(1);
+        // Request 1's step end waits until the burst is queued, so the event
+        // thread gets stuck after reading it; the burst waits for that.
+        if (w == w0 && first0.exchange(false))
+            awaitTrue([&] { return v.engine.requestsQueued(w1) >= kBurst; }, "burst queued");
+        if (w == w1 && first1.exchange(false)) stuck.awaitArrival();
+    });
+    v.start();
+    const size_t w1 = v.engine.workerOf(1);
+    Plain s(v.gateway.port());
+    CHECK(s.c.sendOrder(restingBuy(1, 0, 1)), "request 1 on symbol 0");
+    for (OrderId id = 2; id <= kBurst + 1; ++id)
+        CHECK(s.c.sendOrder(restingBuy(1, 1, id)), "the burst on symbol 1");
+    stuck.awaitArrival();
+    awaitTrue([&] { return v.engine.requestsDone(w1) >= kBurst; }, "worker 1 ran the burst");
+    const uint64_t dropped = v.gateway.reportsDropped();
+    stuck.release();
+    CHECK(dropped > 0, "the queue overflowed (the case ran as meant)");
+    GatewayResponse r{};
+    for (OrderId id = 1; id <= kBurst + 1; ++id) {
+        CHECK(s.answer(r), "every request is answered");
+        CHECK(r.type == kAck && r.orderId == id, "Ack, in request order");
+    }
+    // Once each: the next answer is the next request's.
+    CHECK(s.c.sendOrder(restingBuy(1, 1, kBurst + 2)), "one more");
+    CHECK(s.answer(r) && r.orderId == kBurst + 2, "and nothing answered twice");
+    std::printf("PASS aLostStepEndLeavesNoRequestUnanswered (%s, %llu dropped)\n",
+                policy == Journal::SyncPolicy::Immediate ? "Immediate" : "GroupCommit",
+                static_cast<unsigned long long>(dropped));
+}
+
+// A session that leaves with its answer still waiting: the answer goes
+// nowhere. The session after it takes its descriptor (the lowest free one)
+// and sends a request behind it on the same worker, its own first answer as
+// the old one was: the old request's step end must not release it. The event
+// thread is held in book 0's feed just after that step end's answers went out.
+void anAnswerOutlivingItsSessionGoesNowhere() {
+    Hold stuck, holdX, holdY;
+    StuckFeed feed(stuck);
+    Venue v(/*withStore=*/false, Journal::SyncPolicy::Immediate, 0, &feed);
+    std::atomic<int> stepEnds{0};
+    const size_t w0 = v.engine.workerOf(0);   // fixed before start: identity hash
+    TcpGatewayTestAccess::setStepEndWindow(v.gateway, [&](size_t w) {
+        if (w != w0) return;
+        const int n = ++stepEnds;
+        if (n == 1) holdX.arrive();
+        if (n == 2) holdY.arrive();
+    });
+    v.start();
+    {
+        Plain gone(v.gateway.port());
+        CHECK(gone.c.sendOrder(restingBuy(1, 0, 7)), "send X");
+        holdX.awaitArrival();
+    }   // closed with X's answer waiting
+    awaitTrue([&] { return v.gateway.clientCount() == 0; }, "the gateway saw it leave");
+    Plain b(v.gateway.port());
+    CHECK(b.c.sendOrder(restingBuy(2, 0, 1)), "send Y behind X");
+    awaitTrue([&] { return v.engine.requestsQueued(w0) >= 2; }, "Y queued");
+    holdX.release();
+    stuck.awaitArrival();   // X's step end is out, Y's held
+    const size_t waiting = TcpGatewayTestAccess::answersWaiting(v.gateway);
+    stuck.release();
+    holdY.release();
+    CHECK(waiting == 1, "X's step end answers nobody, not Y early");
+    GatewayResponse r{};
+    CHECK(b.answer(r) && r.type == kAck && r.orderId == 1, "Y's Ack, at its own step end");
+    for (const auto& rep : b.reports) CHECK(rep.orderId != 7, "nothing of X's");
+    std::puts("PASS anAnswerOutlivingItsSessionGoesNowhere");
+}
+
+// stop() while a request it read waits for its worker: stop() lets the worker
+// finish, syncs, and the request is answered and its report sent (stored
+// first) before the session closes.
+void aStopAnswersWhatItRead() {
+    Venue v(/*withStore=*/true, Journal::SyncPolicy::GroupCommit);
+    Hold hold;
+    std::atomic<bool> armed{true};
+    const size_t held = v.engine.workerOf(0);
+    TcpGatewayTestAccess::setStepEndWindow(v.gateway, [&](size_t w) {
+        if (w == held && armed.exchange(false)) hold.arrive();
+    });
+    v.start();
+    Plain s(v.gateway.port());
+    CHECK(s.c.sendOrder(restingBuy(1, 0, 1)), "send");
+    hold.awaitArrival();
+    std::thread stopper([&] { v.gateway.stop(); });
+    // ponytail: a pause so the event loop has ended before the worker goes on.
+    // Too short a pause only lets the loop answer it instead: no false failure.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    hold.release();
+    stopper.join();
+    GatewayResponse r{};
+    CHECK(s.answer(r) && r.type == kAck && r.orderId == 1, "the request is answered Ack");
+    CHECK(s.awaitAccepted(1), "and its report sent, before the close");
+    std::puts("PASS aStopAnswersWhatItRead");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    // One case by name, or every case.
+    const std::string only = argc > 1 ? argv[1] : "";
+    const std::pair<const char*, void (*)()> cases[] = {
+        {"stepEnd", anotherWorkerIsAnsweredWhileAStepEndIsHeld},
+        {"store", anotherSessionIsAnsweredWhileAStoreSyncIsHeld},
+        {"resume", aResumeDuringAStoreSyncEndsAtTheStoredEnd},
+        {"order", answersKeepTheSessionsOrderAcrossWorkers},
+        {"pipelined", [] {
+             aPipelinedSessionIsAnsweredInOrder(Journal::SyncPolicy::Immediate);
+             aPipelinedSessionIsAnsweredInOrder(Journal::SyncPolicy::GroupCommit);
+         }},
+        {"refused", [] {
+             aRefusedWriteIsAnsweredError(Journal::SyncPolicy::Immediate);
+             aRefusedWriteIsAnsweredError(Journal::SyncPolicy::GroupCommit);
+         }},
+        {"lost", [] {
+             aLostStepEndLeavesNoRequestUnanswered(Journal::SyncPolicy::Immediate);
+             aLostStepEndLeavesNoRequestUnanswered(Journal::SyncPolicy::GroupCommit);
+         }},
+        {"disconnect", anAnswerOutlivingItsSessionGoesNowhere},
+        {"stop", aStopAnswersWhatItRead},
+    };
+    for (const auto& [name, run] : cases)
+        if (only.empty() || only == name) run();
+    return 0;
+}

@@ -66,7 +66,13 @@ const char* rejectReasonToString(RejectReason reason) {
 TcpGateway::TcpGateway(MatchingEngine& engine)
     : engine_(engine), listenFd_(-1), evFd_(-1), running_(false) {}
 
-TcpGateway::~TcpGateway() { stop(); }
+TcpGateway::~TcpGateway() {
+    stop();
+    for (int& fd : wakePipe_) {
+        if (fd >= 0) close(fd);
+        fd = -1;
+    }
+}
 
 bool TcpGateway::openReportStore(const std::string& path, std::string& error) {
     if (running_ || store_) {
@@ -153,8 +159,20 @@ bool TcpGateway::start(uint16_t port, int backlog) {
         setNonBlocking(shutdownPipe_[0]);
         addToEventLoop(shutdownPipe_[0]);
     }
+    // And one for work: without it the loop would find a finished sync only at
+    // its 10 ms poll timeout. Kept open until the destructor, so a thread that
+    // wakes a stopped gateway writes into a pipe nobody reads, never a closed fd.
+    if (wakePipe_[0] < 0 && pipe(wakePipe_) == 0) {
+        setNonBlocking(wakePipe_[0]);
+        setNonBlocking(wakePipe_[1]);
+    }
+    if (wakePipe_[0] >= 0) addToEventLoop(wakePipe_[0]);
 
     running_ = true;
+    if (store_) {
+        storeSyncQuit_ = false;
+        storeSync_ = std::thread(&TcpGateway::storeSyncLoop, this);
+    }
     eventThread_ = std::thread(&TcpGateway::eventLoop, this);
     return true;
 }
@@ -169,9 +187,10 @@ void TcpGateway::stop() {
     // Join event loop thread first — it will exit on next timeout since running_=false
     if (eventThread_.joinable())
         eventThread_.join();
+    answerWhatWasRead();
     // Reports a request released in the loop's last pass are stored, so a
-    // resume after the restart finds them. Events still in the queue are not.
-    releaseReports();
+    // resume after the restart finds them.
+    drainReportStore();
 
     // Now safe to clean up — event loop is no longer running
     {
@@ -242,9 +261,12 @@ void TcpGateway::addWriteToEventLoop(int fd) {
     // Level-triggered here too (see addToEventLoop). EPOLLOUT stays armed only
     // while writeBuf has bytes — flushWriteBuffer() calls
     // removeWriteFromEventLoop() the moment it drains — so level-triggered
-    // cannot spin on a writable idle socket.
+    // cannot spin on a writable idle socket. EPOLLIN unless reads are paused.
+    auto it = clients_.find(fd);
+    const bool paused = it != clients_.end() && it->second.readsPaused;
+    if (it != clients_.end()) it->second.writeArmed = true;
     struct epoll_event ev{};
-    ev.events = EPOLLIN | EPOLLOUT;
+    ev.events = (paused ? 0u : static_cast<uint32_t>(EPOLLIN)) | EPOLLOUT;
     ev.data.fd = fd;
     epoll_ctl(evFd_, EPOLL_CTL_MOD, fd, &ev);
 #endif
@@ -256,8 +278,28 @@ void TcpGateway::removeWriteFromEventLoop(int fd) {
     EV_SET(&ev, fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
     kevent(evFd_, &ev, 1, nullptr, 0, nullptr);
 #elif defined(USE_EPOLL)
+    auto it = clients_.find(fd);
+    const bool paused = it != clients_.end() && it->second.readsPaused;
+    if (it != clients_.end()) it->second.writeArmed = false;
     struct epoll_event ev{};
-    ev.events = EPOLLIN;
+    ev.events = paused ? 0u : static_cast<uint32_t>(EPOLLIN);
+    ev.data.fd = fd;
+    epoll_ctl(evFd_, EPOLL_CTL_MOD, fd, &ev);
+#endif
+}
+
+// Stop or start taking a session's frames. Its bytes wait in the kernel, so
+// TCP slows the client as it did when each request was answered before the
+// next was read. A paused session's disconnect is seen when it resumes.
+void TcpGateway::setReadInterest(int fd, ClientState& state, bool on) {
+    state.readsPaused = !on;
+#ifdef USE_KQUEUE
+    struct kevent ev;
+    EV_SET(&ev, fd, EVFILT_READ, on ? EV_ENABLE : EV_DISABLE, 0, 0, nullptr);
+    kevent(evFd_, &ev, 1, nullptr, 0, nullptr);
+#elif defined(USE_EPOLL)
+    struct epoll_event ev{};
+    ev.events = (on ? static_cast<uint32_t>(EPOLLIN) : 0u) | (state.writeArmed ? EPOLLOUT : 0u);
     ev.data.fd = fd;
     epoll_ctl(evFd_, EPOLL_CTL_MOD, fd, &ev);
 #endif
@@ -281,6 +323,31 @@ void TcpGateway::wakeEventLoop() {
     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
         obSink().log(obEvent("gateway_wake_failed").kv("errno", (long long)errno));
     }
+}
+
+void TcpGateway::wakeForWork() {
+    if (wakePending_.exchange(true, std::memory_order_acq_rel) || wakePipe_[1] < 0) return;
+    const char c = 1;
+    ssize_t n;
+    do {
+        n = write(wakePipe_[1], &c, 1);
+    } while (n < 0 && errno == EINTR);
+    // EAGAIN: bytes are already queued. Anything else: the 10 ms poll covers it.
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        obSink().log(obEvent("gateway_wake_failed").kv("errno", (long long)errno));
+    }
+}
+
+// Event thread: empty the pipe, then take the wake, so the next one writes
+// again. Not the other way round: a byte written after the flag was cleared
+// and then read by this drain left the flag set with the pipe empty, and
+// every later wake was lost to the 10 ms poll (a lockstep request took 11 ms
+// for the rest of the run). The exchange makes the work of a waker that found
+// the flag still set visible to this pass.
+static void drainWake(int fd, std::atomic<bool>& pending) {
+    char buf[64];
+    while (read(fd, buf, sizeof buf) > 0) {}
+    pending.exchange(false, std::memory_order_acq_rel);
 }
 
 void TcpGateway::flushWriteBuffer(int fd) {
@@ -307,6 +374,9 @@ void TcpGateway::checkIdleTimeouts() {
     auto now = std::chrono::steady_clock::now();
     std::vector<int> toRemove;
     for (auto& [fd, state] : clients_) {
+        // A drop copy only listens, so its silence says nothing; TCP keepalive
+        // (handleAccept) finds one whose peer has gone.
+        if (state.identity.valid() && state.identity.dropCopy()) continue;
         if (now - state.lastActivity > idleTimeout_) {
             toRemove.push_back(fd);
         }
@@ -329,6 +399,8 @@ void TcpGateway::eventLoop() {
             int fd = static_cast<int>(events[i].ident);
             if (fd == shutdownPipe_[0]) {
                 return; // graceful shutdown
+            } else if (fd == wakePipe_[0]) {
+                drainWake(fd, wakePending_);
             } else if (events[i].flags & EV_EOF) {
                 removeClient(fd);
             } else if (fd == listenFd_) {
@@ -340,6 +412,8 @@ void TcpGateway::eventLoop() {
             }
         }
         pumpReports();
+        releaseLostStepEnds();
+        resumePausedReads();
         releaseReports();
         pumpReplays();
         reapOverflowed();
@@ -358,6 +432,8 @@ void TcpGateway::eventLoop() {
             int fd = events[i].data.fd;
             if (fd == shutdownPipe_[0]) {
                 return; // graceful shutdown
+            } else if (fd == wakePipe_[0]) {
+                drainWake(fd, wakePending_);
             } else if (events[i].events & (EPOLLHUP | EPOLLERR)) {
                 removeClient(fd);
             } else if (fd == listenFd_) {
@@ -372,6 +448,8 @@ void TcpGateway::eventLoop() {
             }
         }
         pumpReports();
+        releaseLostStepEnds();
+        resumePausedReads();
         releaseReports();
         pumpReplays();
         reapOverflowed();
@@ -399,6 +477,13 @@ void TcpGateway::handleAccept() {
         // Configure client socket
         int flag = 1;
         setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
+        setsockopt(clientFd, SOL_SOCKET, SO_KEEPALIVE, &flag, sizeof(flag));
+        const int keepIdleSeconds = 60;   // the system default is two hours
+#if defined(TCP_KEEPIDLE)
+        setsockopt(clientFd, IPPROTO_TCP, TCP_KEEPIDLE, &keepIdleSeconds, sizeof(keepIdleSeconds));
+#elif defined(TCP_KEEPALIVE)
+        setsockopt(clientFd, IPPROTO_TCP, TCP_KEEPALIVE, &keepIdleSeconds, sizeof(keepIdleSeconds));
+#endif
 #ifdef SO_NOSIGPIPE
         setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &flag, sizeof(flag));
 #endif
@@ -410,6 +495,7 @@ void TcpGateway::handleAccept() {
         state.readPos = 0;
         state.addr = clientAddr;
         state.lastActivity = std::chrono::steady_clock::now();
+        state.connId = nextConnId_++;
         {
             std::lock_guard<std::mutex> lock(clientsMutex_);
             clients_[clientFd] = std::move(state);
@@ -477,11 +563,12 @@ void TcpGateway::handleClientData(int fd) {
         if (!feedBytes(fd, state)) {
             return;
         }
+        if (state.readsPaused) break;   // the rest waits in the kernel
     }
 }
 
 bool TcpGateway::feedBytes(int fd, ClientState& state) {
-    while (state.readPos >= sizeof(uint32_t)) {
+    while (!state.readsPaused && state.readPos >= sizeof(uint32_t)) {
         uint32_t msgLen;
         std::memcpy(&msgLen, state.readBuf.data(), sizeof(uint32_t));
         msgLen = ntohl(msgLen);
@@ -695,10 +782,10 @@ bool TcpGateway::handleLogin(int fd, ClientState& state,
 }
 
 // A resume is answered at once; the reports it asks for follow from
-// pumpReplays(), so the Ack always comes first. Reports this pass released and
-// has not stored yet (released_) are past the end it reads: sent live after
-// the Ack if it asked for none, or skipped for it and read back from the store
-// by its replay, which runs after the pass's releaseReports().
+// pumpReplays(), so the Ack always comes first. The end it reads is the stored
+// one: reports released and not yet synced (released_, syncing_) are past it,
+// and go out when their sync ends, live if the session then has no replay of
+// that participant, else skipped for it and read back by the replay.
 void TcpGateway::handleResume(int fd, ClientState& state, const GatewayResumeRequest& req) {
     GatewayResponse resp{};
     resp.type = GatewayResponse::Type::Error;
@@ -871,27 +958,74 @@ void TcpGateway::processMessage(int fd, ClientState& state, const OrderRequest& 
             break;
     }
 
-    // An async engine has only queued the request. Answer once a worker has run
-    // it, and turn a write the journal refused into a reject: with an Immediate
-    // journal (OrderEngine) an Ack then means the entry is on disk, so kill -9
-    // cannot lose it. It does NOT mean the book took the order: a reject the
-    // worker decides (post-only, FOK, a cancel of an unknown id) still answers
-    // Ack until sessions hear about their orders (roadmap 1.9-I7).
+    // An async engine has only queued the request. Its answer must wait until
+    // the request has run and the journal holds it: kill -9 after an Ack loses
+    // nothing, and a write the journal refused answers Error (JournalHalted).
+    // An Ack does NOT mean the book took the order: a reject the worker
+    // decides (post-only, FOK, a cancel of an unknown id) still answers Ack,
+    // and the session hears the outcome as a report (roadmap 1.9-I7).
     //
-    // ponytail: this thread waits out one fsync per request, and every worker's
-    // queue with it. Roadmap D7 (a per-worker gate releasing acks at the durable
-    // ordinal) is the upgrade path once 0.4 has measured what it buys.
+    // With execution reports (OrderEngine) this thread does not wait (D7): the
+    // answer waits in the session's owed queue until a synced step end of the
+    // request's worker covers it (pumpReports), and this thread goes on to
+    // the next frame and every other session. Without them there is no step
+    // end to wait for, and it waits out the drain as it always did.
+    //
+    // The kill switch drains every worker inside killSwitch() already; it is
+    // answered once the journal is synced, from this thread (rare).
     // The halt check runs on a sync engine too: its kill switch has no result
     // of its own, and on a halted journal it cancels nothing (DA-1).
+    const bool deferred = engine_.isAsync() && reports_ && result.isAccepted() &&
+                          req.type != OrderRequest::Type::KillSwitch;
+    if (deferred) {
+        const size_t worker = engine_.workerOf(req.symbolId);
+        if (worker >= awaited_.size()) {
+            awaited_.resize(worker + 1);
+            syncedThrough_.resize(worker + 1, 0);
+            syncedDurable_.resize(worker + 1, 1);
+        }
+        ClientState::Owed answer;
+        answer.waiting = true;
+        answer.answerNo = ++state.answersOwed;
+        answer.resp = answerTo(wireReq.orderId, result);
+        answer.clientRequestId = state.lastClientRequestId;
+        answer.version = state.protocolVersion;
+        state.owed.push_back(answer);
+        ++state.waiting;
+        // Its exact position: a report of it may pass this session's later
+        // answers (sendResponse), so its own must be out by its step end.
+        awaited_[worker].push_back(
+            {fd, state.connId, answer.answerNo, MatchingEngine::lastQueuedEnd()});
+        // Already covered: a step end this thread has seen ran it (it cannot
+        // have, as the event thread pumps no step end in between, but nothing
+        // must wait for a step end that has been).
+        if (awaited_[worker].back().target <= syncedThrough_[worker])
+            releaseAnswers(worker, syncedThrough_[worker], syncedDurable_[worker] != 0);
+        if (state.waiting >= kMaxWaitingAnswers && !state.readsPaused)
+            setReadInterest(fd, state, false);
+        return;
+    }
     if (result.isAccepted()) {
-        if (engine_.isAsync()) engine_.waitForDrain();
+        if (engine_.isAsync()) {
+            engine_.waitForDrain();
+            if (req.type == OrderRequest::Type::KillSwitch && reports_ &&
+                !engine_.syncJournalForReports())
+                result = SubmitResult::rejected(RejectReason::JournalHalted);
+        }
         if (const Journal* j = engine_.getJournal(); j && j->halted()) {
             result = SubmitResult::rejected(RejectReason::JournalHalted);
         }
     }
+    sendResponse(fd, answerTo(wireReq.orderId, result));
+    // The request has run (waitForDrain above): its reports follow its answer.
+    if (engine_.isAsync()) pumpReports();
+}
 
+// The Ack or Error for a request: the client's own order id, and the reason as
+// the client may see it.
+GatewayResponse TcpGateway::answerTo(OrderId clientId, const SubmitResult& result) {
     GatewayResponse resp{};
-    resp.orderId = wireReq.orderId;
+    resp.orderId = clientId;
     // Collapse NotOrderOwner into OrderNotFound before the raw enum byte goes
     // out: this field IS the wire value, so leaking the distinction here would
     // undo the point of keeping them separate internally.
@@ -905,9 +1039,7 @@ void TcpGateway::processMessage(int fd, ClientState& state, const OrderRequest& 
                       "Rejected: %s",
                       rejectReasonToString(clientVisibleReason(result.rejectReason)));
     }
-    sendResponse(fd, resp);
-    // The request has run (waitForDrain above): its reports follow its answer.
-    pumpReports();
+    return resp;
 }
 
 // ─── Execution reports ──────────────────────────────────────────────────────
@@ -962,22 +1094,55 @@ void TcpGateway::capture(BookTap& tap, Report::Kind kind, const E& e) {
         booksAwaitingResync_.fetch_add(1, std::memory_order_relaxed);
 }
 
-// Worker thread, after each request: its events are releasable once the
-// journal has what produced them. A lost StepEnd (full queue) only merges
-// this request's events into the next one's, which is later, never earlier.
+// Worker thread, after each request: its events and its answer are
+// releasable once the journal has what produced them. A synced step end
+// covers every request this worker ran before it.
+//
+// Group commit (D7): under a journal that batches, a step end whose worker
+// already has its next request queued defers its sync to that request's, at
+// most kMaxDeferredSyncs in a row, so requests that arrive together share one
+// sync; a lone request syncs at once. Immediate synced each append already.
+// The event thread is woken at the end of a burst and every kMaxDeferredSyncs
+// step ends within one, so a pass carries many requests' answers and reports
+// (and the ITCH feed packs a pass's messages into shared datagrams).
+//
+// A lost StepEnd (full queue) merges this request's events into the next
+// synced one's, which is later, never earlier. A lost synced one is filed in
+// lost_, so the answers it covers are not left waiting for a step end that
+// may never come.
 void TcpGateway::onStepEnd(size_t worker) {
+    thread_local uint32_t steps = 0;   // this worker's step ends since it last woke us
     Report r;
     r.kind = Report::Kind::StepEnd;
     r.worker = static_cast<uint32_t>(worker);
-    r.durable = engine_.syncJournalForReports();
+    r.taken = engine_.requestsTaken(worker);
+    const Journal* journal = engine_.getJournal();
+    const bool batching = journal && journal->syncPolicy() != Journal::SyncPolicy::Immediate;
+    const bool more = engine_.moreQueued(worker);
+    ++steps;
+    if (!(batching && more && steps < kMaxDeferredSyncs)) {
+        r.synced = true;
+        r.durable = engine_.syncJournalForReports();
+    }
     // A snapshot only at a durable step end, and that sync covers every change
     // the cut shows: in async mode only this worker changes its books, each
     // request journals what it changed before it returns, and this is between
     // two of them.
-    if (r.durable && booksAwaitingResync_.load(std::memory_order_acquire) != 0)
+    if (r.synced && r.durable && booksAwaitingResync_.load(std::memory_order_acquire) != 0)
         queueResyncs(worker);
     if (stepEndWindow_) [[unlikely]] stepEndWindow_(worker);
-    if (!reports_->push(r)) reportsDropped_.fetch_add(1, std::memory_order_relaxed);
+    if (!reports_->push(r)) {
+        reportsDropped_.fetch_add(1, std::memory_order_relaxed);
+        if (r.synced && running_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(lostMu_);
+            lost_.push_back({r.worker, r.taken, r.durable});
+            stepEndsLost_.fetch_add(1, std::memory_order_release);
+        }
+    }
+    if (r.synced && (!more || steps >= kMaxDeferredSyncs)) {
+        steps = 0;
+        wakeForWork();
+    }
 }
 
 // Only this worker emits this book's events (in async mode only the owning
@@ -1019,6 +1184,9 @@ void TcpGateway::pumpReports() {
             held.push_back(std::move(r));
             continue;
         }
+        if (!r.synced) continue;        // the worker's next synced one covers these
+        // Answers first: a request's reports never precede its answer.
+        releaseAnswers(r.worker, r.taken, r.durable);
         if (r.durable) {
             for (const Report& e : held) deliver(e);
         } else {
@@ -1031,6 +1199,89 @@ void TcpGateway::pumpReports() {
     // holds its session. The event loop reaps between passes. Nor, with a
     // report store, sending: the reports wait in released_ for the pass's one
     // releaseReports(), so the requests a pass runs share one sync.
+}
+
+void TcpGateway::releaseAnswers(size_t worker, uint64_t taken, bool durable) {
+    if (worker >= awaited_.size()) {
+        awaited_.resize(worker + 1);
+        syncedThrough_.resize(worker + 1, 0);
+        syncedDurable_.resize(worker + 1, 1);
+    }
+    if (taken > syncedThrough_[worker]) {
+        syncedThrough_[worker] = taken;
+        syncedDurable_[worker] = durable;
+    }
+    std::deque<Awaited>& q = awaited_[worker];
+    while (!q.empty() && q.front().target <= taken) {
+        const Awaited a = q.front();
+        q.pop_front();
+        auto it = clients_.find(a.fd);
+        if (it == clients_.end() || it->second.connId != a.connId) continue;   // gone
+        ClientState& state = it->second;
+        for (ClientState::Owed& o : state.owed) {
+            if (!o.waiting || o.answerNo != a.answerNo) continue;
+            o.waiting = false;
+            --state.waiting;
+            if (!durable) o.resp = answerTo(o.resp.orderId,
+                                            SubmitResult::rejected(RejectReason::JournalHalted));
+            break;
+        }
+        flushOwed(a.fd, state);
+    }
+}
+
+void TcpGateway::flushOwed(int fd, ClientState& state) {
+    while (!state.owed.empty() && !state.owed.front().waiting) {
+        const ClientState::Owed& o = state.owed.front();
+        writeResponse(fd, state, o.resp, o.version, o.clientRequestId,
+                      o.hasStream ? &o.stream : nullptr);
+        state.owed.pop_front();
+    }
+    // Read again once half the cap has gone out (resumePausedReads, after the
+    // pump: feeding frames can remove a session).
+    if (state.readsPaused && state.waiting <= kMaxWaitingAnswers / 2) resumeReads_.push_back(fd);
+}
+
+// stop(), after the loop's last pass: every request the loop read and queued
+// (D7) is answered before its session closes. The workers run what is queued
+// (OrderEngine stops the gateway before the engine), one sync covers it, and
+// the answers and reports go out; a refused sync answers Error, as anywhere.
+void TcpGateway::answerWhatWasRead() {
+    if (!reports_ || !engine_.isAsync()) return;
+    engine_.waitForDrain();
+    pumpReports();
+    releaseLostStepEnds();
+    const bool durable = engine_.syncJournalForReports();
+    for (size_t w = 0; w < awaited_.size(); ++w)
+        releaseAnswers(w, engine_.requestsTaken(w), durable);
+}
+
+void TcpGateway::releaseLostStepEnds() {
+    const uint64_t lost = stepEndsLost_.load(std::memory_order_acquire);
+    if (lost == stepEndsLostSeen_) return;
+    stepEndsLostSeen_ = lost;
+    std::vector<LostStepEnd> files;
+    {
+        std::lock_guard<std::mutex> lock(lostMu_);
+        files.swap(lost_);
+    }
+    for (const LostStepEnd& l : files) releaseAnswers(l.worker, l.taken, l.durable);
+}
+
+void TcpGateway::resumePausedReads() {
+    std::vector<int> fds;
+    fds.swap(resumeReads_);
+    for (const int fd : fds) {
+        auto it = clients_.find(fd);
+        if (it == clients_.end() || !it->second.readsPaused ||
+            it->second.waiting > kMaxWaitingAnswers / 2)
+            continue;
+        setReadInterest(fd, it->second, true);
+        // Frames already read wait in the session's buffer; level-triggered
+        // readiness brings the rest.
+        if (!feedBytes(fd, it->second)) continue;   // removed
+        if (it->second.writeBufOverflowed) removeClient(fd);
+    }
 }
 
 void TcpGateway::deliver(const Report& r) {
@@ -1121,8 +1372,8 @@ bool TcpGateway::serves(const ClientState& state, ParticipantId p) const {
     return std::find(state.claimed.begin(), state.claimed.end(), p) != state.claimed.end();
 }
 
-// With a store, a report takes its stream number here and waits in
-// released_ until the pass's releaseReports() has stored and synced it.
+// With a store, a report takes its stream number here and waits until a store
+// sync covers it (releaseReports).
 void TcpGateway::sendToParticipant(ParticipantId p, const GatewayResponse& resp) {
     if (!store_) return sendReport(p, resp, 0);
     const uint64_t seq = store_->append(p, resp);
@@ -1134,17 +1385,69 @@ void TcpGateway::sendToParticipant(ParticipantId p, const GatewayResponse& resp)
     if (released_.size() >= kMaxReleasedPerSync) releaseReports();
 }
 
-// One write and one sync for everything released since the last call, then
-// the sockets, in release order.
+// A sync that has finished sends its reports, in release order; then what was
+// released meanwhile goes to the next one. The event thread never waits here.
 void TcpGateway::releaseReports() {
+    if (storeSyncing_) {
+        const int done = storeSyncDone_.load(std::memory_order_acquire);
+        if (done == 0) return;          // still syncing: released_ waits for the next
+        storeSyncDone_.store(0, std::memory_order_relaxed);
+        storeSyncing_ = false;
+        if (store_->endFlush(done == 1)) {
+            for (const Released& r : syncing_) sendReport(r.participant, r.resp, r.seq);
+        } else {
+            // The store failed: what it took and what it buffered since are gone.
+            reportsWithheld_.fetch_add(syncing_.size() + released_.size(),
+                                       std::memory_order_relaxed);
+            released_.clear();
+        }
+        syncing_.clear();
+    }
     if (released_.empty()) return;
-    if (!store_->flush()) {
+    if (!store_->beginFlush()) {        // failed: nothing more is stored or sent
         reportsWithheld_.fetch_add(released_.size(), std::memory_order_relaxed);
         released_.clear();
         return;
     }
-    for (const Released& r : released_) sendReport(r.participant, r.resp, r.seq);
-    released_.clear();
+    syncing_.swap(released_);
+    storeSyncing_ = true;
+    {
+        std::lock_guard<std::mutex> lock(storeSyncMu_);
+        storeSyncGo_ = true;
+    }
+    storeSyncCv_.notify_one();
+}
+
+void TcpGateway::storeSyncLoop() {
+    std::unique_lock<std::mutex> lock(storeSyncMu_);
+    for (;;) {
+        storeSyncCv_.wait(lock, [this] { return storeSyncGo_ || storeSyncQuit_; });
+        if (!storeSyncGo_) return;      // asked to quit with no flush begun
+        storeSyncGo_ = false;
+        lock.unlock();
+        if (storeSyncWindow_) [[unlikely]] storeSyncWindow_();
+        storeSyncDone_.store(store_->syncBegun() ? 1 : 2, std::memory_order_release);
+        wakeForWork();
+        lock.lock();
+    }
+}
+
+void TcpGateway::drainReportStore() {
+    if (!store_) return;
+    if (storeSync_.joinable()) {        // it finishes a begun flush before it quits
+        {
+            std::lock_guard<std::mutex> lock(storeSyncMu_);
+            storeSyncQuit_ = true;
+        }
+        storeSyncCv_.notify_one();
+        storeSync_.join();
+    }
+    releaseReports();                   // ends that flush, sends it, begins the rest
+    if (!storeSyncing_) return;
+    if (storeSyncWindow_) [[unlikely]] storeSyncWindow_();
+    storeSyncDone_.store(store_->syncBegun() ? 1 : 2, std::memory_order_release);
+    storeSyncGo_ = false;
+    releaseReports();
 }
 
 // ponytail: a scan of every session per report; index sessions by
@@ -1173,15 +1476,15 @@ void TcpGateway::sendReport(ParticipantId p, const GatewayResponse& resp, uint64
     }
 }
 
-// Event thread, after pumpReports: every report released so far is stored,
-// so a replay that reaches its stream's end has caught up, and the session's
-// next report of that participant goes out live.
+// Event thread, after releaseReports: a replay that reaches the stored end has
+// caught up. Every report of that participant past it is waiting for its sync
+// and is sent to everyone when that ends, this session included, live.
 void TcpGateway::pumpReplays() {
     if (!store_) return;
     for (auto& [fd, state] : clients_) {
         size_t budget = kReplayPerPass;
         while (!state.replays.empty() && !state.writeBufOverflowed && budget > 0 &&
-               state.writeBuf.size() < kReplayHighWater) {
+               state.heldFrames() == 0 && state.writeBuf.size() < kReplayHighWater) {
             ClientState::Replay& r = state.replays.front();
             const uint64_t end = store_->last(r.participant);
             if (r.next > end) {
@@ -1239,21 +1542,45 @@ bool TcpGateway::sendResponse(int fd, const GatewayResponse& resp, bool unsolici
     auto it = clients_.find(fd);
     if (it == clients_.end()) return false;
     ClientState& state = it->second;
+    const uint64_t requestId = unsolicited ? 0 : state.lastClientRequestId;
+    const bool behind = unsolicited ? state.heldFrames() != 0 : !state.owed.empty();
+    if (!behind) return writeResponse(fd, state, resp, state.protocolVersion, requestId, stream);
+    // Held (ClientState::owed). Held frames count toward the session's output
+    // cap as if they were queued bytes.
+    if (state.writeBuf.size() + (state.owed.size() + 1) * sizeof(GatewayStreamReportV2) >
+        kMaxWriteBufBytes) {
+        state.writeBufOverflowed = true;
+        obSink().log(obEvent("gateway_write_buffer_overflow").kv("fd", (long long)fd));
+        return false;
+    }
+    ClientState::Owed o;
+    o.resp = resp;
+    o.clientRequestId = requestId;
+    o.version = state.protocolVersion;
+    o.hasStream = stream != nullptr;
+    if (stream) o.stream = *stream;
+    state.owed.push_back(o);
+    return true;
+}
 
+bool TcpGateway::writeResponse(int fd, ClientState& state, const GatewayResponse& resp,
+                               uint16_t version, uint64_t clientRequestId,
+                               const GatewayReportStream* stream) {
+    if (state.writeBufOverflowed) return false;
     GatewayResponseV2 v2{};
     GatewayStreamReportV2 tagged{};
     const char* payload = reinterpret_cast<const char*>(&resp);
     uint32_t payloadLen = sizeof(GatewayResponse);
-    if (state.protocolVersion == GATEWAY_PROTOCOL_V2 && stream) {
+    if (version == GATEWAY_PROTOCOL_V2 && stream) {
         tagged.header.payloadSize = sizeof(GatewayResponse) + sizeof(GatewayReportStream);
         tagged.header.flags = GATEWAY_RESPONSE_FLAG_STREAM;
         tagged.response = resp;
         tagged.stream = *stream;
         payload = reinterpret_cast<const char*>(&tagged);
         payloadLen = sizeof(tagged);
-    } else if (state.protocolVersion == GATEWAY_PROTOCOL_V2) {
+    } else if (version == GATEWAY_PROTOCOL_V2) {
         v2.header.version = GATEWAY_PROTOCOL_V2;
-        v2.header.clientRequestId = unsolicited ? 0 : state.lastClientRequestId;
+        v2.header.clientRequestId = clientRequestId;
         v2.response = resp;
         payload = reinterpret_cast<const char*>(&v2);
         payloadLen = sizeof(v2);

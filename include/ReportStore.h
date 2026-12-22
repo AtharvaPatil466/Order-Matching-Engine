@@ -25,16 +25,23 @@
 // ponytail: whole index in memory; a sparse per-participant index plus a scan
 // if a store must outgrow RAM.
 //
-// Durability: append() only buffers; flush() writes everything buffered in one
-// pwrite and syncs it (Journal::syncFd: fdatasync, F_FULLFSYNC on macOS). The
-// gateway flushes once per pass of its report pump, before any of that pass's
-// reports leaves for a socket. A buffered report is not stored: last() and
-// read() see it only after its flush. A write or sync that fails cuts the file
-// back to its last good record and fails the store: it appends nothing more
-// until reopened, and the gateway withholds every report from then on.
+// Durability: append() only buffers; a flush writes everything buffered in one
+// pwrite and syncs it (Journal::syncFd: fdatasync, F_FULLFSYNC on macOS). A
+// flush is three steps so the sync can run off the owner's thread:
+// beginFlush() takes what is buffered, syncBegun() writes and syncs it, and
+// endFlush() indexes it; appends in between go to the next flush. flush() is
+// the three in a row. The gateway begins one when the previous one has ended
+// and reports released meanwhile are waiting, and sends none of a flush's
+// reports before its end. A report not yet through endFlush is not stored:
+// last() and read() see it only after. A write or sync that fails cuts the
+// file back to its last good record and fails the store: it appends nothing
+// more until reopened, and the gateway withholds every report from then on.
 //
-// Threads: one. The gateway's event thread owns it; the counters are atomic
-// for /metrics.
+// Threads: the owner's (the gateway's event thread) does everything except
+// syncBegun(), which one other thread (the gateway's store-sync thread) may
+// run between a beginFlush() and its endFlush(). It touches only the bytes the
+// flush took, the file past the stored end and failed(); the handoff between
+// the two threads orders it. The counters are atomic for /metrics.
 
 #include "Journal.h"     // computeCRC32, Journal::syncFd, Journal::syncDirOf
 #include "StructuredLog.h"
@@ -118,37 +125,56 @@ public:
     // Write and sync what append() buffered since the last flush. True when it
     // is all stored (or there was nothing); false when the store has failed.
     bool flush() {
-        if (buffered_.empty()) return !failed();
+        if (!beginFlush()) return !failed();
+        return endFlush(syncBegun());
+    }
+
+    // Take everything buffered for one write and sync. False, taking nothing,
+    // when nothing is buffered or the store has failed. Not while a flush is
+    // in flight.
+    bool beginFlush() {
+        if (buffered_.empty()) return false;
         if (failed()) return dropBuffered(), false;
-        const ssize_t n = ::pwrite(fd_, buffered_.data(), buffered_.size(), end_);
-        const bool written = n == static_cast<ssize_t>(buffered_.size());
-        if (!written || !Journal::syncFd(fd_)) {
-            const int err = (n < 0 || written) ? errno : ENOSPC;
-            // A part-written record left in place would sit in front of the
-            // next run's records: a corrupt store, not a torn tail.
-            const bool cut = ::ftruncate(fd_, end_) == 0;
-            dropBuffered();
-            failed_.store(true, std::memory_order_relaxed);
-            obSink().log(obEvent("report_store_failed", LogSeverity::Error)
-                             .kv("path", path_)
-                             .kv("operation", written ? "sync" : "write")
-                             .kv("errno", std::strerror(err))
-                             .kv("cut", static_cast<long long>(cut)));
-            return false;
-        }
+        inFlight_.swap(buffered_);
+        return true;
+    }
+
+    // Write and sync what beginFlush() took; any one thread. False when the
+    // store has failed: the file is cut back to its last stored record.
+    bool syncBegun() {
+        const ssize_t n = ::pwrite(fd_, inFlight_.data(), inFlight_.size(), end_);
+        const bool written = n == static_cast<ssize_t>(inFlight_.size());
+        if (written && Journal::syncFd(fd_)) return true;
+        const int err = (n < 0 || written) ? errno : ENOSPC;
+        // A part-written record left in place would sit in front of the next
+        // run's records: a corrupt store, not a torn tail.
+        const bool cut = ::ftruncate(fd_, end_) == 0;
+        failed_.store(true, std::memory_order_relaxed);
+        obSink().log(obEvent("report_store_failed", LogSeverity::Error)
+                         .kv("path", path_)
+                         .kv("operation", written ? "sync" : "write")
+                         .kv("errno", std::strerror(err))
+                         .kv("cut", static_cast<long long>(cut)));
+        return false;
+    }
+
+    // Index what syncBegun() stored (`synced`), or drop it and everything
+    // appended since (it failed). True when the flush is stored.
+    bool endFlush(bool synced) {
+        if (!synced) return dropBuffered(), false;
         syncs_.fetch_add(1, std::memory_order_relaxed);
         uint32_t recordNo = static_cast<uint32_t>((end_ - kHeaderBytes) / kRecordBytes);
-        for (size_t at = 0; at < buffered_.size(); at += kRecordBytes, ++recordNo) {
+        for (size_t at = 0; at < inFlight_.size(); at += kRecordBytes, ++recordNo) {
             uint64_t who = 0;
-            std::memcpy(&who, buffered_.data() + at + 4, sizeof who);
+            std::memcpy(&who, inFlight_.data() + at + 4, sizeof who);
             Stream& s = streams_[who];
             s.records.push_back(recordNo);
             --s.pending;
         }
-        end_ += static_cast<off_t>(buffered_.size());
-        stored_.fetch_add(buffered_.size() / kRecordBytes, std::memory_order_relaxed);
+        end_ += static_cast<off_t>(inFlight_.size());
+        stored_.fetch_add(inFlight_.size() / kRecordBytes, std::memory_order_relaxed);
         bytes_.store(static_cast<uint64_t>(end_), std::memory_order_relaxed);
-        buffered_.clear();
+        inFlight_.clear();
         return true;
     }
 
@@ -217,6 +243,7 @@ private:
 
     void dropBuffered() {
         buffered_.clear();
+        inFlight_.clear();
         for (auto& [p, s] : streams_) s.pending = 0;
     }
 
@@ -300,6 +327,7 @@ private:
     std::string path_;
     off_t end_{0};                                   // where the next record goes
     std::vector<uint8_t> buffered_;                  // appended, not yet flushed
+    std::vector<uint8_t> inFlight_;                  // taken by beginFlush, not yet ended
     std::unordered_map<ParticipantId, Stream> streams_;
     std::atomic<bool> failed_{false};
     std::atomic<uint64_t> stored_{0};

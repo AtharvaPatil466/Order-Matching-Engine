@@ -4,8 +4,11 @@
 //   1. A primary (node-a) under order flow. A standby (node-b) made from a copy
 //      of its files while it runs, attached with --standby-of.
 //   2. A reload that would change the shared configuration: refused.
-//   3. `--stall-sec`: the standby is stopped (SIGSTOP) that long, so that the
-//      primary acknowledges orders it has not shipped. Then kill -9 the primary.
+//   3. `--behind-sec`: the standby is kill -9ed that long before the primary and
+//      started again after it, so that orders are acknowledged and never
+//      shipped. (Stopping it with SIGSTOP does not do: what the primary sends
+//      waits in the socket's buffer, and it reads that once it goes on.) Then
+//      kill -9 the primary.
 //   4. S is the standby's last record. Its journal must be the primary's,
 //      record for record, up to S.
 //   5. POST /promote: refused without the token and without the confirmation,
@@ -26,7 +29,7 @@
 // Exit 0: PASS; 1: FAIL; 2: could not run. The verdict is DIR/summary.txt.
 //
 // Usage: FailoverHarness --engine PATH --out DIR [--rate R] [--participants P]
-//          [--load-sec S] [--stall-sec S] [--port-base B] [--seed N] [--inject-skip 0|1]
+//          [--load-sec S] [--behind-sec S] [--port-base B] [--seed N] [--inject-skip 0|1]
 
 #include "soak/SoakDropCopy.h"
 #include "soak/SoakFlow.h"
@@ -42,7 +45,7 @@ constexpr double kGtdMaxLifeSec = 4;   // none may expire between the kill and t
 
 struct Config {
     std::string engine, out;
-    double rate{400}, loadSec{8}, stallSec{3};
+    double rate{400}, loadSec{8}, behindSec{3};
     size_t participants{4}, symbols{4};
     uint16_t portBase{30300};
     uint64_t seed{1};
@@ -59,15 +62,14 @@ bool parseArgs(int argc, char** argv, Config& c) {
         else if (a == "--rate") c.rate = std::atof(v);
         else if (a == "--participants") c.participants = size_t(std::atoi(v));
         else if (a == "--load-sec") c.loadSec = std::atof(v);
-        else if (a == "--stall-sec") c.stallSec = std::atof(v);
+        else if (a == "--behind-sec") c.behindSec = std::atof(v);
         else if (a == "--port-base") c.portBase = uint16_t(std::atoi(v));
         else if (a == "--seed") c.seed = std::strtoull(v, nullptr, 10);
         else if (a == "--inject-skip") c.injectSkip = std::atoi(v) != 0;
         else return false;
     }
-    // Past 8 s the primary would give the silent standby up (peerTimeout, 10 s).
     return !c.engine.empty() && !c.out.empty() && c.rate > 0 && c.participants > 0 &&
-           c.participants < 900 && c.loadSec >= 1 && c.stallSec >= 0 && c.stallSec <= 8;
+           c.participants < 900 && c.loadSec >= 1 && c.behindSec >= 0;
 }
 
 // A copy of `journal`'s log records: a live file must not be opened by a tool.
@@ -262,14 +264,15 @@ bool Failover::killPrimary() {
     sh_.noNewGtd = true;
     sleepSec(std::max(cfg_.loadSec / 2, kGtdMaxLifeSec + 2));
     if (!b_.engine.alive()) return fail("standby_exited", b_.engine.logTail(15));
-    if (cfg_.stallSec > 0) {
-        ::kill(b_.engine.pid, SIGSTOP);
-        sleepSec(cfg_.stallSec);
+    if (cfg_.behindSec > 0) {
+        b_.engine.kill9();
+        sleepSec(cfg_.behindSec);
     }
     sh_.engineUp = false;
     a_.engine.kill9();
     sh_.load = false;
-    if (cfg_.stallSec > 0) ::kill(b_.engine.pid, SIGCONT);
+    if (std::string err; cfg_.behindSec > 0 && !b_.engine.spawn(err))
+        return fail("standby_not_started", err);
     if (!waitIdle(parts_, 60)) return fail("requests_stuck", "after the kill");
     for (auto& p : parts_) {
         ackedByPrimary_[p->id()] = p->ackedOrders();
@@ -434,8 +437,8 @@ void Failover::judgeStreams() {
         }
     }
     event("acknowledged by node-a and lost: " + std::to_string(lost_) + " of " + std::to_string(acked_));
-    if (cfg_.stallSec > 0 && lost_ == 0)
-        fail("nothing_was_lost", "the stall left no acknowledged order unshipped: the run proves less than it says");
+    if (cfg_.behindSec > 0 && lost_ == 0)
+        fail("nothing_was_lost", "the standby's absence left no acknowledged order unshipped: the run proves less than it says");
 }
 
 // Item 8, and Runbook §10 "Rebuilding the old primary".
@@ -518,7 +521,7 @@ int main(int argc, char** argv) {
     Config c;
     if (!parseArgs(argc, argv, c)) {
         std::fprintf(stderr, "usage: FailoverHarness --engine PATH --out DIR [--rate R] [--participants P]\n"
-                             "         [--load-sec S] [--stall-sec 0..8] [--port-base B] [--seed N]\n"
+                             "         [--load-sec S] [--behind-sec S] [--port-base B] [--seed N]\n"
                              "         [--inject-skip 0|1]\n");
         return 2;
     }

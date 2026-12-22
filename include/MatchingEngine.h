@@ -1031,13 +1031,14 @@ private:
     std::atomic<bool> otrActive_{false};             // P2-11
     std::atomic<bool> anyRiskActive_{false};         // gates onRiskFill()
 
-    // P2-9 reservation ledger, roadmap 1.9 I2: signed filled net, and working
-    // quantity per side, plus the per-participant limit (0 = unlimited).
-    // Admission reserves an order's whole quantity before it reaches a book, a
-    // fill moves it from working to filled, and whatever leaves without trading
-    // comes back through OcoBookListener::onWorkingReleased.
+    // P2-9 reservation ledger, roadmap 1.9 I2: signed filled net, and per side
+    // how far the position could go that way if everything working there filled
+    // (working + filled in that direction), plus the per-participant limit (0 =
+    // unlimited). Admission adds an order's whole quantity to its side before it
+    // reaches a book, a fill takes its quantity off the other side, and whatever
+    // leaves without trading comes back through OcoBookListener::onWorkingReleased.
     std::atomic<int64_t> filled_[MAX_PARTICIPANTS]{};
-    std::atomic<int64_t> working_[MAX_PARTICIPANTS][2]{};  // [pid][sideIndex]
+    std::atomic<int64_t> reach_[MAX_PARTICIPANTS][2]{};  // [pid][sideIndex]
     std::atomic<int64_t> positionLimit_[MAX_PARTICIPANTS]{};
     static constexpr size_t sideIndex(Side side) { return side == Side::Buy ? 0 : 1; }
 

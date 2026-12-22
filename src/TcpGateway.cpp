@@ -1375,7 +1375,8 @@ void TcpGateway::deliverTrade(const Trade& t, SymbolId symbol, OrderId own, Side
 // Whether `u` is the last the book says of an order it holds. A new order
 // refused at admission is told Rejected under its id, which may be a live
 // order's (a duplicate, or one refused before the duplicate check for its
-// price or its risk). Only these two reasons refuse an order already Accepted.
+// price or its risk). These two reasons refuse an order already Accepted; a
+// rest outside the book's range does too, and its Cancelled follows.
 static bool endsOrder(const OrderUpdate& u) {
     if (u.status != OrderStatus::Rejected) return isTerminalStatus(u.status);
     return u.rejectReason == RejectReason::FOKInsufficientLiquidity ||

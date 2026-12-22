@@ -2126,3 +2126,11 @@ target_link_libraries(StandbyBookEqualsPrimaryTest PRIVATE OrderMatcher)
 enable_assertions(StandbyBookEqualsPrimaryTest)
 add_test(NAME StandbyBookEqualsPrimaryTest COMMAND StandbyBookEqualsPrimaryTest)
 set_tests_properties(StandbyBookEqualsPrimaryTest PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")
+
+# Lane standby: a promotion is durable step by step: a crash or a failure at any
+# of them leaves a standby or a primary of the new term.
+add_executable(StandbyPromoteTest StandbyPromoteTest.cpp)
+target_link_libraries(StandbyPromoteTest PRIVATE OrderMatcher)
+enable_assertions(StandbyPromoteTest)
+add_test(NAME StandbyPromoteTest COMMAND StandbyPromoteTest)
+set_tests_properties(StandbyPromoteTest PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")

@@ -35,8 +35,8 @@ inline void configureNode(MatchingEngine& e) {
 
 struct StandbyNode {
     MatchingEngine engine;
-    ReportStore store;
-    ReportRebuild rebuild{store, true};
+    std::unique_ptr<ReportStore> store = std::make_unique<ReportStore>();
+    ReportRebuild rebuild{*store, true};
     std::unique_ptr<Standby> standby;
     bool linkStopped{false};
     int rc{0};
@@ -48,7 +48,7 @@ struct StandbyNode {
                 size_t checkpointAt = 250000) {
         configureNode(engine);
         engine.setCheckpointThresholds(checkpointAt, size_t{1} << 40);
-        if (!store.open(storePath, err)) return;
+        if (!store->open(storePath, err)) return;
         engine.setReplayListener(&rebuild);
         if ((rc = boot(engine, journal, true)) != 0) return;
         standby = std::make_unique<Standby>(engine, &rebuild);

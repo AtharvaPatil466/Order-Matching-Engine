@@ -310,7 +310,8 @@ bool Failover::skipARecord() {
                                   sh_.maxPrice, ids_);
     std::vector<JournalEntry> records = logRecords(journal, cfg_.out + "/scratch");
     size_t skip = records.size();
-    for (size_t i = records.size(); i-- > 0 && skip == records.size();) {
+    // Not the last record: a journal without that is only a shorter prefix.
+    for (size_t i = records.empty() ? 0 : records.size() - 1; i-- > 0 && skip == records.size();) {
         const auto it = d.orders.find(records[i].orderId);
         if (records[i].entryType == JournalEntry::Type::AddOrder && it != d.orders.end() &&
             it->second.cum == 0)

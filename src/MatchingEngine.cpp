@@ -3309,6 +3309,18 @@ void MatchingEngine::finishReplay() {
     replayScansAllBooks_ = true;
 }
 
+bool MatchingEngine::appendReplicated(std::span<const JournalEntry> entries, std::string& err) {
+    std::lock_guard<std::mutex> lock(journalMutex_);
+    if (async_ || !journal_) {
+        err = "this engine takes no records from another node";
+        return false;
+    }
+    const bool taken = journal_->appendReplicated(entries, err);
+    if (!journal_->halted())
+        durableIndex_.store(journal_->durableIndex(), std::memory_order_release);
+    return taken;
+}
+
 void MatchingEngine::beginReplay(OrderBook& book) {
     replayed_.emplace_back(&book, book.eventListener());
     book.setEventListener(replayListener_);

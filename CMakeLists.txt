@@ -214,6 +214,7 @@ add_library(OrderMatcher
     src/OrderBook.cpp
     src/MatchingEngine.cpp
     src/SessionScheduler.cpp
+    src/Standby.cpp
     src/ContingencyManager.cpp
     src/HierarchicalRiskManager.cpp
     src/TcpGateway.cpp

@@ -23,6 +23,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -484,6 +485,12 @@ public:
     void beginReplay();
     bool applyRecord(uint64_t index, const JournalEntry& entry);
     void finishReplay();
+    // Journal::appendReplicated under the append lock, moving durableIndex().
+    // Not while the workers run: they append records of their own.
+    bool appendReplicated(std::span<const JournalEntry> entries, std::string& err);
+    // Checkpoint now if the journal is past the thresholds below. For the
+    // thread that applies records; the workers' appends ask by themselves.
+    void checkpointIfDue() { maybeTriggerAutoCheckpoint(); }
 
     // Write full snapshot of all active orders to journal (checkpoint)
     void checkpoint();

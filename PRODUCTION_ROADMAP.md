@@ -14,9 +14,9 @@ To achieve physical wire-to-wire low latency, the OS networking stack must be en
 - [ ] **PCAP Tooling:** Build packet capture (PCAP) and replay tooling for zero-latency backtesting and postmortem analysis.
 
 ## 2. Distributed Consensus & High Availability (HA)
-A production exchange must survive catastrophic hardware failure without losing a single financial transaction. This engine does not: it is a single node that recovers from its journal. Primary-backup replication was deleted rather than finished (no fencing, a promoted backup kept applying the old primary's stream, its send blocked the commit path, resync only added orders), so everything here starts again from a design.
+A production exchange must survive catastrophic hardware failure without losing a single financial transaction. This engine does not: a node recovers from its journal, and a warm standby loses what was not shipped yet. An earlier primary-backup replication was deleted rather than finished (no fencing, a promoted backup kept applying the old primary's stream, its send blocked the commit path, resync only added orders), so what is here started again from a design.
 - [ ] **Replicated State Machine (consensus):** Not implemented. Designed in `docs/HighAvailability.md` (three nodes, quorum acks, operator promotion fenced by a durable term), with its protocol model-checked in `spec/ReplicatedJournal.tla` and a plan in six phases.
-- [ ] **Hot Standby & Failover:** Not implemented. `--role` / `OB_NODE_ROLE` refuse to boot.
+- [ ] **Hot Standby & Failover:** Partly. A warm standby follows the primary's journal asynchronously and is promoted by an operator (`POST /promote`, Runbook §10, phase 1 of the design). Not yet: no loss of an acknowledged order, fencing of the old primary, automatic failover.
 - [ ] **Cross-DC Disaster Recovery:** Not implemented.
 - [ ] **Split-Brain Protection:** Not applicable to a single node; a prerequisite of any HA design.
 

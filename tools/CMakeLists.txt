@@ -31,6 +31,11 @@ endif()
 add_executable(SoakHarness SoakHarness.cpp)
 target_include_directories(SoakHarness PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(SoakHarness PRIVATE OrderMatcher)
+# A primary killed under the soak's flow and its standby promoted
+# (scripts/standby_failover.sh, docs/Runbook.md §10).
+add_executable(FailoverHarness FailoverHarness.cpp)
+target_include_directories(FailoverHarness PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(FailoverHarness PRIVATE OrderMatcher)
 if(BUILD_TESTS)
     # The short soak (scripts/soak_test.sh short): six minutes, two kill -9
     # restarts, through a session's close. Label `soak` only, so `-L project`

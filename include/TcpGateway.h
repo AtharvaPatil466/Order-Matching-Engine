@@ -695,6 +695,7 @@ private:
     static constexpr size_t kMaxReleasedPerSync = 4096;
 
     std::function<void()> tick_;
+    std::function<void()> loopEnd_;
 
     // Execution reports (enableExecutionReports). The queue is filled by the
     // workers and drained by the event thread; the rest is event-thread only.
@@ -792,5 +793,10 @@ public:
     // processes orders — such as the expiry sweep on a synchronous engine.
     // Called at least every 10 ms (each event-loop pass). Set before start().
     void setTickHandler(std::function<void()> fn) { tick_ = std::move(fn); }
+
+    // The event thread's last act. stop() then delivers what the workers still
+    // hand over, market data too, on its caller's thread: whatever takes one
+    // publishing thread at a time is given up here. Set before start().
+    void setLoopEndHandler(std::function<void()> fn) { loopEnd_ = std::move(fn); }
 };
 } // namespace OrderMatcher

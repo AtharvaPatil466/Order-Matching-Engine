@@ -1,8 +1,9 @@
 # High-Performance Order Matching Engine
 
 > [!WARNING]
-> **Single node. Not production-ready.** There is no replication or failover: a
-> node recovers from its journal, and `--role` / `OB_NODE_ROLE` refuse to boot. <!-- claim:repl-refuses-role -->
+> **Not production-ready.** A node recovers from its journal. A second one can
+> follow it as a warm standby, asynchronously, and be promoted by an operator:
+> what was acknowledged and not yet shipped is lost, and nothing fails over by itself.
 > **One binary, one protocol.** `OrderEngine` is the only binary, and the native
 > binary protocol over TCP (`TcpGateway`) is its only order-entry protocol.
 > Started with `--journal`, it syncs each order to disk before acknowledging it. <!-- claim:gw-durable-ack -->
@@ -370,8 +371,10 @@ the new leaves), or the refusal's reason with the order unchanged
 Rule 2.6.
 <!-- claim:gw-exec-reports -->
 
-### Replication: removed
-`OrderEngine` runs as a single node and recovers from its journal. Primary/backup replication had no fencing, a promoted backup kept applying the old primary's stream, its send blocked the journal commit path and resync only added orders, so it was deleted rather than finished. `--role` / `OB_NODE_ROLE` still refuse to boot, so a deployment that sets one finds out at startup. <!-- claim:repl-refuses-role -->
+### Replication: a warm standby
+With `--replicate-listen` a primary ships its synced journal records to one standby (`--standby-of`), over mutual TLS in a sidecar. `POST /promote` makes the standby the primary, with the admin token, a body that says the old primary is dead, and no connection from it. <!-- claim:repl-promote-guarded --> It is asynchronous and operator-driven: the last records before a crash can be lost, and the old primary must be killed first (Runbook §10). Consensus is designed, not built (`docs/HighAvailability.md`).
+
+An earlier primary/backup replication had no fencing, a promoted backup kept applying the old primary's stream, its send blocked the journal commit path and resync only added orders, so it was deleted rather than finished. Its `--role` / `OB_NODE_ROLE` still refuse to boot, so a deployment that sets one finds out at startup. <!-- claim:repl-refuses-role -->
 
 ## 🧪 Verification
 

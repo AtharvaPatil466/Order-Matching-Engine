@@ -284,6 +284,24 @@ public:
         return ids;
     }
 
+    // Each credential as "user:ids" (or "user:ids:drop-copy"), users and ids
+    // ascending, without its secret: what two nodes compare (ConfigHash.h).
+    std::vector<std::string> describe() const {
+        std::vector<std::string> out;
+        for (const auto& [user, c] : credentials_) {
+            std::vector<ParticipantId> ids = c.allowed;
+            std::sort(ids.begin(), ids.end());
+            std::string line = user + ":";
+            for (size_t i = 0; i < ids.size(); ++i)
+                line += (i ? "," : "") + std::to_string(ids[i]);
+            if (c.everyParticipant) line += "*";
+            if (c.dropCopy) line += ":drop-copy";
+            out.push_back(std::move(line));
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
     // Authenticate a session. Returns an invalid identity on any failure —
     // unknown user and wrong secret are deliberately indistinguishable, so a
     // probe cannot enumerate valid users.

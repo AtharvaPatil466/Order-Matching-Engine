@@ -184,6 +184,7 @@ struct Shared {
     std::atomic<bool> load{false};       // send new requests
     std::atomic<bool> engineUp{false};   // an engine answers on the order port
     std::atomic<bool> noNewGtd{false};   // the end is within a GTD's life
+    bool keepHistory{false};             // clients keep each ack and digest, for a failover
     std::atomic<uint64_t> epoch{0};      // engine life, bumped once it is ready
 
     std::mutex crashM;                   // a kill -9's durable state, for one epoch
@@ -217,6 +218,7 @@ public:
         std::atomic<uint64_t> orphanResting{0}, endedUnreported{0}, leavesCorrected{0};
         std::atomic<uint64_t> inflightAtCrash{0}, dayCancels{0}, expiries{0};
         std::atomic<uint64_t> preResumeDropped{0};   // live reports before the resume's Ack
+        std::atomic<uint64_t> takenBack{0};          // reports of records a failover lost
     };
 
     Participant(Shared& sh, ParticipantId id, std::string user, std::string secret)
@@ -263,6 +265,11 @@ public:
             if (o.tif == TimeInForce::GTD) ++gtd;
             if (o.tif == TimeInForce::DAY) ++day;
         }
+    }
+    // Every new order the engine acknowledged (keepHistory).
+    std::vector<OrderId> ackedOrders() const {
+        std::lock_guard<std::mutex> l(m_);
+        return acked_;
     }
     size_t liveOrders() const {
         std::lock_guard<std::mutex> l(m_);
@@ -316,6 +323,12 @@ private:
     // Connect, log in, resume after the last report held. After a kill -9,
     // take the reports stored before it, then make the model the durable book.
     bool catchUp(uint64_t e, bool sameLife) {
+        std::shared_ptr<const Durable> durable;
+        {
+            std::lock_guard<std::mutex> l(sh_.crashM);
+            if (sh_.crashEpoch == e && !reconciled_[e]) durable = sh_.durable;
+        }
+        if (durable && durable->failover) takeBack(durable->streamEnd.at(id_));
         if (!conn_.connect(sh_.gatewayPort)) return false;
         resumed_ = false;
         if (sameLife) ++c.reconnects;
@@ -332,11 +345,6 @@ private:
             return false;
         }
         resumed_ = true;
-        std::shared_ptr<const Durable> durable;
-        {
-            std::lock_guard<std::mutex> l(sh_.crashM);
-            if (sh_.crashEpoch == e && !reconciled_[e]) durable = sh_.durable;
-        }
         if (durable) {
             const auto it = durable->storeLast.find(id_);
             const uint64_t stored = it == durable->storeLast.end() ? 0 : it->second;
@@ -352,6 +360,18 @@ private:
             reconciled_[e] = true;
         }
         return readUntil(end);
+    }
+
+    // After a failover: reports past the promoted standby's stream are of
+    // records that died with the primary. Its stream goes on from `end` with
+    // other ones, so this client forgets those, back to the digest it had there.
+    void takeBack(uint64_t end) {
+        std::lock_guard<std::mutex> l(m_);
+        if (stream_.last <= end) return;
+        c.takenBack += stream_.last - end;
+        stream_ = StreamTrack{};
+        if (end > 0) stream_ = StreamTrack{end, digests_[end - 1]};
+        digests_.resize(end);
     }
 
     bool readUntil(uint64_t seq) {
@@ -372,6 +392,7 @@ private:
     // Its reports have said so already: a difference is one that was lost.
     void reconcile(const Durable& d) {
         std::lock_guard<std::mutex> l(m_);
+        if (c.takenBack > 0) return adopt(d);
         const uint64_t before = c.orphanResting + c.endedUnreported + c.leavesCorrected;
         for (auto it = orders_.begin(); it != orders_.end();) {
             ModelOrder& o = it->second;
@@ -393,7 +414,10 @@ private:
             // An acked order with no report must be in the journal: the ack
             // waits for its entry. (One with a report was journaled before the
             // report left; a checkpoint may have compacted it away since.)
-            if (o.acked && !o.reported && !d.journaled.count(bookId))
+            if (o.acked && !o.reported && !d.journaled.count(bookId) && d.failover) {
+                // Lost with the primary: FailoverHarness checks it was past the
+                // last shipped record.
+            } else if (o.acked && !o.reported && !d.journaled.count(bookId))
                 sh_.fail.add("acked_order_not_journaled",
                              "participant " + std::to_string(id_) + " order " +
                                  std::to_string(it->first) + " was acked; the journal never had it");
@@ -414,6 +438,22 @@ private:
             sh_.fail.add("crash_lost_reports", "participant " + std::to_string(id_) + ": " +
                                                    std::to_string(lost) +
                                                    " orders whose reports do not match the book");
+    }
+
+    // The model of a client that took reports back cannot be held against the
+    // book: it becomes the book.
+    void adopt(const Durable& d) {
+        orders_.clear();
+        for (const auto& [bookId, dur] : d.orders) {
+            if (gatewayOrderOwner(bookId) != id_) continue;
+            ModelOrder& o = orders_[clientOrderId(bookId)];
+            o.symbol = dur.symbol;
+            o.side = dur.side;
+            o.price = dur.price;
+            o.leaves = dur.leaves;
+            o.cum = dur.cum;
+            o.acked = o.reported = true;
+        }
     }
 
     // Read whatever arrives within `sec`; false when the connection is gone.
@@ -500,6 +540,7 @@ private:
                              std::to_string(stream_.last));
             return;
         }
+        if (sh_.keepHistory) digests_.push_back(stream_.digest);
         sh_.cps.put(false, id_, stream_.last, stream_.digest);
         const auto it = orders_.find(f.r.orderId);
         if (it == orders_.end()) return;   // a cancel that raced its fill, or a crash-window id
@@ -661,6 +702,7 @@ private:
         const auto it = orders_.find(q.orderId);
         if (a == Answer::Ack) {
             ++c.acks;
+            if (sh_.keepHistory && q.type == OrderRequest::Type::NewOrder) acked_.push_back(q.orderId);
             if (q.type == OrderRequest::Type::NewOrder && it != orders_.end()) it->second.acked = true;
             return;
         }
@@ -717,6 +759,8 @@ private:
 
     mutable std::mutex m_;   // the model and the stream
     StreamTrack stream_;
+    std::vector<uint64_t> digests_;   // stream_.digest at each number, from 1 (keepHistory)
+    std::vector<OrderId> acked_;      // (keepHistory)
     std::unordered_map<OrderId, ModelOrder> orders_;
     std::set<OrderId> cancelling_;
     std::map<OrderId, Quantity> drainCum_;

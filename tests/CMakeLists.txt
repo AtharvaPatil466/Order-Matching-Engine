@@ -216,6 +216,14 @@ set_tests_properties(EngineRefusesReplicationRoleTest PROPERTIES
     TIMEOUT 180
     LABELS "project;security")
 
+# Lane ops: an unsafe or half-given set of replication flags refuses to boot;
+# a good one starts a primary that says so on /replication.
+add_test(NAME EngineReplicationFlagsTest
+         COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/engine_replication_flags.sh
+                 $<TARGET_FILE:OrderEngine>)
+set_tests_properties(EngineReplicationFlagsTest PROPERTIES TIMEOUT 300
+                     LABELS "project;security")
+
 # The admin port listens on loopback unless --admin-bind / OB_ADMIN_BIND widens
 # it; it used to bind INADDR_ANY. Probed from one of the host's non-loopback
 # addresses, the way another machine would reach it; skips (77) on a host
@@ -1009,6 +1017,17 @@ set_tests_properties(GatewayTlsSidecarTest PROPERTIES TIMEOUT 180
                      SKIP_RETURN_CODE 77  # skip-ok: exits 77 only without stunnel/openssl or an address off loopback
                      LABELS "project;security;integration")
 
+# Lane ops: the replication link through deploy/tls's mutual-TLS sidecars; a
+# peer without the cluster's certificate for the right node gets nothing.
+add_executable(ReplicationSidecarMtlsTest ReplicationSidecarMtlsTest.cpp)
+target_link_libraries(ReplicationSidecarMtlsTest PRIVATE OrderMatcher)
+enable_assertions(ReplicationSidecarMtlsTest)
+add_test(NAME ReplicationSidecarMtlsTest
+         COMMAND ReplicationSidecarMtlsTest ${CMAKE_SOURCE_DIR}/deploy/tls)
+set_tests_properties(ReplicationSidecarMtlsTest PROPERTIES TIMEOUT 180
+                     SKIP_RETURN_CODE 77  # skip-ok: exits 77 only without stunnel/openssl
+                     LABELS "project;security;integration")
+
 # Lane dropcopy: OrderEngine with --report-store and a drop-copy credential; a
 # fill missed before kill -9 is resumed after the restart. Ports 31800-31809
 # (order entry) and 31850-31859 (admin), below the ephemeral range.
@@ -1086,6 +1105,33 @@ target_compile_definitions(JournalFormatV4Test PRIVATE
 enable_assertions(JournalFormatV4Test)
 add_test(NAME JournalFormatV4Test COMMAND JournalFormatV4Test)
 set_tests_properties(JournalFormatV4Test PROPERTIES TIMEOUT 120 LABELS "project;recovery")
+
+# The journal's half of replication: appendReplicated, durableIndex, the tail
+# reader and the rewrite gate.
+add_executable(JournalReplicatedAppendTest JournalReplicatedAppendTest.cpp)
+target_link_libraries(JournalReplicatedAppendTest PRIVATE OrderMatcher)
+enable_assertions(JournalReplicatedAppendTest)
+add_test(NAME JournalReplicatedAppendTest COMMAND JournalReplicatedAppendTest)
+set_tests_properties(JournalReplicatedAppendTest PROPERTIES TIMEOUT 120 LABELS "project;recovery;concurrency")
+
+# The replication link (ReplicationLink.h): the standby's journal is the
+# primary's, record for record, wherever the connection breaks; both ends
+# refuse a peer that differs; and a stream of a lower term is refused.
+add_executable(ReplicationShipTest ReplicationShipTest.cpp)
+target_link_libraries(ReplicationShipTest PRIVATE OrderMatcher)
+enable_assertions(ReplicationShipTest)
+add_test(NAME ReplicationShipTest COMMAND ReplicationShipTest)
+set_tests_properties(ReplicationShipTest PROPERTIES TIMEOUT 300 LABELS "project;recovery;concurrency")
+add_executable(ReplicationHandshakeTest ReplicationHandshakeTest.cpp)
+target_link_libraries(ReplicationHandshakeTest PRIVATE OrderMatcher)
+enable_assertions(ReplicationHandshakeTest)
+add_test(NAME ReplicationHandshakeTest COMMAND ReplicationHandshakeTest)
+set_tests_properties(ReplicationHandshakeTest PROPERTIES TIMEOUT 300 LABELS "project;recovery;concurrency")
+add_executable(StandbyRefusesLowerTermTest StandbyRefusesLowerTermTest.cpp)
+target_link_libraries(StandbyRefusesLowerTermTest PRIVATE OrderMatcher)
+enable_assertions(StandbyRefusesLowerTermTest)
+add_test(NAME StandbyRefusesLowerTermTest COMMAND StandbyRefusesLowerTermTest)
+set_tests_properties(StandbyRefusesLowerTermTest PROPERTIES TIMEOUT 300 LABELS "project;recovery;concurrency")
 
 # The node's durable term: never lower after a crash, and a damaged file stops
 # the boot.
@@ -1511,6 +1557,13 @@ add_test(NAME ConfigValidationTest COMMAND ConfigValidationTest)
 set_tests_properties(ConfigValidationTest PROPERTIES TIMEOUT 15
                      LABELS "project;config")
 
+# Lane ops: the configuration hash the replication handshake compares.
+add_executable(ConfigHashTest ConfigHashTest.cpp)
+target_link_libraries(ConfigHashTest PRIVATE OrderMatcher)
+enable_assertions(ConfigHashTest)
+add_test(NAME ConfigHashTest COMMAND ConfigHashTest)
+set_tests_properties(ConfigHashTest PROPERTIES TIMEOUT 15 LABELS "project;config")
+
 # AlertDispatcher webhook tests
 add_executable(AlertDispatcherTest AlertDispatcherTest.cpp)
 target_link_libraries(AlertDispatcherTest PRIVATE OrderMatcher)
@@ -1810,6 +1863,15 @@ add_test(NAME AdminAuthTest COMMAND AdminAuthTest)
 set_tests_properties(AdminAuthTest PROPERTIES TIMEOUT 30
                      LABELS "project;ops;security")
 
+# Lane ops: POST /promote refuses everything but a confirmed request with the
+# token on a standby whose primary is gone; GET /replication and its gauges.
+add_executable(AdminPromoteTest AdminPromoteTest.cpp)
+target_link_libraries(AdminPromoteTest PRIVATE OrderMatcher)
+enable_assertions(AdminPromoteTest)
+add_test(NAME AdminPromoteTest COMMAND AdminPromoteTest)
+set_tests_properties(AdminPromoteTest PROPERTIES TIMEOUT 60
+                     LABELS "project;ops;security")
+
 # RateLimiter live reconfiguration test
 add_executable(RateLimiterReconfigureTest RateLimiterReconfigureTest.cpp)
 target_link_libraries(RateLimiterReconfigureTest PRIVATE OrderMatcher)
@@ -2064,3 +2126,24 @@ gtest_discover_tests(OrderEngineItchTier2Test
     DISCOVERY_TIMEOUT 60
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
     PROPERTIES LABELS "project\;integration\;protocol\;recovery" TIMEOUT 120)
+
+# Lane standby: a standby holds what a primary cut at the same record holds:
+# books, positions, kill switches and report streams; and stops when it cannot.
+add_executable(StandbyBookEqualsPrimaryTest StandbyBookEqualsPrimaryTest.cpp)
+target_link_libraries(StandbyBookEqualsPrimaryTest PRIVATE OrderMatcher)
+enable_assertions(StandbyBookEqualsPrimaryTest)
+add_test(NAME StandbyBookEqualsPrimaryTest COMMAND StandbyBookEqualsPrimaryTest)
+set_tests_properties(StandbyBookEqualsPrimaryTest PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")
+
+# Lane standby: a promotion is durable step by step: a crash or a failure at any
+# of them leaves a standby or a primary of the new term.
+add_executable(StandbyPromoteTest StandbyPromoteTest.cpp)
+target_link_libraries(StandbyPromoteTest PRIVATE OrderMatcher)
+enable_assertions(StandbyPromoteTest)
+add_test(NAME StandbyPromoteTest COMMAND StandbyPromoteTest)
+set_tests_properties(StandbyPromoteTest PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")
+
+# The same on the real binary: what main.cpp opens at a promotion and not before.
+add_test(NAME EngineStandbyTest
+         COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/engine_standby.py $<TARGET_FILE:OrderEngine>)
+set_tests_properties(EngineStandbyTest PROPERTIES TIMEOUT 900 LABELS "project;integration;recovery")

@@ -179,6 +179,34 @@ TEST(Stp, DecreaseAndCancelReportsTheRestingOrdersNewLeaves) {
     }
 }
 
+// The other half: the incoming order that outlived the self-cross and rests was
+// told nothing. Its next fill was then reported against its old size (the order
+// port keeps leaves by these updates), and against its real one after a restart.
+TEST(Stp, DecreaseAndCancelReportsTheIncomingOrdersNewLeaves) {
+    for (MatchAlgorithm algo : {MatchAlgorithm::PriceTime, MatchAlgorithm::ProRata}) {
+        for (const Quantity traded : {Quantity{0}, Quantity{5}}) {
+            SCOPED_TRACE(std::string(algoName(algo)) + ", traded " + std::to_string(traded));
+            Book b(algo);
+            b->setSTPMode(10, STPMode::DecreaseAndCancel);
+            if (traded > 0) {
+                ASSERT_TRUE(std::holds_alternative<OrderId>(
+                    b->addOrder(3, 20, Side::Sell, kPx - 100, traded, OrderType::Limit)));
+            }
+            ASSERT_TRUE(std::holds_alternative<OrderId>(
+                b->addOrder(1, 10, Side::Sell, kPx, 25, OrderType::Limit)));
+            b->addOrder(2, 10, Side::Buy, kPx, 44, OrderType::Limit);
+
+            ASSERT_NE(b->getOrder(2), nullptr);
+            EXPECT_EQ(b->getOrder(2)->remainingQty, 19u - traded);
+            EXPECT_EQ(b.rec.last[2].remainingQty, 19u - traded);
+            EXPECT_EQ(b.rec.last[2].filledQty, traded);
+            EXPECT_EQ(b.rec.last[2].status,
+                      traded > 0 ? OrderStatus::PartiallyFilled : OrderStatus::Accepted);
+            EXPECT_EQ(b.rec.last[1].status, OrderStatus::CancelledBySTP);
+        }
+    }
+}
+
 // ─── CancelBoth in continuous matching ──────────────────────────────────────
 
 TEST(Stp, CancelBothCancelsBothAfterTheFillsAheadOfTheSelfCross) {

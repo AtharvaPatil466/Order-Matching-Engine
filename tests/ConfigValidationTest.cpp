@@ -268,6 +268,91 @@ void test_journal_sync() {
     PASS();
 }
 
+// Lane ops: --cluster-id, --node-id, --replicate-listen, --standby-of. Every
+// refusal names its flag; both ends of the link stay on loopback unless
+// plaintext is accepted by name, as the order port does.
+void test_replication() {
+    SECTION("replication flags: refused unless whole, on loopback and with a journal");
+    const ReplicationFlags primary{.clusterId = "venue-1", .nodeId = "node-a",
+                                   .listen = "127.0.0.1:30300"};
+    const ReplicationFlags standby{.clusterId = "venue-1", .nodeId = "node-b",
+                                   .standbyOf = "127.0.0.1:30301"};
+    const auto refused = [](ReplicationFlags f, const char* want) {
+        ConfigValidationResult r;
+        validateReplication(f, r);
+        expectError(r, want);
+    };
+    const auto accepted = [](const ReplicationFlags& f) {
+        ConfigValidationResult r;
+        const ReplicationSettings s = validateReplication(f, r);
+        assert(r.ok);
+        return s;
+    };
+
+    assert(!accepted({}).enabled());                       // off unless asked for
+    assert(!accepted({.journalWaived = true}).enabled());  // and nothing else is checked
+    const ReplicationSettings p = accepted(primary);
+    assert(p.ships() && !p.isStandby() && p.listenIp == "127.0.0.1" && p.listenPort == 30300);
+    assert(p.clusterId == "venue-1" && p.nodeId == "node-a");
+    const ReplicationSettings s = accepted(standby);
+    assert(s.isStandby() && !s.ships() && s.primaryIp == "127.0.0.1" && s.primaryPort == 30301);
+    ReplicationFlags both = standby;                       // ships once promoted
+    both.listen = "127.0.0.1:0";
+    assert(accepted(both).isStandby() && accepted(both).ships());
+
+    // An option without a link would change nothing.
+    refused({.clusterId = "venue-1"}, "--cluster-id is set but");
+    refused({.nodeId = "node-a"}, "--node-id is set but");
+    refused({.allowPlaintext = true}, "--replicate-allow-plaintext is set but");
+    // Both names, always, and only characters a log line and a certificate can hold.
+    for (const char* bad : {"", "a b", "a/b", "caf\xc3\xa9", "a\nb",
+                            "0123456789012345678901234567890123"}) {
+        ReplicationFlags f = primary;
+        f.clusterId = bad;
+        refused(f, "--cluster-id");
+        f = primary;
+        f.nodeId = bad;
+        refused(f, "--node-id");
+    }
+    // Addresses.
+    for (const char* bad : {"30300", "localhost:30300", "127.0.0.1", "127.0.0.1:", ":30300",
+                            "127.0.0.1:65536", "127.0.0.1:30300x", "::1:30300"}) {
+        ReplicationFlags f = primary;
+        f.listen = bad;
+        refused(f, "--replicate-listen");
+        f = standby;
+        f.standbyOf = bad;
+        refused(f, "--standby-of");
+    }
+    ReplicationFlags noPort = standby;
+    noPort.standbyOf = "127.0.0.1:0";
+    refused(noPort, "--standby-of");
+    // The journal holds every order and participant: loopback, or by name.
+    for (const char* wide : {"0.0.0.0:30300", "192.0.2.1:30300"}) {
+        ReplicationFlags f = primary;
+        f.listen = wide;
+        refused(f, "is not loopback");
+        f.allowPlaintext = true;
+        accepted(f);
+        f = standby;
+        f.standbyOf = wide;
+        refused(f, "is not loopback");
+        f.allowPlaintext = true;
+        accepted(f);
+    }
+    // No journal, nothing to ship or keep; no token, no way to promote.
+    ReplicationFlags f = primary;
+    f.journalWaived = true;
+    refused(f, "--no-journal");
+    f = standby;
+    f.adminAuthDisabled = true;
+    refused(f, "--admin-no-auth");
+    f = primary;
+    f.adminAuthDisabled = true;
+    accepted(f);
+    PASS();
+}
+
 int main() {
     std::cout << "\n═══ Config Validation (P3-7) Tests ═══\n\n";
 
@@ -285,6 +370,7 @@ int main() {
     test_worker_cores();
     test_gateway_bind();
     test_journal_sync();
+    test_replication();
 
     std::cout << "\n─── Results: " << passed << " passed ───\n";
     std::cout << "\nAll config validation tests passed.\n\n";

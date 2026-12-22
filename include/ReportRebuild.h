@@ -19,6 +19,14 @@
 //   engine.setReplayListener(nullptr);   rebuild.finish(err);
 //   gateway.enableExecutionReports();    gateway.adoptReportStore(...);
 //
+// A standby (Standby.h) keeps one for as long as it follows: constructed with
+// `following`, it calls store() after each batch it applied, and finish() when
+// it is promoted. Its streams must be the primary's, number for number, so what
+// is logged below on a single node is a mismatch() there, and nothing is
+// written. One case is not: a store ahead of the journal, which is what copying
+// the primary's store after its journal gives. Its reports are recognised as
+// the records arrive.
+//
 // Where a store and a journal do not belong together, nothing is guessed: the
 // store is marked at the journal's end and goes on from there, logged.
 //   - A store from before marks (or one only journal-less runs wrote): which
@@ -32,10 +40,10 @@
 // Not detected: a replaced journal that has grown past the old mark. Keep a
 // store with its journal, or archive both.
 //
-// Nothing is written before finish(), so a replay that bootJournal refuses
-// leaves the store as it was.
-// ponytail: the reports to add wait in memory (~200 B each); normally a few, and
-// for a new store the whole journal's. Flush by record if that grows too large.
+// Nothing is written before finish() or store(), so a replay that bootJournal
+// refuses leaves the store as it was.
+// ponytail: a boot's reports to add wait in memory (~200 B each); normally a few,
+// and for a new store the whole journal's. Flush by record if that grows too large.
 
 #include "MatchingEngine.h"
 #include "ReportStore.h"
@@ -49,7 +57,8 @@ namespace OrderMatcher {
 
 class ReportRebuild : public MatchingEngine::ReplayListener {
 public:
-    explicit ReportRebuild(ReportStore& store) : store_(store) {}
+    explicit ReportRebuild(ReportStore& store, bool following = false)
+        : store_(store), following_(following) {}
 
     void onReplayBegin(uint64_t last, bool whole) override {
         last_ = last;
@@ -60,13 +69,15 @@ public:
             if (!fresh) return startAtEnd("the store has no mark");
             return startAtEnd("a new store beside a checkpointed journal");
         }
-        if (store_.markedThrough() > last) return startAtEnd("the journal ends before the store");
+        if (!following_ && store_.markedThrough() > last)
+            return startAtEnd("the journal ends before the store");
         after_ = store_.markedThrough();
         skip_ = store_.reportsAfterMark();
     }
 
     void onReplayRecord(uint64_t index, const JournalEntry& e) override {
         index_ = index;
+        if (index > last_) last_ = index;   // a standby's journal grows
         time_ = e.timestamp;
         symbol_ = e.symbolId;
         // An order a checkpoint put back is told to nobody; its fills are
@@ -82,10 +93,30 @@ public:
     }
     void onOrderUpdate(const OrderUpdate& u) override { add(reports_.update(u, symbol_, time_)); }
 
+    // A standby's: why its reports cannot be the primary's; null while they are.
+    const char* mismatch() const { return mismatch_; }
+
+    // A standby's, once records through `through` are applied: store the reports
+    // they caused, synced, and mark the store there. Without any it writes
+    // nothing, unless `evenIfNone` asks for the mark. False, with `error`, when
+    // it cannot be written.
+    bool store(uint64_t through, bool evenIfNone, std::string& error) {
+        if (mismatch_) return (error = mismatch_), false;
+        // Behind a store that was copied ahead: it has these already.
+        if (skip_ != 0 || (store_.marked() && store_.markedThrough() >= through)) return true;
+        if (added_ == marked_ && !evenIfNone) return true;
+        if (!store_.mark(through)) return (error = "report store: cannot be written"), false;
+        marked_ = added_;
+        return true;
+    }
+
     // Store what is missing and mark the store at the journal's end. False,
     // with `error`, when it cannot be written. A no-op if nothing was replayed.
+    // A promoted standby's too: whatever its store has beyond its journal was
+    // told by the old primary, and the numbers after it are not used again.
     bool finish(std::string& error) {
         if (!began_) return true;
+        following_ = false;
         if (skip_ != 0) startAtEnd("reports after the store's last mark are not in the journal");
         if ((added_ != 0 || !store_.marked() || store_.markedThrough() != last_ ||
              store_.reportsAfterMark() != 0) &&
@@ -100,6 +131,10 @@ public:
 
 private:
     void startAtEnd(const char* why) {
+        if (following_) {
+            mismatch_ = why;
+            return;
+        }
         obSink().log(obEvent("report_store_marked_at_journal_end", LogSeverity::Warn)
                          .kv("why", why)
                          .kv("stored", (unsigned long long)store_.reportsStored())
@@ -111,7 +146,7 @@ private:
     }
 
     void add(const ExecutionReports::Report& r) {
-        if (index_ <= after_) return;
+        if (index_ <= after_ || mismatch_) return;
         if (skip_ == 0) {
             if (store_.append(r.participant, r.resp) != 0) ++added_;
             return;
@@ -141,10 +176,13 @@ private:
     uint64_t after_{0};     // reports of records past this one are looked at
     uint64_t skip_{0};      // of those, how many the store still has
     uint64_t added_{0};
+    uint64_t marked_{0};    // of those, how many a mark covers (store())
     uint64_t index_{0};     // the record being replayed, and its time
     uint64_t time_{0};
     SymbolId symbol_{0};    // its book, whose events it causes
     bool began_{false};
+    bool following_{false};
+    const char* mismatch_{nullptr};
 };
 
 }  // namespace OrderMatcher

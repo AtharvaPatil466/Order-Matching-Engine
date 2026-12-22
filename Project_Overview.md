@@ -112,7 +112,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 
 ## 4. Durability and recovery
 
-> **Single node.** Recovery is from the journal on local disk. There is no replica. A replicated journal (three nodes, an ack once a record is durable on two, operator-triggered promotion fenced by a durable term) is designed in `docs/HighAvailability.md`, with a phased plan, and its protocol is model-checked (`spec/ReplicatedJournal.tla`, §6); no code implements it.
+> **One node, or one and a warm standby.** Recovery is from the journal on local disk. A standby (§7) follows it asynchronously and is promoted by hand, so it can be missing the last acknowledged orders. A replicated journal that cannot (three nodes, an ack once a record is durable on two, operator-triggered promotion fenced by a durable term) is designed in `docs/HighAvailability.md`, with a phased plan, and its protocol is model-checked (`spec/ReplicatedJournal.tla`, §6); no code implements it.
 
 - **Journal.** A CRC-32-checked log of requests with a 48-byte header (magic, version, record size, epoch, what the checkpoint covers, its own CRC). `OrderEngine` syncs it in groups by default (`--journal-sync immediate`: one sync per entry): either way each entry is synced before the order port answers. <!-- claim:gw-durable-ack --> A torn final write is cut and kept in `<journal>.torn`; anything else that does not decode refuses boot. <!-- claim:journal-torn-tail --> A new journal file's directory is synced before its first record.
 - **Term and log index** (journal format v4). Every record carries the index it was given when it was appended, 1 for the first a journal ever held, and it keeps that number across checkpoints, restarts and `kill -9`; replay refuses a gap, a repeat or a term that falls. <!-- claim:journal-log-index --> A checkpoint used to renumber the log from 1. A v3 file is read, and appended to as v3, until the next checkpoint rewrites it as v4; after that no older build reads it (Runbook §2). The term is the node's, durable in `<journal>.term`, never lowered by a crash; a damaged term file, or one below the journal's records, stops the boot. <!-- claim:node-term --> A single node stays at term 1.
@@ -192,6 +192,10 @@ What that leaves:
 - **Config keys that are not applied are refused**, not ignored: `instrument.<s>.tick_size`, `lot_size` and `participant.<id>.otr_limit`. Every book has a fixed 0.0001 tick and at most 200,000 ticks of band; per-instrument tick size is not supported.
 - **Admin HTTP** (`--port`, default 8080): binds 127.0.0.1 unless `--admin-bind` <!-- claim:admin-loopback -->; every endpoint except `/health` and `/readyz` needs the bearer token <!-- claim:admin-auth -->; the port opens after replay. Endpoints: `/health`, `/readyz`, `/metrics`, `/prometheus`, `/book`, `/auction`, `/audit`, `/otr` (symbol 0 only), `/journal/head`, `/version`, and the test-only `/chaos/order` (off unless armed). `/fees`, `/risk` and `/cat` were deleted.
 - **SIGHUP** re-reads the config; only the rate limit takes effect.
+- **A warm standby** (phase 1 of `docs/HighAvailability.md`; Runbook §10). `--replicate-listen` makes a primary, `--standby-of` its standby, `--cluster-id` and `--node-id` name them; a set that is unsafe or half given refuses to boot. <!-- claim:repl-flags-refused --> The nodes compare one hash of what decides admission and matching, <!-- claim:repl-config-hash --> and a reload that would change it under an attached standby is refused. The link crosses hosts only through two mutual-TLS sidecars that take the other node's certificate from the cluster's CA and no other. <!-- claim:repl-sidecar-mtls --> `POST /promote`, `GET /replication` and six gauges are the operator's side. `scripts/standby_failover.sh` kills a primary under load, promotes its standby and checks what was lost, and runs in CI.
+  - A standby at record N holds the books, positions, kill switches, trade ids and report streams that its primary would hold if it stopped at N and restarted, across its own checkpoints and restarts; where it cannot, it stops taking records, says why and refuses promotion. <!-- claim:standby-equals-primary -->
+  - While it follows it opens no order port or feed, runs no worker, expiry timer, DAY sweep or session schedule, and journals nothing of its own but checkpoints; a promotion starts all of them. <!-- claim:standby-own-nothing -->
+  - A promotion makes the new term durable before anything uses it. Killed at any step, the node restarts as a standby or as a primary of the new term, never of the old one, and takes no more of the old primary's records. <!-- claim:standby-promotes-durably -->
 - **Docker.** The image loads `config/engine.conf.example` and journals to a volume; compose publishes TLS only: order entry on 9443 and, on the host's loopback, the admin port on 8443, both through its `tls-sidecar` service, which runs as uid 10001 in the engine's network namespace; the engine's own 9001 and 8080 stay on loopback there. CI's compose job (`scripts/compose_smoke.sh`) starts the shipped file, trades over TLS, finds 9001 and 8080 closed from the host and from another container, and rotates the certificate.
 - **Runbook.** `docs/Runbook.md`. A CI job, `runbook-smoke`, runs its bash blocks; it passed on the pull request at `88b8e32`.
 
@@ -363,6 +367,28 @@ Each lane of this round chose a rule where the review did not settle one. They a
 5. The sidecar's user is a fixed uid, 10001, with no setting to change it: the operator gives it `server.key`. An upgrade that skips that leaves the sidecar restarting and order entry down, not open.
 6. A new order refused under a live order's id no longer resets what the port remembers of the live one, and that memory is per symbol. A terminal report lost to a full queue leaves its entry until a restart, bounded by `gatewayReportsDropped`.
 
+**Lane ops** (phase 1: the warm standby's flags, promotion, sidecars and failover test)
+1. The confirmation of a promotion is the exact phrase `old primary is dead` as the request's body, rather than a flag or a JSON field: it cannot be sent by a retrying script that does not say it.
+2. A promotion is refused while the old primary is still connected, with no override. After a power-off it waits until the link has timed out (Runbook §10).
+3. A port without a token never promotes, so `--admin-no-auth` with `--standby-of` refuses to boot.
+4. Each request to promote is synced to `<journal>.promotions` first; if that fails the node is not promoted.
+5. The configuration hash also covers the rate limit, the order pool's size, the auction dwell and the credentials' users and ids. It leaves out secrets (they may be rotated one node at a time), the build version and whether there is a report store: the operator checks those.
+6. A reload that changes the hash is refused whole while a standby is attached, a rate limit included. The alternative, applying it and letting the next handshake fail, would be found out during a failover.
+7. `--standby-of` stays in force until the operator removes it, so a promoted node restarted with its old flags is a standby again and takes no orders: an outage rather than two primaries.
+8. A primary that hears of a higher term says `DEPOSED` and sets a gauge; it does not stop itself. Phase 3 fences it.
+9. The sidecars check the other node's name as well as the CA, and take TLS 1.3 only. A new CA for the cluster is one more thing to keep; reusing the participants' would let any of them read the journal.
+10. The standby compose profile puts both nodes on one host: a rehearsal, not protection against losing the host.
+
+**Lane standby** (phase 1: following, and the promotion itself)
+1. A standby takes its own checkpoints at a primary's thresholds, between two batches, and none when it stops. The alternative, none until it is promoted, is simpler and lets its journal and its restart time grow without bound.
+2. A journal that has followed a primary is marked (`<journal>.standby`) and refuses to start without `--standby-of` until it is promoted. A lost flag is then an outage, not a second primary in the old term.
+3. A standby that differs from its primary stops, stays up to be looked at and cannot be promoted; it is made again from a copy. There is no override, so a primary lost in that time means restoring its journal.
+4. A report store that cannot be written stops the standby too. Following without it would keep the books and lose the streams.
+5. A promotion that fails after it let go of the link does not go back to following. Asked again, it goes on where it stopped, in the same term.
+6. A store copied after its journal may hold reports of records the standby never gets. A promoted node keeps their numbers and goes on after them, so no number is used twice and a client can hold a report of a lost order.
+7. A promoted node whose replication port cannot be opened is not promoted until it can. Trading without a standby instead is the alternative.
+8. An incoming order that self-trade prevention shrank and that rests now tells its owner its new size, as the resting order's owner was already told. It is one more message to a client in that case.
+
 ---
 
 ## 10. Known gaps
@@ -435,7 +461,7 @@ Open on this commit.
 - Trace validation is sampled, limited to limit orders and their amendments, and drives `OrderBook` only.
 
 **High availability (lane ha)**
-- A single node: losing its host or disk stops trading until the journal is recovered on another machine by hand. The replicated journal that would remove this is designed in `docs/HighAvailability.md` (phases 0 to 5, each sized for one lane) and only its protocol is model-checked, at three nodes and journals of one or two records. Phase 0, which makes one node's journal replicable, is built; nothing is replicated yet.
+- Losing a host stops trading until its warm standby is promoted by hand, or, without one, until the journal is recovered on another machine; orders acknowledged and not yet shipped are lost, and nothing but the operator stops an old primary. The replicated journal that would remove this is designed in `docs/HighAvailability.md` (phases 0 to 5, each sized for one lane) and only its protocol is model-checked, at three nodes and journals of one or two records. Phase 0, which makes one node's journal replicable, and phase 1, the warm standby, are built.
 
 **Research**
 - The BCS paper's Exp 4 does not reproduce on the current engine, and its headline is gross of fees (§8).

@@ -463,6 +463,111 @@ inline void validateGatewayBind(const std::string& bind, bool allowPlaintext,
     }
 }
 
+// ── Replication (--replicate-listen, --standby-of) ──────────────────────
+//
+// Off unless one of the two is set (docs/HighAvailability.md §11, phase 1). A
+// primary listens for its standby; a standby dials the primary and serves no
+// orders until POST /promote. With both, the node listens once it is promoted.
+// The link carries the journal, so every order and participant, and
+// OrderEngine speaks no TLS: both ends stay on loopback behind the sidecars in
+// deploy/tls unless --replicate-allow-plaintext, as the order port does.
+struct ReplicationFlags {
+    std::string clusterId{};         // --cluster-id S             (OB_CLUSTER_ID)
+    std::string nodeId{};            // --node-id S                (OB_NODE_ID)
+    std::string listen{};            // --replicate-listen IP:PORT (OB_REPLICATE_LISTEN)
+    std::string standbyOf{};         // --standby-of IP:PORT       (OB_STANDBY_OF)
+    bool allowPlaintext = false;     // --replicate-allow-plaintext
+    bool journalWaived = false;      // --no-journal
+    bool adminAuthDisabled = false;  // --admin-no-auth
+};
+
+struct ReplicationSettings {
+    std::string clusterId, nodeId;
+    std::string listenIp;    // "": ships to nobody
+    uint16_t listenPort = 0;
+    std::string primaryIp;   // "": not a standby
+    uint16_t primaryPort = 0;
+
+    bool ships() const { return !listenIp.empty(); }
+    bool isStandby() const { return !primaryIp.empty(); }
+    bool enabled() const { return ships() || isStandby(); }
+};
+
+namespace detail {
+
+// A cluster or node id: it goes into log lines, JSON and certificate names.
+inline void checkReplicationId(const char* flag, const std::string& id,
+                               ConfigValidationResult& result) {
+    constexpr size_t kMaxIdBytes = 32;
+    const bool plain = std::all_of(id.begin(), id.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '-' || c == '_' || c == '.';
+    });
+    if (id.empty() || id.size() > kMaxIdBytes || !plain) {
+        result.fail(std::string(flag) + " '" + id + "': replication needs 1 to " +
+                    std::to_string(kMaxIdBytes) + " letters, digits, '-', '_' or '.'");
+    }
+}
+
+inline void checkReplicationAddress(const char* flag, const std::string& text, bool allowPlaintext,
+                                    uint16_t minPort, std::string& ip, uint16_t& port,
+                                    ConfigValidationResult& result) {
+    if (text.empty()) return;
+    const size_t colon = text.rfind(':');
+    const std::string host = text.substr(0, colon);
+    if (colon == std::string::npos || !isIpv4(host) ||
+        !parseWhole(text.substr(colon + 1), port) || port < minPort) {
+        result.fail(std::string(flag) + " '" + text + "': expected IPV4:PORT with a port from " +
+                    std::to_string(minPort) + " to 65535, e.g. 127.0.0.1:9100");
+    } else if (!allowPlaintext && !isLoopbackIpv4(host)) {
+        result.fail(std::string(flag) + " '" + text + "' is not loopback, and the replication "
+                    "link speaks no TLS: every order would cross the network in plaintext, and "
+                    "anyone who reaches it could read the journal or feed the standby one. Use "
+                    "127.0.0.1 with the mutual-TLS sidecars (deploy/tls, docs/Runbook.md §10), "
+                    "or pass --replicate-allow-plaintext (OB_REPLICATE_ALLOW_PLAINTEXT=1) to "
+                    "accept that on purpose");
+    } else {
+        ip = host;
+    }
+}
+
+}  // namespace detail
+
+inline ReplicationSettings validateReplication(const ReplicationFlags& f,
+                                               ConfigValidationResult& result) {
+    ReplicationSettings s;
+    if (f.listen.empty() && f.standbyOf.empty()) {
+        const std::pair<const char*, bool> options[] = {
+            {"--cluster-id", !f.clusterId.empty()}, {"--node-id", !f.nodeId.empty()},
+            {"--replicate-allow-plaintext", f.allowPlaintext}};
+        for (const auto& [flag, isSet] : options) {
+            if (isSet) {
+                result.fail(std::string(flag) + " is set but this node replicates nothing: set "
+                            "--replicate-listen (a primary) or --standby-of (a standby), or "
+                            "remove it");
+            }
+        }
+        return s;
+    }
+    detail::checkReplicationId("--cluster-id", f.clusterId, result);
+    detail::checkReplicationId("--node-id", f.nodeId, result);
+    s.clusterId = f.clusterId;
+    s.nodeId = f.nodeId;
+    detail::checkReplicationAddress("--replicate-listen", f.listen, f.allowPlaintext, 0,
+                                    s.listenIp, s.listenPort, result);
+    detail::checkReplicationAddress("--standby-of", f.standbyOf, f.allowPlaintext, 1,
+                                    s.primaryIp, s.primaryPort, result);
+    if (f.journalWaived) {
+        result.fail("--no-journal with replication: the journal is what is replicated; set "
+                    "--journal PATH");
+    }
+    if (!f.standbyOf.empty() && f.adminAuthDisabled) {
+        result.fail("--admin-no-auth on a standby: POST /promote takes the admin token, so this "
+                    "node could never be promoted; set --admin-token (OB_ADMIN_TOKEN)");
+    }
+    return s;
+}
+
 // Lane dropcopy: the report store (--report-store), off when empty. Its own
 // file: a checkpoint rewrites the journal, and the store's header refuses any
 // other file at boot anyway.

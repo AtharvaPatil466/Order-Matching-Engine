@@ -232,7 +232,12 @@ grep -F "Order Gateway listening on 127.0.0.1:9001" /var/lib/orderengine/engine.
 | `--itch-snapshot-bind ADDR` | `OB_ITCH_SNAPSHOT_BIND` | 127.0.0.1 | Snapshot listen address (IPv4). Also `itch_snapshot_bind` |
 | `--itch-heartbeat-ms MS` | `OB_ITCH_HEARTBEAT_MS` | 1000 | Heartbeat after this long with nothing sent, 0 to 60000; 0 sends none. Also `itch_heartbeat_ms` |
 | `--report-store PATH` | `OB_REPORT_STORE` | off | Every execution report, numbered per participant, so a session that comes back (after a disconnect or a restart) resumes from it, and drop copies (§8, "Report streams"). Also `report_store` |
-| `--role ROLE` | `OB_NODE_ROLE` | — | Removed with replication; any value refuses to boot (§10) |
+| `--cluster-id S` | `OB_CLUSTER_ID` | — | The replicating pair's name, the same on both nodes; required with replication (§10). Also `cluster_id` |
+| `--node-id S` | `OB_NODE_ID` | — | This node's name in the pair; required with replication. Also `node_id` |
+| `--replicate-listen IPV4:PORT` | `OB_REPLICATE_LISTEN` | off | Ship the journal to a standby that connects here (§10); port 0 picks a free one. Also `replicate_listen` |
+| `--standby-of IPV4:PORT` | `OB_STANDBY_OF` | off | Run as the standby of the primary shipping there: no order port until `POST /promote` (§10). Also `standby_of` |
+| `--replicate-allow-plaintext` | `OB_REPLICATE_ALLOW_PLAINTEXT=1` | off | Let either of the two addresses leave loopback: every order crosses the network unencrypted and unauthenticated, on purpose |
+| `--role ROLE` | `OB_NODE_ROLE` | — | Removed; any value refuses to boot (§10) |
 | `--help` | — | — | Print the flags and exit |
 
 Other environment variables `OrderEngine` reads: `OB_CHAOS_INJECT` and
@@ -247,7 +252,7 @@ Other environment variables `OrderEngine` reads: `OB_CHAOS_INJECT` and
    line.
 3. Startup validation: every symbol's band and every listed participant's
    limit (§6), the journal (one is required unless `--no-journal`; its parent
-   directory must be writable), and a replication role (§10). Any failure
+   directory must be writable), and a node role (§10). Any failure
    prints `[Config] FATAL: startup configuration is invalid` with one line per
    problem, each naming its waiver where there is one, and exits 1.
    Then the order port's settings: a gateway port that is not a number is
@@ -256,6 +261,7 @@ Other environment variables `OrderEngine` reads: `OB_CHAOS_INJECT` and
    are no credentials without `--no-participant-auth`, an
    unreadable credentials file and one that holds none (`[Auth] FATAL`), and a
    credentialed participant id with no position limit unless `--no-risk-limits`.
+   Then the replication flags (§10): `[Replication] FATAL: refusing to start`.
    Then the ITCH flags (§8, "ITCH market-data feed"): a bad value, or an
    `--itch-*` option without `--itch-dest`, prints `[ITCH] FATAL: refusing to
    start` with one line per problem, naming the flag, and exits 1.
@@ -290,6 +296,10 @@ Other environment variables `OrderEngine` reads: `OB_CHAOS_INJECT` and
    failed bind is fatal.
 10. `[Engine] Ready for traffic.` `/readyz` answers 200 from here on.
 
+With `--replicate-listen` the replication port opens just before step 8, once
+the journal has its term. With `--standby-of` steps 7 and 9 wait for a promotion
+(§10): `/readyz` answers 503 `{"status":"standby"}` until then.
+
 Because the admin port opens only at step 8, and the order port at step 9,
 a probe during replay gets
 connection refused rather than 503. Give a liveness probe enough initial delay
@@ -302,7 +312,7 @@ for your replay time.
 | Endpoint | Auth | Returns |
 |---|---|---|
 | `GET /health` | none | `{"status":"ok"}` |
-| `GET /readyz` | none | 200 `{"status":"ready"}`, or 503 before the engine is ready |
+| `GET /readyz` | none | 200 `{"status":"ready"}`, or 503 before the engine is ready and on a standby (`{"status":"standby"}`) |
 | `GET /metrics` | token | JSON: `submitted`, `processed`, `rateLimited`, `backpressureRejected`, `queueDropped`, `pendingOrders`, the order port's `gatewayReportsDropped`, `gatewayReportsWithheld`, `gatewayReportsUndelivered`, `gatewaySnapshotsQueued`, `gatewayBooksAwaitingResync`, the report streams' counters (§8, "Report streams"), with `--itch-dest` the ITCH feed's counters (§8), and `e2eLatency` percentiles in ns |
 | `GET /prometheus` | token | Text exposition of the metrics registry, then every counter `/metrics` lists by name (the order port's and the ITCH feed's), untyped, under the same name |
 | `GET /book?symbolId=N` | token | 10 levels per side and the last trade; 503 `journal_halted` while the journal is halted (§7) |
@@ -311,6 +321,8 @@ for your replay time.
 | `GET /otr?participantId=N` | token | Order and trade counts and order-to-trade ratio, **symbol 0 only** |
 | `GET /journal/head` | token | Whether a journal is on and its sequence number |
 | `GET /version` | token | Git SHA and build time |
+| `GET /replication` | token | This node's role, term, configuration hash, peer, last shipped and acknowledged record, lag and last refusal (§10); `{"role":"none"}` on a node that does not replicate |
+| `POST /promote` | token | Makes a standby the primary (§10). Every other endpoint is `GET` only |
 | `GET /chaos/order?...` | token + `X-Chaos-Token` | Submits an order. `{"enabled":false}` unless `OB_CHAOS_INJECT=1` and `OB_CHAOS_TOKEN` are set |
 
 Any other path returns the endpoint list. The token goes in an
@@ -434,6 +446,11 @@ grep -F "[Config] Rate limit: 1000 msg/s, burst 100 per participant" /var/lib/or
 
 Thread count, symbol count, ports and the journal path take effect only at a
 restart.
+
+On a node that replicates, a file whose bands, limits, rate limit or schedule
+would change the configuration hash (§10) while a standby is attached is refused
+whole: `[Config] ERROR: reload refused, nothing changed`, with both hashes and
+the lines that differ. A standby refuses it always.
 
 ---
 
@@ -1217,6 +1234,9 @@ record; so does a store written by a build with another report layout.
 | `[ITCH] HALTED:` on stderr, `itchHalted` 1 on `/metrics` | The `--itch-seq-file` directory | Fix it and restart; the feed sends nothing until then (§8) |
 | Every request answered "report store failed; restart required", `gatewayReportStoreFailed` 1 | `report_store_failed` in the log, the `--report-store` disk | Free space and restart; the boot makes the reports withheld meanwhile again from the journal (§8, "Report streams") |
 | A client's resume answered "beyond the end of participant N's stream" | Whether the store was rotated or replaced | Streams restart at 1 after a rotation: the client resumes from 0 (§8) |
+| The primary's host is gone and there is a standby | — | §10, "Failover": make sure the old primary is dead first |
+| `replicationConnected` 0, or `replicationLastAckAgeSeconds` climbing | `lastRefusal` on `GET /replication`, both ends' logs, the replication sidecars | §10, "Watching the lag" |
+| `[Replication] DEPOSED:` on stderr, `replicationHigherTermSeen` 1 | Which node was promoted | Stop this process at once: what it acknowledges is lost (§10) |
 
 Trading behaviour (STP, the circuit breaker, auctions, order types) is in
 [MatchingRules.md](./MatchingRules.md).
@@ -1225,24 +1245,238 @@ Trading behaviour (STP, the circuit breaker, auctions, order types) is in
 
 ## 10. Replication
 
-There is none, and no failover: an `OrderEngine` is a single node, and it
-recovers by restarting on its journal (§7). Primary/backup replication was
-removed rather than finished (roadmap 1.1), so a host loss is an outage until
-the node, or its journal on another host, comes back. Anything `OrderEngine`
-acknowledged but had not yet synced is gone with the host.
+A node runs alone unless it is told otherwise, and then recovers by restarting
+on its journal (§7). With a warm standby, a second node holds the same journal
+and the same books and can take over when an operator says so. Read these three
+limits first ([HighAvailability.md](HighAvailability.md) §5.1, §11):
 
-`--role` / `OB_NODE_ROLE` refuse to boot, so a deployment that sets one finds
-out at startup rather than running as a single node it did not ask for:
+- **It is asynchronous.** The primary acknowledges an order once its own disk
+  has it. An order acknowledged and not yet shipped when the primary dies is
+  lost. `replicationLagRecords` is how many that would be now.
+- **A person promotes.** Nothing elects a primary, and nothing stops an old one.
+- **Two nodes only**, one standby per primary.
 
-<!-- runbook-smoke: skip — sample output, not a command -->
-```text
-[Config] FATAL: startup configuration is invalid — refusing to start:
-  - --role / OB_NODE_ROLE = 'primary': replication was removed. This engine runs as a single node and recovers from its journal; unset the role
+The primary listens (`--replicate-listen`) and the standby connects
+(`--standby-of`). The link itself has no encryption and no login, so both
+addresses must be loopback, with the TLS sidecars below between the hosts, or
+the node refuses to start.
+
+Both nodes must run the same build and the same configuration. They compare a
+hash of what decides admission and matching: every band, position limit, the
+rate limit, the session schedule, the symbol count, the order pool's size, the
+auction dwell, and the credentials' users and participant ids (not their
+secrets). Each logs the hash and the lines under it at boot
+(`[Replication]   ...`), so that a mismatch can be found with `diff`. The builds are not
+compared: that is yours to check (`GET /version`). Give both a `--report-store`
+or neither; that is not in the hash either.
+
+`--role` / `OB_NODE_ROLE`, the flag of an earlier replication that was removed,
+still refuses to boot. So does an unknown argument.
+
+### TLS between the nodes
+
+Whoever completes a handshake on this link reads every order. So the sidecars
+(`deploy/tls/stunnel-replication-primary.conf`, `-standby.conf`) take only a
+certificate that is signed by the cluster's own CA and names the other node.
+Make that CA for this and nothing else; the one that signs participants'
+certificates must not open this port. On the machine that keeps the CA's key:
+
+<!-- runbook-smoke: skip — writes keys; ReplicationSidecarMtlsTest makes the same certificates and runs both files -->
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout cluster-ca.key -out cluster-ca.crt -days 3650 -subj /CN=orderengine-cluster-ca
+for node in node-a node-b; do
+    printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth,clientAuth\n' "$node" > "$node.ext"
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -keyout "$node.key" -out "$node.csr" -subj "/CN=$node"
+    openssl x509 -req -in "$node.csr" -CA cluster-ca.crt -CAkey cluster-ca.key -CAcreateserial \
+        -days 365 -extfile "$node.ext" -out "$node.crt"
+done
 ```
 
-Unset the role. `--allow-unsafe-replication`, `--node-id`, `--repl-port`,
-`--primary-host` and `--primary-port` are gone too, and an unknown argument is
-fatal.
+Each host gets its own `node.crt` and `node.key` (0600, the sidecar's user, §8
+"Who owns the key") and `cluster-ca.crt` in `/etc/stunnel/certs`, never
+`cluster-ca.key`. In the files, set `checkHost` to the other node's name and, on
+the standby, `connect` to the primary's host. Firewall 9444 to the other node.
+
+### Setting up a standby
+
+1. **Start the primary with** `--cluster-id venue-1 --node-id node-a
+   --replicate-listen 127.0.0.1:9100`, and its sidecar. This takes a restart if
+   it ran without them.
+2. **Copy its files to the standby's host while it runs**, in this order: the
+   journal, `<journal>.term`, then the report store. The order matters: a store
+   that is ahead of its journal is handled, one behind it is not. Copy the
+   credentials and the configuration too. Not `<journal>.promotions` and not the
+   ITCH files.
+3. **Start the standby** on the copies with `--cluster-id venue-1 --node-id
+   node-b --standby-of 127.0.0.1:9100`, the primary's other flags, and an
+   `--itch-session` and ITCH files of its own.
+4. **Check it**: `GET /replication` on the standby says `"connected":true` and,
+   within seconds, `"lagRecords":0`.
+
+<!-- runbook-smoke: skip — needs two hosts; scripts/standby_failover.sh makes a standby this way from a running primary -->
+```bash
+# on the standby's host
+cd /var/lib/orderengine
+for f in journal.wal journal.wal.term reports.store; do scp primary:/var/lib/orderengine/$f $f; done
+OrderEngine --threads 2 --symbols 2 --config /etc/orderengine/engine.conf \
+    --journal /var/lib/orderengine/journal.wal --report-store /var/lib/orderengine/reports.store \
+    --cluster-id venue-1 --node-id node-b --standby-of 127.0.0.1:9100
+curl -s -H "Authorization: Bearer $OB_ADMIN_TOKEN" http://127.0.0.1:8080/replication
+```
+
+A standby opens no order port, runs no timer and publishes nothing. From its
+first start `<journal>.standby` marks its journal: without `--standby-of` that
+journal is refused until the node is promoted, so a lost flag cannot make a
+second primary.
+
+A handshake that is refused changes nothing on either side. `lastRefusal` and
+both logs give both values:
+
+| Refused for | Do |
+|---|---|
+| Another cluster or journal format | Fix `--cluster-id`; run the same build on both |
+| Another configuration hash | `diff` the `[Replication]   ` lines of the two logs |
+| A journal that is not a prefix of the primary's, or another term | This is not a copy of that primary: move the files away and copy again (step 2) |
+
+### Watching the lag
+
+`GET /replication` on either node, and on `/metrics` and `/prometheus`:
+
+| Gauge | Meaning | Alert when |
+|---|---|---|
+| `replicationRole` | 1 primary, 2 standby | It changes |
+| `replicationConnected` | The other node is attached | 0 for a minute |
+| `replicationLagRecords`, `replicationLagBytes` | On the primary: durable here and not acknowledged by the standby, so what a failover now would lose. On a standby: what it knows it has not applied | It stays above your normal |
+| `replicationLastAckAgeSeconds` | Since the last acknowledgement; since the start when there was none | Above 10 |
+| `replicationHigherTermSeen` | Another node was promoted over this one | 1: stop this process |
+
+Alert on the primary's gauges. A standby that is cut off cannot know how far
+behind it is. A disconnected standby reconnects by itself and catches up from
+its last record.
+
+### A standby that has stopped
+
+`[Standby] STOPPED after record N: ...` in its log, and the same text in
+`lastRefusal`: it takes nothing more and refuses to be promoted. You have **no
+standby** until it is made again.
+
+| Reason | Do |
+|---|---|
+| The books refuse a record, or the reports are not the stored ones | The two nodes differ. Keep its files, check that both run the same build (`GET /version`), and set it up again from a copy |
+| The journal or the report store cannot be written | Free the disk and restart it: it goes on from its last record |
+
+### Failover
+
+**1. Kill the old primary, and make sure it stays dead.** Power off its host, or
+`kill -9` the process and stop whatever restarts it (`systemctl stop`, `docker
+compose stop engine-primary`). If you cannot reach the host, power it off
+through its management interface or cut its network at the switch.
+
+This comes first because nothing else prevents two primaries. An old primary
+that is only unreachable to *you* may still be reachable to clients: it goes on
+acknowledging orders and publishing trades that the new primary does not have,
+and there is no way to merge the two books afterwards. The standby cannot tell a
+dead primary from a cut cable, so it takes your word for it. It does refuse
+while the old primary is still connected to it.
+
+**2. Note what is lost.** On the standby, `ackedIndex` of `GET /replication` is
+the last record it holds. If the old primary's disk is readable, every record
+past that index in its journal was acknowledged or in flight, and is not on the
+new primary: keep that journal, it is the only list of them
+(`JournalReplayCLI --journal COPY --tail N`, on a copy).
+
+**3. Promote.** The body is the confirmation, word for word:
+
+<!-- runbook-smoke: skip — there is no standby in the smoke run; AdminPromoteTest and scripts/standby_failover.sh send this -->
+```bash
+curl -s -H "Authorization: Bearer $OB_ADMIN_TOKEN" -d 'old primary is dead' \
+    http://127.0.0.1:8080/promote          # {"promoted":true,"term":2}
+curl -s http://127.0.0.1:8080/readyz       # {"status":"ready"}
+```
+
+| Answer | Meaning |
+|---|---|
+| 200 | It is the primary, under a new term, and its order port is open |
+| 400 | The body is not the phrase |
+| 401, 403 | No valid token; or the port runs without one (`--admin-no-auth`), which never promotes |
+| 409 | Not a standby, or the old primary is still connected. A host that lost power is noticed within 10 seconds: ask again |
+| 500 | A step failed and the body says which. Fix it and ask again: it goes on where it stopped |
+
+Each request that carries the token is written to `<journal>.promotions`, synced
+before anything happens, and to stderr. If that file cannot be written the node
+is not promoted.
+
+**4. Take `--standby-of` away** from the new primary's unit file or environment
+now. With it, the node's next start is as a standby again. Leave
+`--replicate-listen` set on both nodes: a standby opens it once promoted.
+
+**5. Send the clients over.** Each logs in on the new primary and resumes after
+its last report (§8, "Report streams"). One that holds reports past the new
+primary's stream is told so ("beyond the end of participant N's stream (M)"):
+those were about lost records. It must discard its reports after M, resume from
+M, and take its open orders from what follows. Without a report store, clients
+ask for their orders again.
+
+### Rebuilding the old primary
+
+It comes back as the new primary's standby, never as it was: its journal may
+hold records the new primary does not, and it is refused if it tries.
+
+1. Do not start it. Move its journal, `.term` and report store to an archive
+   directory: step 2 above needs them, and so may an auditor.
+2. Follow "Setting up a standby" with the roles exchanged: the new primary has
+   `--replicate-listen`, the old one gets copies of its files and `--standby-of`.
+3. To have the first node trade again, fail over once more in a quiet period:
+   stop the clients, wait for `lagRecords` 0 on the primary, stop it with
+   `SIGTERM`, and promote.
+
+If the old primary did start again on its own journal, stop it. It takes orders
+under the old term, and nobody will keep them. If the new primary's standby link
+reaches it, it logs `[Replication] DEPOSED`.
+
+### Changing the configuration
+
+A reload that changes the hash is refused while a standby is attached (§6). In a
+maintenance window: stop the standby, change the primary, change the standby's
+files the same way, start it again. It reconnects if the hashes agree.
+
+### With compose
+
+`docker compose --profile standby up -d` adds a standby, the two replication
+sidecars and a TLS sidecar for the standby's order port (9543; admin 8543). Its
+`standby-seed` makes the copy of step 2 once. Both nodes are on one host, so
+this is for rehearsing the procedure; it does not survive the host. In `.env`,
+beside what §11 needs:
+
+<!-- runbook-smoke: skip — a compose .env file, not a command -->
+```text
+OB_CLUSTER_ID=venue-1
+OB_NODE_ID=node-a
+OB_REPLICATE_LISTEN=127.0.0.1:9100
+OB_REPL_CERT_DIR_A=/etc/orderengine/cluster/node-a
+OB_REPL_CERT_DIR_B=/etc/orderengine/cluster/node-b
+```
+
+Fail over with `docker compose stop engine-primary` (a `kill` is undone by its
+restart policy), the `POST` above to `https://localhost:8543/promote`, and then
+`OB_STANDBY_OF=` (empty) in `.env`.
+`scripts/compose_standby_smoke.sh` does this with throwaway certificates; CI runs it.
+
+### Rehearsing it
+
+`scripts/standby_failover.sh` does all of this on one machine with real binaries
+under load: a standby made from a copy of a running primary, `kill -9`, promotion,
+every client resuming, the old primary rebuilt. It fails unless the orders that
+were acknowledged and lost are exactly those past the standby's last record. CI
+runs it (the job "Standby failover").
+
+<!-- runbook-smoke: skip — two minutes of load, and needs FailoverHarness, which the smoke does not build -->
+```bash
+scripts/standby_failover.sh             # both runs, then the self-test
+scripts/standby_failover.sh failover --rate 1000 --load-sec 20
+```
 
 ---
 

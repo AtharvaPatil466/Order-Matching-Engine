@@ -180,7 +180,10 @@ bool TcpGateway::start(uint16_t port, int backlog) {
         storeSyncQuit_ = false;
         storeSync_ = std::thread(&TcpGateway::storeSyncLoop, this);
     }
-    eventThread_ = std::thread(&TcpGateway::eventLoop, this);
+    eventThread_ = std::thread([this] {
+        eventLoop();
+        if (loopEnd_) loopEnd_();
+    });
     return true;
 }
 

@@ -464,6 +464,9 @@ std::string AdminServer::generateReadyzResponse() const {
     // Returns the full HTTP response (not just a body) so the caller
     // can send a 503 without going through buildHttpResponse, which
     // always emits a 200.
+    // A standby is up and well, and nobody may be routed to it.
+    if (replication_.status && replication_.status().role == ReplicationStatus::Role::Standby)
+        return serviceUnavailable("{\"status\":\"standby\"}");
     if (ready_.load(std::memory_order_acquire)) {
         return buildHttpResponse("{\"status\":\"ready\"}");
     }

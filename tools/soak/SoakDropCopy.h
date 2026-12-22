@@ -122,9 +122,11 @@ private:
 
 // Read one participant's whole stream from 0 on a fresh session (reconnecting
 // if the port cuts it), and return its track. `user` may be a drop copy.
+// `each`, if given, sees every report.
 inline StreamTrack readStreamFromZero(uint16_t port, const std::string& user,
                                       const std::string& secret, ParticipantId p,
-                                      uint64_t& end, std::string& err) {
+                                      uint64_t& end, std::string& err,
+                                      const std::function<void(const Frame&)>& each = {}) {
     StreamTrack t;
     Conn conn;
     end = 0;
@@ -160,6 +162,7 @@ inline StreamTrack readStreamFromZero(uint16_t port, const std::string& user,
             err = "gap or duplicate at " + std::to_string(f.stream.streamSeq);
             return t;
         }
+        if (each) each(f);
     }
     err = "did not finish within 30 minutes";
     return t;

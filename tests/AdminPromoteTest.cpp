@@ -123,8 +123,12 @@ int main() {
     AdminServer admin(engine, 0);
     admin.setAdminToken(kToken);
     admin.setReplication(node.control());
+    admin.setReady(true);
     require(admin.start(), "admin start");
     const uint16_t port = admin.port();
+    // A load balancer must not route to a standby, whatever its owner said.
+    require(has(get(port, "/readyz", ""), "HTTP/1.1 503") &&
+                has(get(port, "/readyz", ""), "{\"status\":\"standby\"}"), "/readyz on a standby");
 
     const auto refused = [&](const std::string& reply, const char* status, const std::string& why,
                              const std::string& what) {
@@ -199,6 +203,7 @@ int main() {
     const std::string done = post(port, kGood + "\n");
     require(has(done, "HTTP/1.1 200") && has(done, "{\"promoted\":true,\"term\":2}") &&
                 node.promotions == 2, "the promotion: " + done);
+    require(has(get(port, "/readyz", ""), "HTTP/1.1 200"), "/readyz once promoted");
     const std::string again = post(port, kGood);
     require(has(again, "HTTP/1.1 409") && node.promotions == 2, "a second promotion: " + again);
     const std::string audit = node.audited();

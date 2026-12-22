@@ -13,6 +13,7 @@
 //          [--port-base B] [--seed N] [--max-resting N]
 
 #include "soak/SoakDropCopy.h"
+#include "soak/SoakFlow.h"
 
 #include <cinttypes>
 #include <ctime>
@@ -81,22 +82,6 @@ std::string autoSchedule(double minutes, std::string& why) {
     return hhmm(pre) + "," + hhmm(open) + "," + hhmm(closeAuction) + "," + hhmm(close);
 }
 
-// ── /book ───────────────────────────────────────────────────────────────────
-using Levels = std::vector<std::tuple<Price, Quantity, uint32_t>>;
-
-Levels parseSide(const std::string& body, const std::string& side) {
-    Levels out;
-    size_t at = body.find("\"" + side + "\":[");
-    if (at == std::string::npos) return out;
-    const size_t end = body.find(']', at);
-    for (at = body.find('{', at); at != std::string::npos && at < end; at = body.find('{', at + 1)) {
-        const std::string obj = body.substr(at, body.find('}', at) - at);
-        out.emplace_back(Price(jsonNum(obj, "price")), Quantity(jsonNum(obj, "qty")),
-                         uint32_t(jsonNum(obj, "orders")));
-    }
-    return out;
-}
-
 // ── The run ─────────────────────────────────────────────────────────────────
 struct Sample {
     double t{0};
@@ -125,10 +110,10 @@ private:
     bool boot(const std::string& why);
     void sample(bool restarted);
     void itchLoop();
-    bool waitReady(uint64_t e, double limit);
-    bool waitIdle(double limit);
     bool quiesce(double limit);
-    std::string bookMismatch();
+    std::string bookMismatch() {
+        return soak::bookMismatch(parts_, cfg_.symbols, engine_.adminPort, engine_.token);
+    }
     void crashRestart();
     void endChecks();
     int judge();
@@ -168,29 +153,9 @@ bool Soak::setup(std::string& err) {
         return false;
     }
     std::vector<ParticipantId> ids;
-    {
-        std::ofstream cred(path("participants.conf"));
-        for (size_t i = 0; i < cfg_.participants; ++i) {
-            const ParticipantId p = 100 + i;
-            ids.push_back(p);
-            cred << "p" << p << ":soak-secret-" << p << ":" << p << "\n";
-        }
-        cred << "audit:soak-dropcopy-secret:*:drop-copy\n";
-    }
-    ::chmod(path("participants.conf").c_str(), 0600);
-    {
-        std::ofstream conf(path("engine.conf"));
-        for (size_t s = 0; s < cfg_.symbols; ++s)
-            conf << "instrument." << s << ".min_price = " << sh_.minPrice << "\n"
-                 << "instrument." << s << ".max_price = " << sh_.maxPrice << "\n";
-        conf << "participants = ";
-        for (size_t i = 0; i < ids.size(); ++i) conf << (i ? "," : "") << ids[i];
-        conf << "\n";
-        for (ParticipantId p : ids) conf << "participant." << p << ".position_limit = 1000000000\n";
-        const long perPart = long(cfg_.rate / double(cfg_.participants));
-        conf << "rate_limit.default_rate = " << std::max(1000L, 10 * perPart) << "\n"
-             << "rate_limit.default_burst = 100\n";
-    }
+    for (size_t i = 0; i < cfg_.participants; ++i) ids.push_back(100 + i);
+    writeVenue(cfg_.out + "/run", ids, cfg_.symbols, sh_.minPrice, sh_.maxPrice,
+               long(cfg_.rate / double(cfg_.participants)));
     if (cfg_.schedule == "auto") {
         scheduleSpec_ = autoSchedule(cfg_.minutes, err);
         if (scheduleSpec_.empty()) return false;
@@ -232,8 +197,8 @@ bool Soak::setup(std::string& err) {
     for (size_t s = 0; s < cfg_.symbols; ++s) sh_.mid[s] = sh_.midStart;
     for (ParticipantId p : ids)
         parts_.push_back(std::make_unique<Participant>(sh_, p, "p" + std::to_string(p),
-                                                       "soak-secret-" + std::to_string(p)));
-    dropCopy_ = std::make_unique<DropCopy>(sh_, ids, "audit", "soak-dropcopy-secret");
+                                                       soakSecret(p)));
+    dropCopy_ = std::make_unique<DropCopy>(sh_, ids, "audit", kDropCopySecret);
     csv_.open(cfg_.out + "/series.csv");
     csv_ << "t_s,epoch,restart,states,rss_kb,fds,threads,requests,acks,errors,reports,"
             "dropcopy_reports,dropcopy_lag,rtt_n,rtt_p50_us,rtt_p99_us,rtt_p999_us,rtt_max_us,"
@@ -262,25 +227,6 @@ bool Soak::boot(const std::string& why) {
     return true;
 }
 
-bool Soak::waitReady(uint64_t e, double limit) {
-    for (const double end = monoSec() + limit; monoSec() < end; sleepSec(0.05)) {
-        bool all = true;
-        for (auto& p : parts_) all = all && p->readyEpoch >= e;
-        if (all) return true;
-    }
-    sh_.fail.add("participants_not_caught_up", "life " + std::to_string(e));
-    return false;
-}
-
-bool Soak::waitIdle(double limit) {
-    for (const double end = monoSec() + limit; monoSec() < end; sleepSec(0.02)) {
-        bool all = true;
-        for (auto& p : parts_) all = all && p->idle;
-        if (all) return true;
-    }
-    return false;
-}
-
 // Every participant's stream and the drop copy's agree and stay still for 2 s.
 bool Soak::quiesce(double limit) {
     std::string last;
@@ -304,33 +250,6 @@ bool Soak::quiesce(double limit) {
         }
     }
     return false;
-}
-
-// The participants' resting limit orders against /book, every symbol, ten levels a side.
-std::string Soak::bookMismatch() {
-    std::map<std::tuple<SymbolId, int, Price>, std::pair<Quantity, uint32_t>> model;
-    size_t gtd = 0, day = 0;
-    for (auto& p : parts_) p->restingLevels(model, gtd, day);
-    for (size_t s = 0; s < cfg_.symbols; ++s) {
-        int code = 0;
-        const std::string body =
-            httpGet(engine_.adminPort, "/book?symbolId=" + std::to_string(s), engine_.token, &code);
-        if (code != 200) return "/book?symbolId=" + std::to_string(s) + " answered " + std::to_string(code);
-        for (const int side : {int(Side::Buy), int(Side::Sell)}) {
-            Levels want;
-            for (const auto& [k, v] : model)
-                if (std::get<0>(k) == s && std::get<1>(k) == side)
-                    want.emplace_back(std::get<2>(k), v.first, v.second);
-            if (side == int(Side::Buy)) std::reverse(want.begin(), want.end());
-            if (want.size() > 10) want.resize(10);
-            const Levels got = parseSide(body, side == int(Side::Buy) ? "bids" : "asks");
-            if (got != want)
-                return "symbol " + std::to_string(s) + (side == int(Side::Buy) ? " bids" : " asks") +
-                       ": /book has " + std::to_string(got.size()) + " levels, the reports " +
-                       std::to_string(want.size()) + " (body " + body.substr(0, 300) + ")";
-        }
-    }
-    return {};
 }
 
 void Soak::itchLoop() {
@@ -464,7 +383,7 @@ void Soak::crashRestart() {
     }
     if (!boot("kill -9 #" + std::to_string(kills_) + " (" + std::to_string(d->orders.size()) +
               " orders durable), restart")) return;
-    if (!waitReady(sh_.epoch, 600)) return;
+    if (!waitReady(sh_, parts_, sh_.epoch, 600)) return;
     std::string bad;
     for (int i = 0; i < 5 && !(bad = bookMismatch()).empty(); ++i) sleepSec(1);
     if (!bad.empty()) sh_.fail.add("book_after_crash_differs", bad);
@@ -485,7 +404,7 @@ void Soak::crashRestart() {
 
 void Soak::endChecks() {
     sh_.load = false;
-    if (!waitIdle(60)) sh_.fail.add("end_requests_stuck", "a request had no answer at the end");
+    if (!waitIdle(parts_, 60)) sh_.fail.add("end_requests_stuck", "a request had no answer at the end");
     if (!quiesce(120)) sh_.fail.add("end_streams_never_agreed", "participants and drop copy never agreed");
     size_t gtd = 0, day = 0;
     {
@@ -504,7 +423,7 @@ void Soak::endChecks() {
     endNotes_.push_back("clean stop took " + std::to_string(took).substr(0, 5) + " s, exit " +
                         (clean ? "0" : "status " + std::to_string(engine_.lastExit)));
     if (!clean) sh_.fail.add("end_stop_not_clean", engine_.logTail(15));
-    if (!boot("end check: restart after a clean stop") || !waitReady(sh_.epoch, 600)) return;
+    if (!boot("end check: restart after a clean stop") || !waitReady(sh_, parts_, sh_.epoch, 600)) return;
     for (size_t s = 0; s < cfg_.symbols; ++s) {
         const std::string after =
             httpGet(engine_.adminPort, "/book?symbolId=" + std::to_string(s), engine_.token);
@@ -522,7 +441,7 @@ void Soak::endChecks() {
             std::string err;
             const StreamTrack again = readStreamFromZero(
                 sh_.gatewayPort, asDropCopy ? "audit" : p->user(),
-                asDropCopy ? "soak-dropcopy-secret" : p->secret(), p->id(), end, err);
+                asDropCopy ? kDropCopySecret : p->secret(), p->id(), end, err);
             const std::string who = (asDropCopy ? "drop copy for " : "participant ") + std::to_string(p->id());
             if (!err.empty()) sh_.fail.add("end_resume_from_zero_failed", who + ": " + err);
             else if (end != live.last || again.last != live.last || again.digest != live.digest)
@@ -569,7 +488,7 @@ int Soak::run() {
     if (ok) {
         for (auto& p : parts_) p->start();
         dropCopy_->start();
-        ok = waitReady(1, 120);
+        ok = waitReady(sh_, parts_, 1, 120);
     }
     if (ok) {
         sh_.load = true;

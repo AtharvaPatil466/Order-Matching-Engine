@@ -58,3 +58,4 @@ graphify-out/
 
 # scripts/soak_test.sh output
 /soak_results/
+/failover_results/

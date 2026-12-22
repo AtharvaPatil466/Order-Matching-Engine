@@ -1087,6 +1087,14 @@ enable_assertions(JournalFormatV4Test)
 add_test(NAME JournalFormatV4Test COMMAND JournalFormatV4Test)
 set_tests_properties(JournalFormatV4Test PROPERTIES TIMEOUT 120 LABELS "project;recovery")
 
+# The journal's half of replication: appendReplicated, durableIndex, the tail
+# reader and the rewrite gate.
+add_executable(JournalReplicatedAppendTest JournalReplicatedAppendTest.cpp)
+target_link_libraries(JournalReplicatedAppendTest PRIVATE OrderMatcher)
+enable_assertions(JournalReplicatedAppendTest)
+add_test(NAME JournalReplicatedAppendTest COMMAND JournalReplicatedAppendTest)
+set_tests_properties(JournalReplicatedAppendTest PROPERTIES TIMEOUT 120 LABELS "project;recovery;concurrency")
+
 # The node's durable term: never lower after a crash, and a damaged file stops
 # the boot.
 add_executable(TermStoreTest TermStoreTest.cpp)

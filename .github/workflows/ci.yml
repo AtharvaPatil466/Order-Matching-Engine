@@ -313,7 +313,7 @@ jobs:
           -DBUILD_TOOLS=OFF
 
       - name: Build
-        run: cmake --build build-fuzz --parallel 4 --target fuzz_gateway_engine
+        run: cmake --build build-fuzz --parallel 4 --target fuzz_gateway_engine fuzz_replication_frames
 
       - name: Fuzz for 10 minutes
         run: |
@@ -322,6 +322,14 @@ jobs:
           ./build-fuzz/fuzz/fuzz_gateway_engine -max_total_time=600 -timeout=10 \
             -rss_limit_mb=4096 -print_final_stats=1 \
             -artifact_prefix=fuzz-artifacts/ fuzz-corpus
+
+      - name: Fuzz the replication frames for 1 minute
+        run: |
+          python3 fuzz/gen_replication_seeds.py fuzz-corpus-replication
+          mkdir -p fuzz-artifacts
+          ./build-fuzz/fuzz/fuzz_replication_frames -max_total_time=60 -timeout=10 \
+            -rss_limit_mb=4096 -print_final_stats=1 \
+            -artifact_prefix=fuzz-artifacts/ fuzz-corpus-replication
 
       - name: Upload reproducers
         if: failure()

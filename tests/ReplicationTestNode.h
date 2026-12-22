@@ -19,6 +19,7 @@
 #include <functional>
 #include <mutex>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <optional>
 #include <poll.h>
 #include <string>
@@ -114,9 +115,11 @@ public:
                         (unsigned long long)primary_->durableIndex());
             assert(false && "a record was shipped before it was durable on the primary");
         }
-        if (!journal_.appendReplicated(entries, err)) return false;
-        assert(journal_.durableIndex() == entries.back().logIndex);
-        last_ = entries.back().logIndex;
+        const bool took = journal_.appendReplicated(entries, err);
+        last_ = journal_.lastIndex();   // a disk may take some of them
+        assert(journal_.durableIndex() == last_ && journal_.pendingEntries() == 0);
+        if (!took) return false;
+        assert(last_ == entries.back().logIndex);
         ++appends_;
         return true;
     }
@@ -262,8 +265,9 @@ class RawPeer {
 public:
     explicit RawPeer(int fd) : fd_(fd) {
         assert(fd_ >= 0);
-#ifdef SO_NOSIGPIPE
         const int one = 1;
+        ::setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);   // sent is on its way
+#ifdef SO_NOSIGPIPE
         ::setsockopt(fd_, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
     }
@@ -273,6 +277,11 @@ public:
 
     void send(const std::vector<uint8_t>& bytes) { (void)sendAll(fd_, bytes.data(), bytes.size()); }
     void finish() { ::shutdown(fd_, SHUT_WR); }
+    // Closing resets the connection, as a killed process with unread input does.
+    void resetOnClose() {
+        const linger now{1, 0};
+        ::setsockopt(fd_, SOL_SOCKET, SO_LINGER, &now, sizeof now);
+    }
     // The next frame; nullopt once the other end has closed.
     std::optional<repl::Frame> receive() {
         repl::Frame f;

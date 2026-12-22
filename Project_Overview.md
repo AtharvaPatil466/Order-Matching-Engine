@@ -116,6 +116,12 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 
 - **Journal.** A CRC-32-checked log of requests with a 48-byte header (magic, version, record size, epoch, what the checkpoint covers, its own CRC). `OrderEngine` syncs it in groups by default (`--journal-sync immediate`: one sync per entry): either way each entry is synced before the order port answers. <!-- claim:gw-durable-ack --> A torn final write is cut and kept in `<journal>.torn`; anything else that does not decode refuses boot. <!-- claim:journal-torn-tail --> A new journal file's directory is synced before its first record.
 - **Term and log index** (journal format v4). Every record carries the index it was given when it was appended, 1 for the first a journal ever held, and it keeps that number across checkpoints, restarts and `kill -9`; replay refuses a gap, a repeat or a term that falls. <!-- claim:journal-log-index --> A checkpoint used to renumber the log from 1. A v3 file is read, and appended to as v3, until the next checkpoint rewrites it as v4; after that no older build reads it (Runbook §2). The term is the node's, durable in `<journal>.term`, never lowered by a crash; a damaged term file, or one below the journal's records, stops the boot. <!-- claim:node-term --> A single node stays at term 1.
+- **Replication link** (phase 1; `include/ReplicationLink.h`). A primary ships its journal records to one standby, asynchronously: an order acked and not yet shipped is lost if the primary is.
+  - The standby's journal holds the primary's records, each with the same index, term and content, across checkpoints and wherever the connection breaks. <!-- claim:repl-same-records --> A record's position in its file, and the CRC over it, are each file's own.
+  - A record is shipped only once it is durable on the primary, and acknowledged only once it is durable on the standby. <!-- claim:repl-durable-first -->
+  - Two nodes whose cluster id, configuration hash, journal format or term differ, or whose records at the standby's last index do, do not connect; both log both values. <!-- claim:repl-handshake --> Nothing is cut: the operator copies the journal and its term file.
+  - A node that holds a term takes nothing from a primary of a lower one, on a connection already open included. <!-- claim:repl-lower-term -->
+  - The shipper has a thread of its own, reads the journal file and takes none of the engine's locks, so a standby that stops reading does not hold up the engine. <!-- claim:repl-stalled-standby --> While a standby is connected a checkpoint waits up to 5 s for it, then is skipped and tried again; once the journal is 256 MiB it goes ahead and the standby needs a copy. A standby that is not connected holds nothing back.
 - **Write-ahead.** Every change to a book is recorded before it is applied:
   - a write or sync error halts the journal, and from then on **nothing changes a book**: cancels, modifies, replaces, the kill switch, expiry and session transitions are refused or suspended until a restart, and the admin book views answer 503; <!-- claim:journal-halt-freeze -->
   - a new order, a cancel, a modify, a replace, a session transition and an uncross, on both engines, run their refusal checks, then the journal write under the book's lock, and only a write that stands lets them change anything; an operation that can trade first cancels every order due on its clock, each cancel written first, and reads no clock after its own record, so it applies as replay will; an expiry sweep and the engine's own cancels (kill, DAY close, OCO siblings) write each cancel first and stop at the first refusal. Under Immediate sync (`--journal-sync immediate`) the book in memory after a refused write is the book a restart replays. <!-- claim:journal-write-ahead --> (`JournalWriteAheadTest` compares the two for a new order that rests, trades, meets an expired maker or trips the breaker, two transitions, the opening uncross, the volatility reopen and an expiry sweep halted after its first cancel, on both engines; against the code before the change 20 of those 22 cases differed, and so did a replace that meets an expired maker with no write refused at all. `JournalRecordBeforeEventTest` covers cancels, modifies and replaces.) Under GroupCommit (`OrderEngine`'s default) a write joins a batch and the operation is applied before the batch is written, so a batch that fails is cut whole with its operations still applied in memory until restart; nothing they produced is shown, and each is answered Error (`JournalHalted`);
@@ -389,6 +395,14 @@ Each lane of this round chose a rule where the review did not settle one. They a
 7. A promoted node whose replication port cannot be opened is not promoted until it can. Trading without a standby instead is the alternative.
 8. An incoming order that self-trade prevention shrank and that rests now tells its owner its new size, as the resting order's owner was already told. It is one more message to a client in that case.
 
+**Lane link** (phase 1: shipping the journal)
+1. The primary listens and the standby connects, so the standby is configured with one address and the primary with none.
+2. Terms must be equal, not merely the standby's no higher: a standby made from a copy needs the term file too. A standby that adopted a higher term by itself is phase 2's.
+3. The handshake also compares the content of the record at the standby's last index, which tells apart two nodes that each ran alone in term 1. It proves nothing about earlier records.
+4. A checkpoint waits up to 5 s for a connected standby and is skipped if it is still behind, until the journal reaches 256 MiB; a disconnected standby holds nothing, so one that is down during a checkpoint, and lacks a record from before it, needs a copy. Holding for a disconnected standby up to the same cap would spare those copies, at the cost of a larger journal and a longer replay.
+5. A primary that hears of a higher term logs it and reports it (`higherTermSeen`), and goes on: stopping itself is phase 2's. In phase 1 the operator has killed it first.
+6. An idle shipper looks for new records once a millisecond, which adds up to that to the loss window.
+
 ---
 
 ## 10. Known gaps
@@ -505,12 +519,13 @@ The first two blocks were run by hand on one machine; the third is CI.
 ## 12. File structure
 
 ```
-include/        76 headers
-src/            11 sources; main.cpp is OrderEngine
+include/        90 headers
+src/            14 sources; main.cpp is OrderEngine
 tests/          test sources, shell tests of the real binary, CTest registrations
 benchmarks/     HonestBenchmark, RealisticFlow, CoordinatedOmission, ColdCache,
                 SustainedLoadTest and others
-fuzz/           fuzz_gateway_engine (libFuzzer) and a standalone driver
+fuzz/           fuzz_gateway_engine, fuzz_replication_frames (libFuzzer) and a
+                standalone driver
 spec/           8 TLA+ specifications, their broken configurations, trace module
 tools/          journal replay CLI, journal mutation fuzzer, ITCH replay, time machine
 config/         engine.conf.example

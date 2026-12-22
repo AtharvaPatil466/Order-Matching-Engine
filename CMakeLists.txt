@@ -211,6 +211,7 @@ include_directories(include)
 # Main Engine Library
 add_library(OrderMatcher
     src/AdminServer.cpp
+    src/AdminReplication.cpp
     src/OrderBook.cpp
     src/MatchingEngine.cpp
     src/SessionScheduler.cpp

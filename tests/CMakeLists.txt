@@ -1836,6 +1836,15 @@ add_test(NAME AdminAuthTest COMMAND AdminAuthTest)
 set_tests_properties(AdminAuthTest PROPERTIES TIMEOUT 30
                      LABELS "project;ops;security")
 
+# Lane ops: POST /promote refuses everything but a confirmed request with the
+# token on a standby whose primary is gone; GET /replication and its gauges.
+add_executable(AdminPromoteTest AdminPromoteTest.cpp)
+target_link_libraries(AdminPromoteTest PRIVATE OrderMatcher)
+enable_assertions(AdminPromoteTest)
+add_test(NAME AdminPromoteTest COMMAND AdminPromoteTest)
+set_tests_properties(AdminPromoteTest PROPERTIES TIMEOUT 60
+                     LABELS "project;ops;security")
+
 # RateLimiter live reconfiguration test
 add_executable(RateLimiterReconfigureTest RateLimiterReconfigureTest.cpp)
 target_link_libraries(RateLimiterReconfigureTest PRIVATE OrderMatcher)

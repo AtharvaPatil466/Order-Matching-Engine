@@ -9,6 +9,7 @@
 #include "CliFlags.h"
 #include "Journal.h"
 #include "MatchingEngine.h"
+#include "TermStore.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +29,7 @@ namespace OrderMatcher {
 // is also why replay cannot re-journal what it applies: it never reaches the
 // code that writes entries.
 //
+// The node's term (TermStore.h) lives beside the journal, in <journal>.term.
 // `policy` is when appends reach the disk (see MatchingEngine::enableJournal):
 // the order-entry binary passes Immediate so that its acks are durable.
 inline int bootJournal(MatchingEngine& engine, int argc, char** argv,
@@ -50,6 +52,36 @@ inline int bootJournal(MatchingEngine& engine, int argc, char** argv,
         return 1;
     }
     std::cout << "[Engine] Journal enabled at " << journalPath << "\n";
+
+    // Records are written under this node's term. No file is a first boot, at
+    // term 1. The term is never taken from the journal: one that holds a higher
+    // term than the file means the file was lost or is another node's, and
+    // writing under it could let two primaries share a term.
+    if (Journal* j = engine.getJournal()) {
+        TermStore term(journalPath + ".term");
+        std::string error;
+        const uint64_t held = j->lastPosition().term;
+        if (!term.load(error) ||
+            (term.term() == 0 && held <= 1 && !term.advanceTo(1, error))) {
+            std::cerr << "[Engine] FATAL: " << error << "\n"
+                      << "        It holds the term this node writes its journal under, and a\n"
+                      << "        guess could be too low. Refusing to start. The journal's last\n"
+                      << "        record is of term " << held << ". Restore the file from a copy; on a node\n"
+                      << "        that has only ever run alone (term 1), removing it is safe.\n";
+            return 1;
+        }
+        if (!j->setTerm(term.term())) {
+            std::cerr << "[Engine] FATAL: " << journalPath << " holds records of term " << held
+                      << ", but this node's\n"
+                      << "        term file " << term.path()
+                      << (term.term() == 0 ? " does not exist"
+                                           : " says term " + std::to_string(term.term()))
+                      << ".\n"
+                      << "        The file was lost or belongs to another journal. Refusing to\n"
+                      << "        start: restore the term file that was beside this journal.\n";
+            return 1;
+        }
+    }
     // This process is the journal's writer, so cut a torn final write now: the
     // first append would anyway, but here the log says so before anything is
     // accepted. Not in enableJournal, which read-only tools also call.
@@ -114,6 +146,14 @@ inline int bootJournal(MatchingEngine& engine, int argc, char** argv,
                      "         It stays marked legacy through every checkpoint, so this\n"
                      "         flag will be needed on each boot of it: nothing can certify\n"
                      "         the book clean once synthetic and real orders are mixed.\n";
+    }
+
+    if (recoverable > 0 && engine.getJournal()->formatVersion() < JOURNAL_FORMAT_CURRENT) {
+        std::cout << "[Engine] NOTE: this journal is in format v3. It stays so until the next\n"
+                     "         checkpoint, which every clean stop makes; that rewrites it as\n"
+                     "         v" << JOURNAL_FORMAT_CURRENT
+                  << ", and a build that writes v3 cannot read it again. To keep the\n"
+                     "         way back, copy the file now (docs/Runbook.md, upgrades).\n";
     }
 
     const size_t replayed = engine.replayJournal();

@@ -97,27 +97,30 @@ taskset -c 2-5 ./bin/OrderEngine --threads 4   # or worker_cores = 2,3,4,5 (Runb
 ## 3. Disk Sizing (Journal; estimates unless a row names its measurement)
 
 ### Journal Entry Size
-Every record is a packed `JournalEntry` of **134 bytes**, whatever its type
-(`include/Journal.h`); the file starts with a 24-byte header. An earlier table
-here gave 24-100 bytes by type (withdrawn).
+Every record is a packed `JournalEntry` of **150 bytes**, whatever its type
+(`include/Journal.h`, format v4); the file starts with a 48-byte header. A
+format v3 file has 134-byte records and a 24-byte header, and keeps them until
+the first checkpoint after the upgrade rewrites it (Runbook §2): v4 adds 16
+bytes a record, the term and the log index. An earlier table here
+gave 24-100 bytes by type (withdrawn).
 
 | Entry Type | Size | Notes |
 |------------|------|-------|
-| AddOrder | 134 bytes | All order fields + CRC |
-| CancelOrder | 134 bytes | Same fixed record |
-| ModifyOrder | 134 bytes | Same fixed record |
-| File header | 24 bytes | Once per file |
-| Snapshot entry | 134 bytes | Same fixed record |
+| AddOrder | 150 bytes | All order fields + CRC |
+| CancelOrder | 150 bytes | Same fixed record |
+| ModifyOrder | 150 bytes | Same fixed record |
+| File header | 48 bytes | Once per file |
+| Snapshot entry | 150 bytes | Same fixed record |
 
 ### Daily Journal Growth
 ```
 Journal/day = orders_per_day × avg_entry_size
-            + checkpoints_per_day × (live_orders × 100 bytes)
+            + checkpoints_per_day × (live_orders × 150 bytes)
 ```
 
 | Scenario | Orders/Day | Checkpoints | Journal/Day | Journal/Month |
 |----------|-----------|-------------|-------------|---------------|
-| Small | 100K | 10 | ~10 MB | ~300 MB |
+| Small | 100K | 10 | ~15 MB | ~450 MB |
 | Medium | 1M | 50 | ~150 MB | ~4.5 GB |
 | Large | 10M | 100 | ~1.5 GB | ~45 GB |
 | Ultra | 100M | 500 | ~15 GB | ~450 GB |

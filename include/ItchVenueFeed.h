@@ -69,6 +69,7 @@
 // sends a heartbeat after heartbeatIntervalNs with nothing sent, and stop()
 // ends with End of Session.
 
+#include "DurableFile.h"
 #include "EventListener.h"
 #include "ItchBookMirror.h"
 #include "ItchProtocol.h"
@@ -480,35 +481,9 @@ private:
     // old one, and the directory synced (the rename is a directory change).
     bool storeSeq(uint64_t next, std::string& error) const {
         seqPersists_.fetch_add(1, std::memory_order_relaxed);
-        const std::string tmp = cfg_.seqFile + ".tmp";
-        const std::string line = seqLine(next);
-        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) return (error = seqFileError("cannot create the temporary file", errno)), false;
-        const bool written = ::write(fd, line.data(), line.size()) == static_cast<ssize_t>(line.size()) &&
-                             syncFd(fd);
-        const int err = errno;
-        ::close(fd);
-        if (!written) return (error = seqFileError("cannot write", err)), false;
-        if (::rename(tmp.c_str(), cfg_.seqFile.c_str()) != 0)
-            return (error = seqFileError("cannot rename into place", errno)), false;
-        const size_t slash = cfg_.seqFile.find_last_of('/');
-        const std::string dir = slash == std::string::npos ? "." : cfg_.seqFile.substr(0, slash + 1);
-        const int dfd = ::open(dir.c_str(), O_RDONLY);
-        const bool dirSynced = dfd >= 0 && syncFd(dfd);
-        const int derr = errno;
-        if (dfd >= 0) ::close(dfd);
-        if (!dirSynced) return (error = seqFileError("cannot sync its directory", derr)), false;
+        if (const char* what = replaceFileDurably(cfg_.seqFile, seqLine(next)))
+            return (error = seqFileError(what, errno)), false;
         return true;
-    }
-
-    // As Journal does: macOS fsync stops at the drive cache, F_FULLFSYNC is
-    // the barrier (a filesystem that refuses it still gets fsync).
-    static bool syncFd(int fd) {
-#ifdef __APPLE__
-        return ::fcntl(fd, F_FULLFSYNC) == 0 || ::fsync(fd) == 0;
-#else
-        return ::fsync(fd) == 0;
-#endif
     }
 
     ItchVenueFeedConfig    cfg_;

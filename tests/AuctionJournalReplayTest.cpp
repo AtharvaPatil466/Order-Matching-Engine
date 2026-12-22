@@ -17,6 +17,7 @@
 
 #include "Journal.h"
 #include "MatchingEngine.h"
+#include "JournalV3File.h"
 #include "TempPath.h"
 
 #include <cassert>
@@ -157,16 +158,7 @@ void v1JournalIsReadAndUpgraded() {
         j.logAddOrder(1, 101, kSym, Side::Buy, 100, 10, OrderType::Limit);
         j.flush();
     }
-    {   // Rewind the header to version 1, as an older build wrote it.
-        FILE* f = std::fopen(path.c_str(), "r+b");
-        assert(f);
-        JournalFileHeader h{};
-        assert(std::fread(&h, sizeof(h), 1, f) == 1);
-        h.formatVersion = 1;
-        std::fseek(f, 0, SEEK_SET);
-        assert(std::fwrite(&h, sizeof(h), 1, f) == 1);
-        std::fclose(f);
-    }
+    rewriteAsOldJournal(path.string(), 1);
     {
         MatchingEngine e;
         e.addSymbol(kSym);
@@ -180,7 +172,7 @@ void v1JournalIsReadAndUpgraded() {
     JournalFileHeader h{};
     assert(f && std::fread(&h, sizeof(h), 1, f) == 1);
     std::fclose(f);
-    assert(h.formatVersion == JOURNAL_FORMAT_CURRENT &&
+    assert(h.formatVersion == JOURNAL_FORMAT_V3 &&
            "a state record was appended to a file still marked version 1");
     assert(recover(path).state == TradingState::PreOpen);
     fs::remove(path);

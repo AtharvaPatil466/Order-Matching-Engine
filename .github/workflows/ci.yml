@@ -364,6 +364,19 @@ jobs:
           for _ in $(seq 1 30); do curl -sf localhost:8080/health && exit 0; sleep 1; done
           docker logs ob; exit 1
 
+  compose:
+    name: Docker compose end to end
+    # The shipped docker-compose.yml with a throwaway certificate and
+    # credentials: an order through TLS, the plaintext ports out of reach, the
+    # admin port over TLS, the sidecar's user, a certificate rotation.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start it, trade through it, look at it from outside
+        run: scripts/compose_smoke.sh
+
   runbook-smoke:
     name: Runbook smoke
     # docs/Runbook.md says every bash block in it is executed; this is what

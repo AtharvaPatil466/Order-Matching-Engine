@@ -1239,6 +1239,8 @@ private:
     // record was refused; the cancels before it stand (they are on disk) and
     // the operation changes nothing else.
     bool recordFirst(RecordFn record, OrderId self);
+    // Its first half alone, for an admission that reads what may expire.
+    bool expireBeforeRecord(OrderId self);
     void endRecordedApply() { recordedApply_ = false; }
     bool transitionAllowed(TradingState to, uint32_t tradingDate) const;
     // H5: the orders STP takes out before discovery (see the definition).

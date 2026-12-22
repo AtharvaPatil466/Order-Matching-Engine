@@ -170,13 +170,6 @@ bool TcpGateway::start(uint16_t port, int backlog) {
         setNonBlocking(shutdownPipe_[0]);
         addToEventLoop(shutdownPipe_[0]);
     }
-    // And one for work: without it the loop would find a finished sync only at
-    // its 10 ms poll timeout. Kept open until the destructor, so a thread that
-    // wakes a stopped gateway writes into a pipe nobody reads, never a closed fd.
-    if (wakePipe_[0] < 0 && pipe(wakePipe_) == 0) {
-        setNonBlocking(wakePipe_[0]);
-        setNonBlocking(wakePipe_[1]);
-    }
     if (wakePipe_[0] >= 0) addToEventLoop(wakePipe_[0]);
 
     std::lock_guard<std::mutex> standIn(standInMu_);
@@ -1066,6 +1059,15 @@ void TcpGateway::enableExecutionReports(size_t queueSlots) {
     if (queueSlots == 0 || (queueSlots & (queueSlots - 1)) != 0)
         throw std::invalid_argument("TcpGateway: report queue slots must be a power of two");
     reports_ = std::make_unique<MpscQueue<Report>>(queueSlots);
+    // A pipe for work: without it the loop would find a finished sync only at
+    // its 10 ms poll timeout. Opened here, before the workers run, since a
+    // sweep's step end can wake the loop before start(). Kept open until the
+    // destructor, so a thread that wakes a stopped gateway writes into a pipe
+    // nobody reads, never a closed fd.
+    if (pipe(wakePipe_) == 0) {
+        setNonBlocking(wakePipe_[0]);
+        setNonBlocking(wakePipe_[1]);
+    }
     for (SymbolId sym : engine_.symbolIds()) {
         OrderBook* book = engine_.getOrderBook(sym);
         if (!book) continue;
@@ -1108,7 +1110,10 @@ void TcpGateway::capture(BookTap& tap, Report::Kind kind, const E& e) {
     if (ordered_) {
         MatchingEngine::RecordRef record = engine_.currentRecord();
         if constexpr (std::is_same_v<E, OrderUpdate>) {
-            if (record.index == 0) record = engine_.recordOutcome(tap.symbol, e);
+            // A cancel's record causes no refusal: that is of the order whose
+            // admission came after an expiry (a peg with nothing left to follow).
+            if (record.index == 0 || (record.cancel && e.status == OrderStatus::Rejected))
+                record = engine_.recordOutcome(tap.symbol, e);
         }
         r.index = record.index;
         r.time = record.time;

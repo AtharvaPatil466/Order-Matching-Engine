@@ -1636,8 +1636,10 @@ void MatchingEngine::reportAmendOutcome(OrderBook& book, OrderId id, RejectReaso
 }
 
 bool MatchingEngine::journalCancel(OrderId id, SymbolId symbolId, uint64_t& appendOrdinal) {
-    return !journal_ ||
-           appendFirst([&](Journal& j) { j.logCancelOrder(id, symbolId); }, appendOrdinal);
+    if (!journal_) return true;
+    const bool ok = appendFirst([&](Journal& j) { j.logCancelOrder(id, symbolId); }, appendOrdinal);
+    if (tlsStep_) tlsStep_->cause.cancel = true;
+    return ok;
 }
 
 // A new order, recorded before it is applied, as a cancel is: the book calls

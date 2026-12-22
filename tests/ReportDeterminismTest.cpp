@@ -19,6 +19,7 @@
 #include "MatchingEngine.h"
 #include "ReportRebuild.h"
 #include "ReportStore.h"
+#include "StructuredLog.h"
 #include "TempPath.h"
 
 #include <chrono>
@@ -171,6 +172,16 @@ void trade(MatchingEngine& e, SymbolId s, uint32_t seed, int requests) {
     }
 }
 
+// Names the record a replay refuses.
+struct Refusals : StructuredSink {
+    void log(const LogEvent& e) override {
+        if (e.name != "replay_entry_refused") return;
+        for (const auto& [key, value] : e.fields)
+            std::fprintf(stderr, "%s=%s ", key.c_str(), value.c_str());
+        std::fprintf(stderr, "refused by the replay\n");
+    }
+};
+
 struct Stream { std::vector<GatewayResponse> r; };
 
 Stream streamOf(const ReportStore& s, ParticipantId p) {
@@ -191,7 +202,7 @@ std::string show(const GatewayResponse& r) {
            " | " + show(r.orderUpdate) + " at " + std::to_string(r.orderUpdate.timestamp);
 }
 
-void sameStreams(const ReportStore& live, const ReportStore& again) {
+void sameStreams(const ReportStore& live, const ReportStore& again, size_t atLeast) {
     for (ParticipantId p = 1; p <= kParticipants; ++p) {
         const Stream a = streamOf(live, p), b = streamOf(again, p);
         for (size_t i = 0; i < std::min(a.r.size(), b.r.size()); ++i) {
@@ -201,7 +212,7 @@ void sameStreams(const ReportStore& live, const ReportStore& again) {
             CHECK(false, "the replay numbers another report there");
         }
         CHECK(a.r.size() == b.r.size(), "one stream is longer than the other");
-        CHECK(a.r.size() > 50, "the flow gave every participant reports");
+        CHECK(a.r.size() >= atLeast, "the flow gave every participant reports");
     }
 }
 
@@ -254,7 +265,10 @@ void aReplayTellsWhatTheLiveEngineTold(uint32_t seed, Journal::SyncPolicy policy
     CHECK(engine.enableJournal(journal, policy), "journal, again");
     TapingRebuild rebuild(again);
     engine.setReplayListener(&rebuild);
+    Refusals refusals;
+    setObSink(&refusals);
     engine.replayJournal();
+    setObSink(nullptr);
     engine.setReplayListener(nullptr);
     CHECK(engine.replayRefusals() == 0, "the replay refused a record");
     CHECK(rebuild.finish(err), err.c_str());
@@ -270,7 +284,7 @@ void aReplayTellsWhatTheLiveEngineTold(uint32_t seed, Journal::SyncPolicy policy
         }
         CHECK(a.size() == b.size(), "one book told more events than the other");
     }
-    sameStreams(live, again);
+    sameStreams(live, again, 50);
     std::printf("PASS seed %u, %s, %zu slots: %" PRIu64 " reports, %zu + %zu + %zu + %zu events\n",
                 seed, policy == Journal::SyncPolicy::Immediate ? "Immediate" : "GroupCommit",
                 queueSlots, live.reportsStored(), liveBooks[0].tape.lines.size(),
@@ -279,9 +293,73 @@ void aReplayTellsWhatTheLiveEngineTold(uint32_t seed, Journal::SyncPolicy policy
     for (const auto& f : {journal, liveStore, againStore}) std::filesystem::remove(f);
 }
 
+// A pegged order is priced off a book whose best bid is past its expiry. The
+// bid's cancel is recorded ahead of the order, so replay applies it first: the
+// order has to be admitted on the book that leaves. It was admitted on the one
+// before, and a replay (and so the boot) refused its record.
+void aPeggedOrderIsAdmittedOnTheBookItsRecordFinds() {
+    const std::string journal = uniqueTempPath("report_peg.wal");
+    const std::string liveStore = uniqueTempPath("report_peg.live");
+    const std::string againStore = uniqueTempPath("report_peg.again");
+    for (const auto& f : {journal, liveStore, againStore}) std::filesystem::remove(f);
+    const auto peg = [](MatchingEngine& e, OrderId id) {
+        CHECK(e.submitOrder(0, gatewayOrderId(2, id), 2, Side::Buy, 1006, 5, OrderType::Pegged, 0, 0,
+                            TimeInForce::GTC, 0, 0, PegType::PrimaryPeg).isAccepted(), "submit");
+        e.waitForDrain();
+    };
+    std::string err;
+    {
+        std::atomic<uint64_t> clock{1000};
+        MatchingEngine engine;
+        configure(engine);
+        engine.setExpiryClock([&] { return clock.load(); });
+        CHECK(engine.enableJournal(journal, Journal::SyncPolicy::GroupCommit), "journal");
+        TcpGateway gateway(engine);
+        gateway.enableExecutionReports();
+        CHECK(gateway.openReportStore(liveStore, err), err.c_str());
+        engine.startAsync(kWorkers);
+        CHECK(gateway.start(0), "gateway start");
+        CHECK(engine.submitOrder(0, gatewayOrderId(3, 1), 3, Side::Sell, 1000, 5,
+                                 OrderType::Limit).isAccepted(), "the ask");
+        CHECK(engine.submitOrder(0, gatewayOrderId(1, 1), 1, Side::Buy, 990, 5, OrderType::Limit, 0,
+                                 0, TimeInForce::GTD, 2000).isAccepted(), "the only bid");
+        engine.waitForDrain();
+        clock = 3000;
+        peg(engine, 1);   // no bid to peg to, and its own price crosses the ask: refused
+        CHECK(engine.submitOrder(0, gatewayOrderId(1, 2), 1, Side::Buy, 980, 5,
+                                 OrderType::Limit).isAccepted(), "a bid that stays");
+        CHECK(engine.submitOrder(0, gatewayOrderId(1, 3), 1, Side::Buy, 990, 5, OrderType::Limit, 0,
+                                 0, TimeInForce::GTD, 4000).isAccepted(), "a better one");
+        engine.waitForDrain();
+        clock = 5000;
+        peg(engine, 2);   // pegs to the bid that stays
+        gateway.stop();
+        engine.stopAsync();
+        const Order* o = engine.getOrderBook(0)->getOrder(gatewayOrderId(2, 2));
+        CHECK(o && o->price == 980, "the second peg rests at the bid that is left");
+        CHECK(!engine.getOrderBook(0)->getOrder(gatewayOrderId(2, 1)), "the first peg was refused");
+    }
+    ReportStore live, again;
+    CHECK(live.open(liveStore, err) && again.open(againStore, err), err.c_str());
+    MatchingEngine engine;
+    configure(engine);
+    CHECK(engine.enableJournal(journal, Journal::SyncPolicy::GroupCommit), "journal, again");
+    ReportRebuild rebuild(again);
+    engine.setReplayListener(&rebuild);
+    engine.replayJournal();
+    engine.setReplayListener(nullptr);
+    CHECK(engine.replayRefusals() == 0, "the replay refused a pegged order the live book took");
+    CHECK(rebuild.finish(err), err.c_str());
+    sameStreams(live, again, 0);
+    CHECK(live.last(2) == 2, "one refusal and one Accepted");
+    for (const auto& f : {journal, liveStore, againStore}) std::filesystem::remove(f);
+    std::puts("PASS aPeggedOrderIsAdmittedOnTheBookItsRecordFinds");
+}
+
 }  // namespace
 
 int main() {
+    aPeggedOrderIsAdmittedOnTheBookItsRecordFinds();
     for (uint32_t seed = 1; seed <= 4; ++seed)
         aReplayTellsWhatTheLiveEngineTold(seed, Journal::SyncPolicy::GroupCommit, 1u << 15, 1500);
     aReplayTellsWhatTheLiveEngineTold(5, Journal::SyncPolicy::GroupCommit, 16, 1500);

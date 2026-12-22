@@ -1226,18 +1226,21 @@ bool OrderBook::recordAdmitted(Order* order, Quantity qty, RecordFn record) {
     return false;
 }
 
+// Precondition: bookLock_ held. False: the journal refused a cancel.
+bool OrderBook::expireBeforeRecord(OrderId self) {
+    if (earliestExpiry_ == UINT64_MAX) [[likely]] return true;
+    if (sweepNow_ == 0) sweepNow_ = expiryClockNow();
+    if (sweepNow_ < earliestExpiry_) return true;
+    bool refused = false;
+    while (expireDueLocked(sweepNow_, onLazyExpire_, refused, self) == kMaxExpiryBatch &&
+           !refused) {}
+    return !refused;
+}
+
 // Precondition: bookLock_ held. See the declaration.
 bool OrderBook::recordFirst(RecordFn record, OrderId self) {
     if (!record) return true;
-    if (earliestExpiry_ != UINT64_MAX) [[unlikely]] {
-        if (sweepNow_ == 0) sweepNow_ = expiryClockNow();
-        if (sweepNow_ >= earliestExpiry_) {
-            bool refused = false;
-            while (expireDueLocked(sweepNow_, onLazyExpire_, refused, self) == kMaxExpiryBatch &&
-                   !refused) {}
-            if (refused) return false;
-        }
-    }
+    if (!expireBeforeRecord(self)) return false;
     if (!record()) return false;
     recordedApply_ = true;
     return true;
@@ -1304,9 +1307,15 @@ AddOrderResult OrderBook::addOrderLocked(OrderId orderId, ParticipantId particip
 
     if (auto r = admitPriceBand(orderId, participantId, price, qty, type)) return *r;
     if (auto r = admitPostOnly(orderId, participantId, side, price, qty, type)) return *r;
-    if (type == OrderType::Pegged) [[unlikely]]
+    // A peg is priced off the best orders, which may be past their expiry: those
+    // leave first, as they will in replay, whose book has to admit it as well.
+    // The other refusals here only grow fewer as orders leave.
+    if (type == OrderType::Pegged) [[unlikely]] {
+        if (record && !expireBeforeRecord(orderId))
+            return rejectOrder(orderId, participantId, qty, RejectReason::JournalHalted);
         if (auto r = admitPeg(orderId, participantId, side, price, qty, pegType, pegOffset))
             return *r;
+    }
 
     if (auto r = admitParkCapacity(orderId, participantId, qty, type)) return *r;
 

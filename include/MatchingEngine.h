@@ -503,7 +503,7 @@ public:
     // Every event a worker emits is caused by a journal record; these name it,
     // so what is told can be put in journal order (TcpGateway, "Report
     // streams"). Indexes are Journal::lastIndex()'s; 0 is no record.
-    struct RecordRef { uint64_t index{0}; uint64_t time{0}; };
+    struct RecordRef { uint64_t index{0}; uint64_t time{0}; bool cancel{false}; };
     static constexpr uint64_t kNeverDurable = std::numeric_limits<uint64_t>::max();
     // On a worker, while it runs a request or its step-end hook: the record
     // whose events are being emitted now ({} before the request's first); the

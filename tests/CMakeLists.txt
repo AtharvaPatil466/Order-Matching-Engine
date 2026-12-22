@@ -1859,6 +1859,13 @@ enable_assertions(GatewayReportReplayTest)
 add_test(NAME GatewayReportReplayTest COMMAND GatewayReportReplayTest)
 set_tests_properties(GatewayReportReplayTest PROPERTIES TIMEOUT 180 LABELS "project;integration;recovery")
 
+# The heartbeat frame: a quiet session stays, an unauthenticated one does not.
+add_executable(GatewayHeartbeatTest GatewayHeartbeatTest.cpp)
+target_link_libraries(GatewayHeartbeatTest PRIVATE OrderMatcher)
+enable_assertions(GatewayHeartbeatTest)
+add_test(NAME GatewayHeartbeatTest COMMAND GatewayHeartbeatTest)
+set_tests_properties(GatewayHeartbeatTest PROPERTIES TIMEOUT 180 LABELS "project;integration")
+
 # The report store's file: numbering across reopen, torn tail cut, damage refused.
 add_executable(ReportStoreTest ReportStoreTest.cpp)
 target_link_libraries(ReportStoreTest PRIVATE OrderMatcher)

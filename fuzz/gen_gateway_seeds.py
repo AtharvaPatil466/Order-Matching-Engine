@@ -2,7 +2,8 @@
 """Seed corpus for fuzz_gateway_engine: native-gateway byte streams.
 
 Each seed is what one client sends: length-prefixed V1 or V2 frames carrying
-OrderRequest (include/MatchingEngine.h, packed, 122 bytes). They give the
+OrderRequest (include/MatchingEngine.h, packed, 122 bytes), and a few carry
+heartbeat frames (include/TcpGateway.h) between them. They give the
 fuzzer every order type and request type in a valid frame to mutate from, so
 it does not have to discover the framing first.
 
@@ -44,6 +45,12 @@ def v2(r: bytes, cid: int = 1) -> bytes:
     return struct.pack(">I", len(body)) + body
 
 
+def frame(payload: bytes, flags: int, cid: int = 1) -> bytes:
+    """A V2 frame that is not an order: login 1, resume 2, heartbeat 4."""
+    body = HDR.pack(MAGIC, 2, HDR.size, len(payload), flags, cid) + payload
+    return struct.pack(">I", len(body)) + body
+
+
 def book(pid: int = 1) -> list[bytes]:
     """A two-sided book: bids 9990/9980, asks 10010/10020."""
     return [req(oid=101, pid=pid, side=BUY, px=9990), req(oid=102, pid=pid, side=BUY, px=9980),
@@ -75,6 +82,16 @@ SEEDS = {
 }
 
 
+# Whole streams: heartbeats between orders, and frames that are nearly one.
+RAW_SEEDS = {
+    "v2_heartbeat": v2(req(oid=1)) + frame(b"", 4, 2) + v2(req(oid=2, pid=2, side=SELL), 3)
+                    + frame(b"", 4, 4),
+    "v2_heartbeat_with_payload": frame(b"", 4) + frame(req(), 4, 2),
+    "v2_heartbeat_and_login": frame(bytes(96), 1 | 4),
+    "v1_then_heartbeat": v1(req(oid=1)) + frame(b"", 4) + v1(req(oid=2)),
+}
+
+
 def main() -> None:
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
@@ -83,7 +100,10 @@ def main() -> None:
             f.write(b"".join(v2(r, i + 1) for i, r in enumerate(reqs)))
         with open(os.path.join(out, f"v1_{name}"), "wb") as f:
             f.write(b"".join(v1(r) for r in reqs))
-    print(f"wrote {2 * len(SEEDS)} seeds to {out}")
+    for name, stream in RAW_SEEDS.items():
+        with open(os.path.join(out, name), "wb") as f:
+            f.write(stream)
+    print(f"wrote {2 * len(SEEDS) + len(RAW_SEEDS)} seeds to {out}")
 
 
 if __name__ == "__main__":

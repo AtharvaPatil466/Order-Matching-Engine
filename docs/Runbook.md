@@ -618,6 +618,23 @@ level; the reader is right again from there. A subscriber that falls a lap
 behind the ring (`[GAP]` in `MdSubscriber`) gets no snapshot on demand: it has
 nothing to resync from until the next such snapshot or a restart.
 
+### Heartbeats
+
+The order port closes a logged-in session that sends nothing for 60 s. Any
+frame counts; a client with nothing to say sends the heartbeat: a V2 header with
+flag `4` (`GATEWAY_FLAG_HEARTBEAT`) and no payload, 28 bytes with its length
+prefix (`makeGatewayHeartbeat` in `include/TcpGateway.h`). Every 20 s is ample.
+The answer is an Ack with the heartbeat's `clientRequestId`, in request order:
+it follows the answer of every request sent before it, so a late one means the
+requests ahead of it are waiting too. A client that never sends one is treated
+as before.
+
+With participant auth on, a connection has 60 s from its accept to log in,
+whatever it sends before that: a heartbeat or an order before the login is
+refused with an Error and does not keep the connection. An engine older than
+this frame answers it "Unsupported gateway frame flags" and closes the
+connection, so upgrade the engine before the clients.
+
 ### TLS on the order port
 
 `OrderEngine` speaks no TLS. Its order port listens on `127.0.0.1` and refuses
@@ -1314,10 +1331,10 @@ missing" is UDP on loopback, which may drop under load, and is not judged.
 ### What the soak's clients do that yours must too
 
 1. **Send something within every 60 seconds.** The order port closes a
-   participant's session that has sent nothing for 60 s, and the protocol has
-   no heartbeat message: a quiet client reconnects and resumes. A drop copy
-   only listens and is never closed for it, so "drop copy disconnects while
-   the engine was up" should be 0.
+   participant's session that has sent nothing for 60 s. A client with nothing
+   to say sends a heartbeat frame (§8, "Heartbeats"); the soak's send one after
+   20 s of silence. A drop copy only listens and is never closed for it, so
+   "drop copy disconnects while the engine was up" should be 0.
 2. **Drop reports that arrive before a resume's Ack.** A session hears its
    participant's live reports from its login on, and a drop copy every
    participant's. The replay that follows the Ack starts at the resume point

@@ -23,6 +23,7 @@
 namespace soak {
 
 constexpr size_t kReportBytes = ReportStore::kResponseBytes;   // what the store keeps
+constexpr double kHeartbeatSec = 20;                           // quiet this long: send one
 constexpr uint64_t kCheckpointEvery = 1024;                    // digests compared at these numbers
 
 inline uint64_t fnv(uint64_t h, const void* p, size_t n) {
@@ -295,6 +296,13 @@ private:
                 continue;
             }
             const double now = monoSec();
+            // The gateway closes a participant's session silent for 60 s.
+            if (now - lastSent_ > kHeartbeatSec) {
+                if (request(makeGatewayHeartbeat(nextReq_++)) == Answer::Error)
+                    sh_.fail.add("heartbeat_refused", "participant " + std::to_string(id_) +
+                                                          ": " + lastError_);
+                continue;
+            }
             if (!sh_.load || now < nextSend) {
                 pump(sh_.load ? std::min(nextSend - now, 0.05) : 0.05);
                 continue;
@@ -431,6 +439,7 @@ private:
             return Answer::Lost;
         }
         const double t0 = monoSec();
+        lastSent_ = t0;
         Frame f;
         while (monoSec() - t0 < 30) {
             const int got = conn_.next(f, 1000);
@@ -691,6 +700,7 @@ private:
     Conn conn_;
     std::thread th_;
     uint64_t nextReq_{1};
+    double lastSent_{0};
     OrderId nextClientId_{1};
     std::string lastError_;
     std::map<uint64_t, bool> reconciled_;

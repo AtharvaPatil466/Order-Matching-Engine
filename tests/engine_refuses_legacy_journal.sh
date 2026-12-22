@@ -112,11 +112,22 @@ import struct, sys
 src, dst = sys.argv[1], sys.argv[2]
 raw = open(src, "rb").read()
 # JournalFileHeader: char magic[8]; uint32 formatVersion; uint32 recordSize;
-#                    uint64 contentEpoch   (packed, 24 bytes)
+#                    uint64 contentEpoch; uint64 coveredIndex, coveredTerm;
+#                    uint32 headerCrc (CRC32-C of the 40 bytes before it);
+#                    uint32 reserved       (packed, 48 bytes)
+def crc32c(data):
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 & -(crc & 1))
+    return crc ^ 0xFFFFFFFF
 magic, fmt, rec, epoch = struct.unpack_from("<8sIIQ", raw, 0)
 assert magic == b"OBJRNL\0\0", f"unexpected magic {magic!r}"
 assert epoch == 1, f"expected a modern journal to be stamped 1, got {epoch}"
-open(dst, "wb").write(struct.pack("<8sIIQ", magic, fmt, rec, 0) + raw[24:])
+assert struct.unpack_from("<I", raw, 40)[0] == crc32c(raw[:40]), "header CRC"
+head = struct.pack("<8sIIQ", magic, fmt, rec, 0) + raw[24:40]
+open(dst, "wb").write(head + struct.pack("<I", crc32c(head)) + raw[44:])
 print(f"  built a legacy journal: epoch 1 -> 0, {len(raw)} bytes, records untouched")
 PY
 [ $? -eq 0 ] || { echo "FAIL: could not build the legacy journal"; exit 1; }

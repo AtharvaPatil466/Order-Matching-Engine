@@ -3344,6 +3344,7 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
 
     for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
         uint64_t appendsBefore = 0;
+        LogPosition covered;   // the journal's last entry at the same moment
 
         // Phase 1: a point-in-time copy of every resting order, under each
         // book's own lock and never holding journalMutex_. The lock order is
@@ -3389,6 +3390,7 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
                     return;
                 }
                 appendsBefore = journal_->entriesAppended();
+                covered = journal_->lastPosition();
                 lease = sequenceLease_.load(std::memory_order_acquire);
                 killed = killSwitchActive_.load(std::memory_order_acquire);
             }
@@ -3487,7 +3489,7 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
         // Phase 2: build the replacement OUTSIDE journalMutex_. Writing every
         // resting order plus a durability barrier is the expensive part, and
         // it touches nothing the live journal owns.
-        if (!journal_->prepareRewrite(writeSnapshot)) {
+        if (!journal_->prepareRewrite(writeSnapshot, covered)) {
             obSink().log(obEvent("checkpoint_prepare_failed", LogSeverity::Error)
                              .kv("orders", (unsigned long long)resting.size()));
             return;

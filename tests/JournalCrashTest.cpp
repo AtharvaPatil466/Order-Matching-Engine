@@ -1,4 +1,5 @@
 #include "MatchingEngine.h"
+#include "JournalV3File.h"
 #include "TempPath.h"
 #include "Journal.h"
 #include <cassert>
@@ -1106,19 +1107,9 @@ void testPreHeaderJournalStillReads() {
         }
         j.flush();
     }
-    const size_t hdr = Journal::headerBytesOf(JOURNAL_PATH);
-    assert(hdr == sizeof(JournalFileHeader) && "a fresh journal should carry a header");
-
-    std::vector<char> body;
-    {
-        std::ifstream in(JOURNAL_PATH, std::ios::binary);
-        in.seekg(static_cast<std::streamoff>(hdr));
-        body.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    }
-    {
-        std::ofstream out(JOURNAL_PATH, std::ios::binary | std::ios::trunc);
-        out.write(body.data(), static_cast<std::streamsize>(body.size()));
-    }
+    assert(Journal::headerBytesOf(JOURNAL_PATH) == sizeof(JournalFileHeader) &&
+           "a fresh journal should carry a header");
+    rewriteAsOldJournal(JOURNAL_PATH, 0);
     assert(Journal::headerBytesOf(JOURNAL_PATH) == 0 && "forged file should look pre-header");
 
     {

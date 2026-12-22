@@ -17,6 +17,7 @@
 
 #include "Journal.h"
 #include "MatchingEngine.h"
+#include "JournalV3File.h"
 #include "TempPath.h"
 
 #include <cassert>
@@ -35,24 +36,9 @@ constexpr Price kPx = 10000;
 // Rewrite the file as a v2 build left it: header version 2, and no replace
 // record says its newQty is a total.
 void makeV2(const std::string& path) {
-    FILE* f = std::fopen(path.c_str(), "r+b");
-    assert(f);
-    JournalFileHeader h{};
-    assert(std::fread(&h, sizeof(h), 1, f) == 1);
-    h.formatVersion = 2;
-    std::fseek(f, 0, SEEK_SET);
-    assert(std::fwrite(&h, sizeof(h), 1, f) == 1);
-    for (long at = sizeof(h);; at += static_cast<long>(sizeof(JournalEntry))) {
-        JournalEntry e{};
-        std::fseek(f, at, SEEK_SET);
-        if (std::fread(&e, sizeof(e), 1, f) != 1) break;
-        if (e.entryType != JournalEntry::Type::CancelReplace) continue;
-        e.quantity = 0;
-        e.checksum = computeCRC32(&e, offsetof(JournalEntry, checksum));
-        std::fseek(f, at, SEEK_SET);
-        assert(std::fwrite(&e, sizeof(e), 1, f) == 1);
-    }
-    std::fclose(f);
+    rewriteAsOldJournal(path, 2, [](JournalEntry& e) {
+        if (e.entryType == JournalEntry::Type::CancelReplace) e.quantity = 0;
+    });
 }
 
 uint32_t headerVersion(const std::string& path) {
@@ -102,7 +88,7 @@ int main() {
         expectOrder(*e.getOrderBook(kSym), kPx - 2, 40, "live");
         e.stop();
     }
-    assert(headerVersion(path) == JOURNAL_FORMAT_CURRENT &&
+    assert(headerVersion(path) == JOURNAL_FORMAT_V3 &&
            "a total-semantics record was appended to a file an older build would misread");
 
     {   // The file now holds a leaves record and a total record; both replay.

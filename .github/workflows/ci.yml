@@ -376,8 +376,49 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: The standby profile parses
+        run: |
+          OB_ADMIN_TOKEN=x OB_PARTICIPANT_CREDENTIALS_FILE=/dev/null OB_TLS_CERT_DIR=/tmp \
+              docker compose --profile standby config --quiet
+
       - name: Start it, trade through it, look at it from outside
         run: scripts/compose_smoke.sh
+
+  standby-failover:
+    name: Standby failover
+    # Real binaries under the soak harness's flow: the primary is kill -9ed, the
+    # standby promoted, and what was acknowledged and lost must be exactly what
+    # was past the last shipped record. The script's self-test then takes one
+    # record out of the standby's journal and must see the checks fail.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the compiler and liburing
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-13 cmake liburing-dev
+
+      - name: Build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DBUILD_BENCHMARKS=OFF \
+                -DCMAKE_CXX_COMPILER=g++-13
+          cmake --build build --parallel 4 --target OrderEngine FailoverHarness
+
+      - name: Kill the primary, promote the standby
+        run: OUT="$PWD/failover_results/ci" scripts/standby_failover.sh all
+
+      - name: Keep the run's logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: standby-failover
+          path: |
+            failover_results/ci/*/summary.txt
+            failover_results/ci/*/events.log
+            failover_results/ci/*/*.log
+          if-no-files-found: ignore
 
   runbook-smoke:
     name: Runbook smoke

@@ -14,6 +14,10 @@ services:
       # Admin: this host only. OB_ADMIN_PUBLISH=0.0.0.0 (or one address) opens
       # it to a monitoring host; the bearer token is then what guards it.
       - "${OB_ADMIN_PUBLISH:-127.0.0.1}:8443:8443"
+    networks:
+      default:
+        # What the standby's sidecar dials.
+        aliases: [node-a]
     # The market-data ring is shared memory; md-subscriber joins this namespace.
     ipc: shareable
     volumes:
@@ -31,8 +35,12 @@ services:
       - OB_ADMIN_BIND=127.0.0.1
       - OB_PARTICIPANT_CREDENTIALS=/app/config/participants.cred
       - OB_JOURNAL_PATH=/app/journal/primary.wal
-      # A single node that recovers from its journal. There is no replication
-      # (removed, roadmap 1.1 R1), and OB_NODE_ROLE refuses to boot.
+      # Alone unless the three below are set, all or none (docs/Runbook.md §10,
+      # "With compose"): then it ships its journal to the `standby` profile's
+      # engine-standby. OB_NODE_ROLE refuses to boot.
+      - OB_CLUSTER_ID=${OB_CLUSTER_ID:-}
+      - OB_NODE_ID=${OB_NODE_ID:-}
+      - OB_REPLICATE_LISTEN=${OB_REPLICATE_LISTEN:-}
       # Fail-closed: compose refuses to start without a token so the
       # admin API is never exposed unauthenticated. Set in .env or:
       #   OB_ADMIN_TOKEN=$(openssl rand -hex 32) docker compose up
@@ -79,5 +87,112 @@ services:
       engine-primary:
         condition: service_healthy
 
+  # ── A warm standby: docker compose --profile standby ──
+  # Off unless the profile is named. Both nodes on one host shows the
+  # procedure (docs/Runbook.md §10); it does not survive the host. In .env:
+  #   OB_CLUSTER_ID=venue-1  OB_NODE_ID=node-a  OB_REPLICATE_LISTEN=127.0.0.1:9100
+  #   OB_REPL_CERT_DIR_A, OB_REPL_CERT_DIR_B: node.crt, node.key, cluster-ca.crt
+  # Without the certificates the two sidecars exit and nothing is replicated.
+  replication-primary:
+    build: deploy/tls
+    container_name: orderengine-repl-primary
+    profiles: [standby]
+    network_mode: "service:engine-primary"
+    entrypoint: ["stunnel4", "/etc/stunnel/stunnel-replication-primary.conf"]
+    volumes:
+      - ${OB_REPL_CERT_DIR_A:-./certs/node-a}:/etc/stunnel/certs:ro
+    depends_on:
+      engine-primary:
+        condition: service_healthy
+        restart: true
+    restart: unless-stopped
+
+  # Copies the primary's journal, its term file, then its report store, once:
+  # a standby's volume that holds a journal is left alone.
+  standby-seed:
+    build: .
+    container_name: orderengine-standby-seed
+    profiles: [standby]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        [ ! -e /standby/standby.wal ] || exit 0
+        cp /primary/primary.wal /standby/standby.wal.part &&
+        cp /primary/primary.wal.term /standby/standby.wal.term &&
+        { [ ! -e /primary/reports.store ] || cp /primary/reports.store /standby/reports.store; } &&
+        mv /standby/standby.wal.part /standby/standby.wal
+    volumes:
+      - journal-primary:/primary:ro
+      - journal-standby:/standby
+    healthcheck:
+      disable: true
+    depends_on:
+      engine-primary:
+        condition: service_healthy
+
+  engine-standby:
+    build: .
+    container_name: orderengine-standby
+    profiles: [standby]
+    command: ["--threads", "4", "--port", "8080", "--symbols", "4"]
+    ports:
+      # Refused until it is promoted.
+      - "9543:9443"
+      - "${OB_ADMIN_PUBLISH:-127.0.0.1}:8543:8443"
+    volumes:
+      - journal-standby:/app/journal
+      # The same files as the primary's: they are in the configuration hash.
+      - ${OB_ENGINE_CONFIG:-./config/engine.conf.example}:/app/config/engine.conf:ro
+      - ${OB_PARTICIPANT_CREDENTIALS_FILE:?set OB_PARTICIPANT_CREDENTIALS_FILE — a file of user:secret:id[,id...] lines}:/app/config/participants.cred:ro
+    environment:
+      - OB_ADMIN_BIND=127.0.0.1
+      - OB_PARTICIPANT_CREDENTIALS=/app/config/participants.cred
+      - OB_JOURNAL_PATH=/app/journal/standby.wal
+      - OB_CLUSTER_ID=${OB_CLUSTER_ID:-}
+      - OB_NODE_ID=node-b
+      # Its own sidecar, which carries it to node-a. Once promoted, set
+      # OB_STANDBY_OF= (empty) and OB_STANDBY_REPLICATE_LISTEN=127.0.0.1:9101 in
+      # .env, or the next start is a standby again.
+      - OB_STANDBY_OF=${OB_STANDBY_OF-127.0.0.1:9100}
+      - OB_REPLICATE_LISTEN=${OB_STANDBY_REPLICATE_LISTEN:-}
+      - OB_ADMIN_TOKEN=${OB_ADMIN_TOKEN:?set OB_ADMIN_TOKEN — bearer token for the admin API}
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    depends_on:
+      standby-seed:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  replication-standby:
+    build: deploy/tls
+    container_name: orderengine-repl-standby
+    profiles: [standby]
+    network_mode: "service:engine-standby"
+    entrypoint: ["stunnel4", "/etc/stunnel/stunnel-replication-standby.conf"]
+    volumes:
+      - ${OB_REPL_CERT_DIR_B:-./certs/node-b}:/etc/stunnel/certs:ro
+    depends_on:
+      engine-standby:
+        condition: service_healthy
+        restart: true
+    restart: unless-stopped
+
+  tls-sidecar-standby:
+    build: deploy/tls
+    container_name: orderengine-tls-standby
+    profiles: [standby]
+    network_mode: "service:engine-standby"
+    volumes:
+      - ${OB_TLS_CERT_DIR:?set OB_TLS_CERT_DIR — a directory holding server.crt and server.key}:/etc/stunnel/certs:ro
+    depends_on:
+      engine-standby:
+        condition: service_healthy
+        restart: true
+    restart: unless-stopped
+
 volumes:
   journal-primary:
+  journal-standby:

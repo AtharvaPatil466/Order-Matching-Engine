@@ -98,6 +98,10 @@ int main() {
     assert(text.find("credential = firm-a:10,20\n") != std::string::npos);
     assert(text.find("credential = audit:*:drop-copy\n") != std::string::npos);
     assert(text.find("instrument.1.band = 200..800\n") != std::string::npos);
+    Inputs moved;
+    moved.cfg["rate_limit.default_rate"] = "501";
+    assert(differences(text, settings(moved).text()) == "  - rate_limit = 500/50\n  + rate_limit = 501/50\n");
+    assert(differences(text, text).empty());
     assert(hex64(0xab) == "00000000000000ab");
     std::puts("PASS: every setting that changes matching changes the hash; secrets do not and are not shown");
     return 0;

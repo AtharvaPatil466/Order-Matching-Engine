@@ -1,5 +1,5 @@
 #!/bin/sh
-# A replication role refuses to boot: replication was removed (roadmap 1.1 R1).
+# A replication role refuses to boot: the role flag was removed (roadmap 1.1 R1).
 #
 # WHY. OrderEngine started replication whenever --role /
 # OB_NODE_ROLE was set, and docker-compose.yml once set it on both of its
@@ -63,7 +63,7 @@ except Exception: sys.exit(1)" 2>/dev/null; then
             grep -E "Ready" "$log" | head -3; return
         fi
         if [ "$state" -eq 0 ]; then note_fail "$label: exited 0 instead of refusing"; cat "$log"; return; fi
-        if ! grep -q "replication was removed" "$log"; then
+        if ! grep -q "the role flag was removed" "$log"; then
             note_fail "$label: exited $state, but not for the replication reason"; cat "$log"; return
         fi
         echo "  ok  $label — refused, and said why"

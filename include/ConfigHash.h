@@ -85,6 +85,21 @@ inline MatchingSettings matchingSettings(const Config& cfg, size_t numSymbols,
     return m;
 }
 
+// The lines of `before` that `after` lacks, then the reverse: "  - was" and
+// "  + is", for whoever has to find the difference.
+inline std::string differences(const std::string& before, const std::string& after) {
+    const auto missing = [](const std::string& from, const std::string& in, const char* mark) {
+        std::string out;
+        for (size_t at = 0, end; (end = from.find('\n', at)) != std::string::npos; at = end + 1) {
+            const std::string line = from.substr(at, end + 1 - at);
+            if (in.rfind(line, 0) != 0 && in.find("\n" + line) == std::string::npos)
+                out += mark + line;
+        }
+        return out;
+    };
+    return missing(before, after, "  - ") + missing(after, before, "  + ");
+}
+
 inline std::string hex64(uint64_t v) {
     char b[24];
     std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(v));

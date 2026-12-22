@@ -338,11 +338,16 @@ void TcpGateway::wakeForWork() {
     }
 }
 
-// Event thread: take the wake, so the next one writes again, then empty the pipe.
+// Event thread: empty the pipe, then take the wake, so the next one writes
+// again. Not the other way round: a byte written after the flag was cleared
+// and then read by this drain left the flag set with the pipe empty, and
+// every later wake was lost to the 10 ms poll (a lockstep request took 11 ms
+// for the rest of the run). The exchange makes the work of a waker that found
+// the flag still set visible to this pass.
 static void drainWake(int fd, std::atomic<bool>& pending) {
-    pending.store(false, std::memory_order_release);
     char buf[64];
     while (read(fd, buf, sizeof buf) > 0) {}
+    pending.exchange(false, std::memory_order_acq_rel);
 }
 
 void TcpGateway::flushWriteBuffer(int fd) {

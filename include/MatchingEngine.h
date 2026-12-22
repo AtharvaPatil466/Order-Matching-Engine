@@ -174,7 +174,15 @@ public:
         shutdownReportInterval_ = every;
     }
 
-    // Wait until all queued requests have been processed
+    // Wait until all queued requests have been processed. It blocks the
+    // caller's thread for every worker's queue, so no hot path calls it. The
+    // callers (lane pipeline, 2026-12): the kill switches (sweepAndVerify,
+    // on the caller's thread: the order port's runs on its event thread); the
+    // session batches (setTradingStateBatch and the uncross and volatility
+    // resumes, on the scheduler thread); checkpoints and gracefulShutdown;
+    // TcpGateway::stop(), and an async TcpGateway without execution reports
+    // after each request; PaperTrader. The order port with reports answers
+    // at its worker's synced step end instead (D7).
     void waitForDrain();
 
     bool isAsync() const { return async_; }

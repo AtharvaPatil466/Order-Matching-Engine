@@ -77,6 +77,7 @@ should be narrowed.
 | `gw-credentials-malformed` | README | A malformed credentials line, or a participant id of 1024 or more, fails the whole load | `ParticipantAuthTest` | A bad line is skipped or half-applied |
 | `gw-login` | README | A session logs in before its first order, may act only as the participants its credential covers, and a failed login closes it | `GatewayLoginTest`, `OrderOwnershipTest`, `OrderEngineGatewayTest` | An order before login is served, a session claims or cancels for another firm, or a bad secret stays connected |
 | `gw-heartbeat` | Overview | A heartbeat frame keeps a quiet session past the order port's idle timeout and is answered with an Ack in request order; before a login nothing a connection sends keeps it | `GatewayHeartbeatTest` | A session that only heartbeats is closed as idle, its Ack passes the answer of an order sent before it, or an unauthenticated connection that keeps sending outlives the idle timeout |
+| `gw-fill-state` | Overview | A fill report's cumulative and leaves are its own order's after a refused duplicate of its id and after the same id ends on another symbol, and what the gateway keeps per order ends with the order | `GatewayOrderLegsTest` | A partly filled order is reported Filled with nothing left, or after orders end by fill, cancel, IOC, FOK, reject, replace, expiry, self-trade, kill switch or after a replay the gateway remembers more orders than rest |
 | `gw-ids-per-participant` | README | Order ids are scoped by participant on the order port, and a participant id of 1024 or more (the kill-all sentinel among them) is refused on every request type | `GatewayParticipantIsolationTest` | Two participants' orders with one id do not both rest, one participant's cancel reaches the other's order, or an out-of-range kill switch cancels anything |
 | `gw-proto-compat` | README | The gateway answers a bare V1 frame and a V2 frame each in its own framing, and refuses an unknown version | `GatewayIntegrationTest` | A V1 or V2 order goes unanswered or is answered in the other framing, or an unknown version is served |
 | `md-shm-no-torn-read` | README | A lapped shared-memory reader never accepts a torn entry | `MarketDataTornReadTest` | An accepted entry's fields disagree with its own sequence |
@@ -129,6 +130,7 @@ the assertion a row depends on, so editing it out of the test fails the check.
 | `gw-pipeline` | `setStepEndWindow`, `setStoreSyncWindow`, `GatewayPipelineTest=answersWaiting`, `GatewayPipelineTest=aStopAnswersWhatItRead` |
 | `gw-drop-copy` | `drop-copy`, `GatewayReportReplayTest=dropCopySeesCoveredParticipants`, `ParticipantAuthTest=covers(` |
 | `gw-heartbeat` | `makeGatewayHeartbeat` |
+| `gw-fill-state` | `legs_` |
 | `gw-ids-per-participant` | `gatewayOrderId`, `kMaxParticipants` |
 | `gw-login` | `sendLogin`, `GATEWAY_FLAG_LOGIN`, `NotOrderOwner` |
 | `gw-proto-compat` | `GATEWAY_PROTOCOL_V2` |

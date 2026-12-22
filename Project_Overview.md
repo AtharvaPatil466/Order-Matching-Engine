@@ -101,6 +101,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 - **Order ids** are the client's own, scoped by participant: the book holds `(participant << 54) | id`. Two firms may use the same id; neither can see or touch the other's order; a participant id of 1024 or more is refused on every request type, which closes the old "kill-all" sentinel. <!-- claim:gw-ids-per-participant -->
 - **What an Ack means.** The order port answers after the worker has run the request and its journal entry has synced. An Ack says the request is durable, **not that the book accepted it**: a reject decided while matching (post-only, FOK, a cancel of an unknown id) still answers Ack, and the outcome follows as an execution report.
 - **Heartbeats.** A session that sends nothing for 60 s is closed; one with nothing to say sends a heartbeat frame (a V2 header with its own flag, no payload), answered with an Ack in request order. Before a login nothing a connection sends keeps it past those 60 s. <!-- claim:gw-heartbeat -->
+- **What a fill report counts.** Its cumulative and leaves are the order's own, by symbol and id, whatever a refused order that reused the id or an order of the same id on another symbol did; what the port keeps for them goes when the order ends. <!-- claim:gw-fill-state -->
 - **Pipelining.** The order port's one event thread does not wait for a sync. An answer waits in its session's queue until a synced step end of its request's worker covers it, and meanwhile the thread reads and answers every other session; the report store syncs on a thread of its own. A session's answers leave in its requests' order, a report never before its own request's answer, an answer whose session has left reaches no one, and `stop()` answers what the port read. <!-- claim:gw-pipeline --> A session with 256 answers waiting is not read until half have gone out. What lockstep and pipelined clients see on one disk is in `docs/Runbook.md` §8, "What it costs".
 - **Execution reports.** A `TradeNotification` goes to both sides of every fill; an `OrderUpdateNotification` goes to the owner for every status change, including the engine's own cancels (IOC/FOK/Market remainders, expiry, kill, session end, STP), a post-ack reject, and the outcome of each cancel, modify and replace. They leave only once the journal entry behind them is durable, and never if the journal refused it. <!-- claim:gw-exec-reports --> A session that stops reading is disconnected at 1 MiB of queued output.
 - **Stop elections and replaces.** A stop's election is reported once, as `Triggered` (status value 7 on the wire; not terminal, not an execution), before any fill it makes. A replace is restated before the sweep its new price causes, so its own fills carry the new leaves. (`GatewayExecutionReportTest`, case `elections`)
@@ -190,7 +191,7 @@ What that leaves:
 - **Config keys that are not applied are refused**, not ignored: `instrument.<s>.tick_size`, `lot_size` and `participant.<id>.otr_limit`. Every book has a fixed 0.0001 tick and at most 200,000 ticks of band; per-instrument tick size is not supported.
 - **Admin HTTP** (`--port`, default 8080): binds 127.0.0.1 unless `--admin-bind` <!-- claim:admin-loopback -->; every endpoint except `/health` and `/readyz` needs the bearer token <!-- claim:admin-auth -->; the port opens after replay. Endpoints: `/health`, `/readyz`, `/metrics`, `/prometheus`, `/book`, `/auction`, `/audit`, `/otr` (symbol 0 only), `/journal/head`, `/version`, and the test-only `/chaos/order` (off unless armed). `/fees`, `/risk` and `/cat` were deleted.
 - **SIGHUP** re-reads the config; only the rate limit takes effect.
-- **Docker.** The image loads `config/engine.conf.example` and journals to a volume; `docker compose up` was checked once by hand. No CI step runs compose. Compose publishes order entry only as TLS on 9443, through its `tls-sidecar` service in the engine's network namespace; that was checked by hand too (a login over TLS 1.3 from another container acked, the engine's 9001 refused on the container's own address).
+- **Docker.** The image loads `config/engine.conf.example` and journals to a volume; compose publishes TLS only: order entry on 9443 and, on the host's loopback, the admin port on 8443, both through its `tls-sidecar` service, which runs as uid 10001 in the engine's network namespace; the engine's own 9001 and 8080 stay on loopback there. CI's compose job (`scripts/compose_smoke.sh`) starts the shipped file, trades over TLS, finds 9001 and 8080 closed from the host and from another container, and rotates the certificate.
 - **Runbook.** `docs/Runbook.md`. A CI job, `runbook-smoke`, runs its bash blocks; it passed on the pull request at `88b8e32`.
 
 ---
@@ -298,7 +299,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 1. TLS terminates in a stunnel sidecar (`deploy/tls`) in front of a loopback order port; the engine links no TLS library. Native TLS would put OpenSSL's code and its CVE cadence inside the matching process for one port a sidecar already covers; the cost is a second process and a measured round-trip increase.
 2. The order port's default bind is `127.0.0.1` (it was `0.0.0.0`), the library's `TcpGateway` default too, and an address off loopback refuses to boot unless `--gateway-allow-plaintext`. The rule holds with `--no-participant-auth`, since orders still cross.
 3. The opt-out is a flag or `OB_GATEWAY_ALLOW_PLAINTEXT=1`, with no config key, like every other waiver: a config file travels into tickets, and a waiver should show on the command line.
-4. The admin port is not refused off loopback: it already binds loopback by default, and the Docker image widens it for probes. Its bearer token still crosses the network in plaintext wherever it is widened (§10).
+4. The admin port is not refused off loopback: it already binds loopback by default, and the Docker image widens it for probes. Its bearer token crosses the network in plaintext wherever it is widened without TLS in front; compose no longer widens it (lane edge).
 5. The SoupBinTCP retransmission and snapshot ports are not refused off loopback: they serve public market data and check no password. The UDP feed and re-request server are not encrypted, by choice: what they carry is what every subscriber of a multicast feed receives.
 6. Client certificates are off by default and a two-line switch; a certificate is not tied to a participant credential (the `user:secret` login still decides who a session may act for), and no revocation list is configured.
 7. In compose the sidecar shares the engine container's network namespace, so the engine stays on loopback even there; the cost is that an engine container restarted outside compose needs the sidecar restarted.
@@ -339,6 +340,10 @@ Each lane of this round chose a rule where the review did not settle one. They a
 **Lane edge**
 1. The heartbeat's Ack keeps its place in request order, behind answers still waiting, rather than going out at once: it then says the requests before it are dealt with. The cost is that it is not a pure network ping: a journal sync that hangs delays it.
 2. With participant auth on, nothing a connection sends before its login refreshes its idle clock, orders included (any byte did). It has 60 s from its accept to log in, a login frame sent byte by byte included.
+3. Compose serves the admin port as TLS on 8443 through the existing sidecar and publishes it on the host's 127.0.0.1; `OB_ADMIN_PUBLISH` opens it to a monitoring host. Publishing plain 8080 on 127.0.0.1 would have been one word, but other containers on the network would still reach it, and the first operator to scrape it from another host would have put the token back on the wire. The cost: monitoring that used `http://HOST:8080` must change, and the admin port needs the sidecar up.
+4. The admin service is in its own `deploy/tls/stunnel-admin.conf`, appended in the image, so a host that runs `stunnel.conf` by hand does not start exposing its admin port.
+5. The sidecar's user is a fixed uid, 10001, with no setting to change it: the operator gives it `server.key`. An upgrade that skips that leaves the sidecar restarting and order entry down, not open.
+6. A new order refused under a live order's id no longer resets what the port remembers of the live one, and that memory is per symbol. A terminal report lost to a full queue leaves its entry until a restart, bounded by `gatewayReportsDropped`.
 
 ---
 
@@ -387,18 +392,18 @@ Open on this commit.
 - A halted feed (sequence file not writable) is not covered by a binary-level test: its `[ITCH] HALTED` line and `itchHalted` gauge are read from code.
 
 **Transport security (lane tls)**
-- The admin port's bearer token is plain HTTP. It binds loopback by default, but the Docker image sets `OB_ADMIN_BIND=0.0.0.0` and compose publishes 8080, so in the shipped compose the token crosses the network unencrypted. Nothing in the repo puts TLS in front of it.
+- The engine's admin port is plain HTTP. Compose puts TLS in front of it; the Docker image run by itself still sets `OB_ADMIN_BIND=0.0.0.0`, so publishing its 8080 sends the bearer token unencrypted.
 - Between the sidecar and the engine the order flow is plaintext on the host's loopback: anyone who can read the host's loopback traffic (root, or a process in the container's namespace) can read logins and orders.
 - The SoupBinTCP ports take a binding off loopback without an opt-out (public data, no password checked); a client that fills the login's password field anyway sends it in the clear.
 - With mTLS on, no certificate revocation is configured, and a certificate is not bound to the participant it belongs to.
-- The sidecar runs as root in its container; the key is readable by it, not by a dedicated user.
-- `GatewayTlsSidecarTest` runs only where stunnel is installed: CI's io_uring lane, not macOS or the sanitizer lanes. Compose's sidecar is not run in CI.
+- The engine runs as root in its container (the sidecar does not).
+- `GatewayTlsSidecarTest` runs only where stunnel is installed: CI's io_uring lane, not macOS or the sanitizer lanes. CI's compose job runs the sidecar's image, without mTLS.
 - TLS 1.0 and 1.1 are refused by the config's `sslVersionMin` and also by Ubuntu 24.04's OpenSSL defaults, so the test of that half would pass without the config line; the cipher half is the config's alone.
 
 **Configuration and deployment**
 - Per-instrument tick and lot sizes are not supported (fixed 0.0001 tick).
 - `config/engine.conf.example` still carries keys nothing reads, labelled as such.
-- No CI step runs `docker compose`; the feed was not checked end to end through compose.
+- CI's compose job does not check the market-data subscriber or the ITCH feed through compose.
 
 **Performance and measurement**
 - One benchmark run, on a shared hosted VM (§5): no bare-metal run, and no before-and-after on one machine for this round's changes.

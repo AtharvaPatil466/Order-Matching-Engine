@@ -216,7 +216,8 @@ The GitHub Actions workflow runs release tests and sanitizer tests on every push
 When `OB_ADMIN_TOKEN` (or `--admin-token`) is set, every endpoint except the
 k8s probes (`/health`, `/readyz`) requires `Authorization: Bearer <token>`
 (constant-time compare, 401 otherwise). <!-- claim:admin-auth --> The production compose fails closed
-if the token is unset.
+if the token is unset, and serves the port only as TLS, on the host's 127.0.0.1:8443
+(`docs/Runbook.md` §11, "Docker").
 
 The port listens on `127.0.0.1` unless `--admin-bind` / `OB_ADMIN_BIND` widens
 it. The Docker image sets `OB_ADMIN_BIND=0.0.0.0`, because a published port or
@@ -441,7 +442,7 @@ The market-data codecs (ITCH, SoupBinTCP, MoldUDP64, retransmission) exist as li
 | Auction uncross price discovery | ✅ Auction state machines implemented (PreOpen, AuctionOpen, AuctionClose, Halted, VolatilityAuction) and cross verified <!-- claim:auction-uncross --> | Volume-maximization algorithm: max-qty uncross implemented |
 | TSan coverage | CI runs the project tests under TSan (`scripts/tsan_soak.sh` loops them) | — |
 | Engine soak | `scripts/soak_test.sh short\|long` runs the real `OrderEngine` under order flow with kill -9 restarts and judges footprint, latency drift, loss counters, report streams and the book across restarts (Runbook §12). The short mode and a one-hour run have run in a Linux container; no 24h+ run yet | Clock time |
-| TLS on the admin port | Bearer token on every endpoint but `/health` and `/readyz`; plain HTTP, loopback by default | Design decision: reverse proxy vs mTLS |
+| TLS on the admin port | Bearer token on every endpoint but `/health` and `/readyz`; the engine speaks plain HTTP, loopback by default, and compose puts the stunnel sidecar in front of it (8443) | As the order port: native TLS would link OpenSSL into the engine |
 | TLS inside the engine | The order port is loopback-only with TLS in the shipped stunnel sidecar (`deploy/tls`); plaintext off loopback needs `--gateway-allow-plaintext`; ITCH over UDP is public data and stays unencrypted | Design decision: native TLS would link OpenSSL into the engine |
 | Regulatory submission (CAT / MiFID RTS 22) | Event pipeline + journal in place | Broker-dealer / venue registration |
 | Clearing integration (DTCC / OCC / CME) | Trade event surface in place | Clearing membership |

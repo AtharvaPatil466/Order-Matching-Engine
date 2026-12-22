@@ -438,7 +438,8 @@ The market-data codecs (ITCH, SoupBinTCP, MoldUDP64, retransmission) exist as li
 | Solarflare/Onload | Architecture ready | Solarflare hardware |
 | Wire-to-wire latency measurement | E2E bench exists | Multi-host test rig |
 | Auction uncross price discovery | ✅ Auction state machines implemented (PreOpen, AuctionOpen, AuctionClose, Halted, VolatilityAuction) and cross verified <!-- claim:auction-uncross --> | Volume-maximization algorithm: max-qty uncross implemented |
-| TSan coverage | CI runs the project tests under TSan. 24h+ soak still pending | Clock time |
+| TSan coverage | CI runs the project tests under TSan (`scripts/tsan_soak.sh` loops them) | — |
+| Engine soak | `scripts/soak_test.sh short\|long` runs the real `OrderEngine` under order flow with kill -9 restarts and judges footprint, latency drift, loss counters, report streams and the book across restarts (Runbook §12). The short mode and a one-hour run have run in a Linux container; no 24h+ run yet | Clock time |
 | TLS on the admin port | Bearer token on every endpoint but `/health` and `/readyz`; plain HTTP, loopback by default | Design decision: reverse proxy vs mTLS |
 | TLS inside the engine | The order port is loopback-only with TLS in the shipped stunnel sidecar (`deploy/tls`); plaintext off loopback needs `--gateway-allow-plaintext`; ITCH over UDP is public data and stays unencrypted | Design decision: native TLS would link OpenSSL into the engine |
 | Regulatory submission (CAT / MiFID RTS 22) | Event pipeline + journal in place | Broker-dealer / venue registration |

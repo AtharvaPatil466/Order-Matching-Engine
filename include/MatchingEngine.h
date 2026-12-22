@@ -502,6 +502,10 @@ public:
         checkpointThresholdEntries_ = entries;
         checkpointThresholdBytes_ = bytes;
     }
+    // The same, for a file that must stay below `bytes`; never raises it.
+    void limitCheckpointBytes(size_t bytes) {
+        checkpointThresholdBytes_ = std::min(checkpointThresholdBytes_, bytes);
+    }
 
     // Put what the journal has batched on disk now (roadmap 1.4-D3). The
     // thread that submits to a SYNC engine calls this before it idles, as

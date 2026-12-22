@@ -48,7 +48,7 @@ public:
     // After the journal has its term and before the order port opens, so a
     // standby that is waiting misses no more than it must.
     bool startShipping(MatchingEngine& engine, std::string& err) {
-        if (!settings_.ships()) return true;
+        if (!settings_.ships() || shipper_) return true;
         ReplicationShipperOptions options;
         options.bindAddress = settings_.listenIp;
         options.port = settings_.listenPort;

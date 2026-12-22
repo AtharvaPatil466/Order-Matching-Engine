@@ -431,7 +431,7 @@ The CTest suite[^1] (`ctest -N` lists every target), by category:
 
 ## 🔮 Remaining Work
 
-The market-data codecs (ITCH, SoupBinTCP, MoldUDP64, retransmission) exist as library code with tests, but `OrderEngine` serves none of them. The honest list of what's still NOT done:
+What is not done:
 
 | Item | Status | Blocker |
 |------|--------|---------|
@@ -446,6 +446,10 @@ The market-data codecs (ITCH, SoupBinTCP, MoldUDP64, retransmission) exist as li
 | TLS inside the engine | The order port is loopback-only with TLS in the shipped stunnel sidecar (`deploy/tls`); plaintext off loopback needs `--gateway-allow-plaintext`; ITCH over UDP is public data and stays unencrypted | Design decision: native TLS would link OpenSSL into the engine |
 | Regulatory submission (CAT / MiFID RTS 22) | Event pipeline + journal in place | Broker-dealer / venue registration |
 | Clearing integration (DTCC / OCC / CME) | Trade event surface in place | Clearing membership |
+
+## License
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](./LICENSE).
 
 ---
 *Developed for professional quantitative trading systems.*

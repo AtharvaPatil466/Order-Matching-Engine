@@ -100,14 +100,14 @@ void termAndIndexAreCovered() {
     const auto good = bytesOf(path);
     for (size_t at = 48 + offsetof(JournalEntry, term); at < 48 + offsetof(JournalEntry, checksum); ++at) {
         auto bad = good;
-        bad[at] = static_cast<char>(bad[at] ^ 1);
+        bad.at(at) = static_cast<char>(bad.at(at) ^ 1);
         writeBytes(path, bad);
         assert(Journal(path).recoveryFailed());
     }
     // And every byte of the header: it says where the log continues from.
     for (size_t at = 0; at < 44; ++at) {
         auto bad = good;
-        bad[at] = static_cast<char>(bad[at] ^ 0x40);
+        bad.at(at) = static_cast<char>(bad.at(at) ^ 0x40);
         writeBytes(path, bad);
         Journal j(path);
         assert(j.recoveryFailed() && j.readAll(true, true).empty());

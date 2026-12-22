@@ -1,10 +1,17 @@
-# The TLS sidecar for OrderEngine's order port: stunnel with stunnel.conf.
-# docker-compose.yml runs it in the engine's network namespace, so it reaches
-# the engine's 127.0.0.1:9001. Mount the certificate directory at
+# The TLS sidecar for OrderEngine: stunnel with stunnel.conf (the order port,
+# 9443) and stunnel-admin.conf (the admin port, 8443). docker-compose.yml runs
+# it in the engine's network namespace, so it reaches the engine's
+# 127.0.0.1:9001 and :8080. Mount the certificate directory at
 # /etc/stunnel/certs (server.crt, server.key; client-ca.crt for mTLS).
+#
+# It runs as uid 10001, not root, so that uid must be able to read server.key
+# (docs/Runbook.md section 8, "Who owns the key").
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends stunnel4 openssl \
     && rm -rf /var/lib/apt/lists/*
-COPY stunnel.conf /etc/stunnel/stunnel.conf
-EXPOSE 9443
+COPY stunnel.conf stunnel-admin.conf /etc/stunnel/
+RUN cat /etc/stunnel/stunnel-admin.conf >> /etc/stunnel/stunnel.conf \
+    && useradd --system --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin obtls
+USER obtls
+EXPOSE 9443 8443
 ENTRYPOINT ["stunnel4", "/etc/stunnel/stunnel.conf"]

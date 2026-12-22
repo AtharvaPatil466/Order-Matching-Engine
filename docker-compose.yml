@@ -7,11 +7,13 @@ services:
     container_name: orderengine-primary
     command: ["--threads", "4", "--port", "8080", "--symbols", "4"]
     ports:
-      - "8080:8080"    # Admin HTTP
-      # Order entry, over TLS. The engine's own order port is 127.0.0.1:9001
-      # in this network namespace, in plaintext, and is not published:
-      # tls-sidecar shares the namespace and terminates TLS on 9443.
-      - "9443:9443"
+      # Both ports are TLS. The engine's own are plaintext, bound to 127.0.0.1
+      # in this network namespace (order entry 9001, admin 8080) and not
+      # published: tls-sidecar shares the namespace and terminates TLS.
+      - "9443:9443"    # Order entry
+      # Admin: this host only. OB_ADMIN_PUBLISH=0.0.0.0 (or one address) opens
+      # it to a monitoring host; the bearer token is then what guards it.
+      - "${OB_ADMIN_PUBLISH:-127.0.0.1}:8443:8443"
     # The market-data ring is shared memory; md-subscriber joins this namespace.
     ipc: shareable
     volumes:
@@ -23,6 +25,10 @@ services:
       # Fail-closed, like the admin token: no credentials file, no engine.
       - ${OB_PARTICIPANT_CREDENTIALS_FILE:?set OB_PARTICIPANT_CREDENTIALS_FILE — a file of user:secret:id[,id...] lines}:/app/config/participants.cred:ro
     environment:
+      # The image binds the admin port to 0.0.0.0 for a published port or a
+      # probe from outside the container. Here only the sidecar and the health
+      # check below use it, and both are inside.
+      - OB_ADMIN_BIND=127.0.0.1
       - OB_PARTICIPANT_CREDENTIALS=/app/config/participants.cred
       - OB_JOURNAL_PATH=/app/journal/primary.wal
       # A single node that recovers from its journal. There is no replication
@@ -38,17 +44,18 @@ services:
       retries: 3
     restart: unless-stopped
 
-  # ── TLS for order entry (deploy/tls) ──
-  # stunnel in the engine's network namespace: TLS on 9443 (published above),
-  # forwarded to the engine's 127.0.0.1:9001. docs/Runbook.md §8 "TLS on the
-  # order port": certificates, rotation (SIGHUP), client certificates, checks.
+  # ── TLS for order entry and admin (deploy/tls) ──
+  # stunnel in the engine's network namespace, as uid 10001: TLS on 9443 and
+  # 8443 (published above), forwarded to the engine's 127.0.0.1:9001 and :8080.
+  # docs/Runbook.md §8 "TLS on the order port": certificates, who owns the key,
+  # rotation (SIGHUP), client certificates, checks.
   tls-sidecar:
     build: deploy/tls
     container_name: orderengine-tls
     network_mode: "service:engine-primary"
     volumes:
       # Fail-closed: no certificate directory, no sidecar. It holds server.crt
-      # and server.key (and client-ca.crt with mTLS on).
+      # and server.key (and client-ca.crt with mTLS on), readable by uid 10001.
       - ${OB_TLS_CERT_DIR:?set OB_TLS_CERT_DIR — a directory holding server.crt and server.key}:/etc/stunnel/certs:ro
     depends_on:
       engine-primary:

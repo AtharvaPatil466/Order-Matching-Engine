@@ -77,4 +77,4 @@ README latency tables should be updated only from saved artifacts, preferably us
 
 ## Architectural Gaps Worth Documenting
 
-- **No high availability.** A single node recovers by replaying its journal; a host loss is an outage. Replication was removed rather than finished (roadmap 1.1); its replacement is designed in [HighAvailability.md](HighAvailability.md), with a model-checked protocol and a phased plan, and not implemented.
+- **No high availability without loss.** A node recovers by replaying its journal. A warm standby can be promoted by an operator (Runbook §10), but it follows asynchronously, so a host loss can lose the last acknowledged orders, and only the operator keeps the old primary from trading on. The quorum protocol that closes both is designed in [HighAvailability.md](HighAvailability.md), with a model-checked protocol and a phased plan, and not implemented.

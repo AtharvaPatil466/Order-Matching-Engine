@@ -3097,7 +3097,12 @@ size_t MatchingEngine::replayJournal(bool finish) {
     const uint64_t last = journal_->lastIndex();
     replayBase_ = static_cast<int64_t>(last) - static_cast<int64_t>(entries.size());
     if (replayListener_) {
-        const bool image = std::any_of(entries.begin(), entries.end(), [](const JournalEntry& e) {
+        // A checkpoint's own records have no index. A v3 file keeps none, so
+        // there it is guessed from what only a checkpoint writes, and a kill
+        // switch record, which looks like a book's counters, passes for one.
+        const bool indexed = journal_->formatVersion() == JOURNAL_FORMAT_CURRENT;
+        const bool image = std::any_of(entries.begin(), entries.end(), [&](const JournalEntry& e) {
+            if (indexed) return e.logIndex == 0;
             return e.entryType == JournalEntry::Type::Snapshot ||
                    e.entryType == JournalEntry::Type::Position ||
                    (e.entryType == JournalEntry::Type::Counters &&

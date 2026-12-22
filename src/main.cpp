@@ -14,6 +14,7 @@
 #include "ReplicationNode.h"
 #include "ReportRebuild.h"
 #include "SessionScheduler.h"
+#include "Standby.h"
 #include "TcpGateway.h"
 
 #include <atomic>
@@ -424,14 +425,11 @@ int main(int argc, char* argv[]) {
             for (const auto& e : vr.errors) std::cerr << "  - " << e << "\n";
             return 1;
         }
-        // PLACEHOLDER for lane standby's boot path, which replaces it at the
-        // merge: without that, this node would open its order port as a second
-        // primary.
-        if (replicationSettings.isStandby()) {
-            std::cerr << "[Replication] FATAL: --standby-of: this build cannot run as a standby\n";
-            return 1;
-        }
     }
+    // Follows a primary: recovers like one, then takes its journal and opens no
+    // feed, worker, timer, scheduler or order port until it is promoted
+    // (Standby.h, docs/HighAvailability.md §5.3).
+    const bool isStandby = replicationSettings.isStandby();
     ParticipantAuth participantAuth;
     if (!loadParticipantAuth(setting("--participant-credentials", "participant_credentials", ""),
                              flagOrEnvBool(argc, argv, "--no-participant-auth",
@@ -527,7 +525,7 @@ int main(int argc, char* argv[]) {
     // the last run released or journaled and did not store is made again, with
     // its number, before the order port opens (ReportRebuild.h).
     auto store = std::make_unique<ReportStore>();
-    ReportRebuild rebuild(*store);
+    ReportRebuild rebuild(*store, /*following=*/isStandby);
     if (!reportStore.empty()) {
         std::string err;
         if (!store->open(reportStore, err)) {
@@ -536,9 +534,10 @@ int main(int argc, char* argv[]) {
         }
         engine.setReplayListener(&rebuild);
     }
-    if (const int rc = bootJournal(engine, argc, argv, syncPolicy); rc != 0) return rc;
-    engine.setReplayListener(nullptr);
-    if (std::string err; !reportStore.empty() && !rebuild.finish(err)) {
+    if (const int rc = bootJournal(engine, argc, argv, syncPolicy, /*follow=*/isStandby); rc != 0)
+        return rc;
+    if (!isStandby) engine.setReplayListener(nullptr);
+    if (std::string err; !isStandby && !reportStore.empty() && !rebuild.finish(err)) {
         std::cerr << "[Gateway] FATAL: " << err << " — refusing to start.\n";
         return 1;
     }
@@ -552,6 +551,8 @@ int main(int argc, char* argv[]) {
 
     const std::string maxSizeStr = flagOrEnv(argc, argv, "--journal-max-mb", "OB_JOURNAL_MAX_SIZE_MB");
     const size_t journalMaxMb = maxSizeStr.empty() ? 0 : std::stoul(maxSizeStr);
+    // A standby checkpoints between two batches, not from the loop below.
+    if (isStandby && journalMaxMb > 0) engine.limitCheckpointBytes(journalMaxMb * 1024 * 1024);
 
     // ── Alerting (config-driven) ──────────────────────────────────────
     //
@@ -645,140 +646,180 @@ int main(int argc, char* argv[]) {
     replication.configure(replicationSettings,
                           matchingSettings(cfg, numSymbols, sessionSpec, participantAuth), engine);
 
-    // After replay, so replayed orders are not republished, and before the workers
-    // start, because they read the listener slot unlocked.
-    const bool shmFeed = mdPub.start();
-    if (shmFeed) {
-        std::cout << "[MarketData] Publishing to shared memory /orderbook_md\n";
-    } else {
-        std::cerr << "[MarketData] WARNING: could not open /orderbook_md; no feed\n";
-    }
-
-    // ITCH: the replayed books go out as the start of day, cut here while no
-    // worker runs, so every later event follows them. From now on every feed
-    // call is on the gateway's event thread (pumpReports, TcpGateway.cpp);
-    // main hands the publisher over before that thread starts.
-    if (itch.enabled) {
-        // Named, so a field added to the config can never take another's value.
-        itchFeed = std::make_unique<ItchVenueFeed>(ItchVenueFeedConfig{
-            .session = itch.session,
-            .destIp = itch.destIp,
-            .destPort = itch.destPort,
-            .ttl = itch.ttl,
-            .seqFile = itch.seqFile,
-            .seqReserveBlock = 65536,
-            .retransmitCapacity = size_t{1} << 16,
-            .retransmit = itch.retransmitPort != 0,
-            .retransmitBind = itch.retransmitBind,
-            .retransmitPort = itch.retransmitPort,
-            .retransmitStoreFile = itch.storeFile,
-            .snapshot = itch.snapshotPort != 0,
-            .snapshotBind = itch.snapshotBind,
-            .snapshotPort = itch.snapshotPort,
-            .moldRequest = itch.requestPort != 0,
-            .moldRequestBind = itch.requestBind,
-            .moldRequestPort = itch.requestPort,
-            .heartbeatIntervalNs = uint64_t{itch.heartbeatMs} * 1'000'000});
-        std::string err;
-        std::vector<BookSnapshotEvent> startOfDay;
-        try {
-            for (size_t s = 0; s < numSymbols; ++s) {
-                OrderBook& book = *engine.getOrderBook(static_cast<SymbolId>(s));
-                itchFeed->addBook(book);
-                startOfDay.push_back(book.displayedSnapshot());
-            }
-        } catch (const std::exception& e) {
-            err = e.what();
-        }
-        if (!err.empty() || !itchFeed->start(err) || !itchFeed->publishStartOfDay(startOfDay, err)) {
-            std::cerr << "[ITCH] FATAL: " << err << " — refusing to start.\n";
-            return 1;
-        }
-        std::cout << "[ITCH] Publishing ITCH 5.0 over MoldUDP64 to " << itch.destIp << ":"
-                  << itch.destPort << ", session " << itch.session << ", start of day sent ("
-                  << itchFeed->messagesSent() << " messages, next sequence "
-                  << itchFeed->nextSequence() << ")";
-        if (itchFeed->retransmitPort() != 0)
-            std::cout << "; retransmission on " << itch.retransmitBind << ":"
-                      << itchFeed->retransmitPort();
-        if (const MoldRequestServer* r = itchFeed->moldRequestServer())
-            std::cout << "; UDP re-request on " << itch.requestBind << ":" << r->boundPort();
-        if (itchFeed->snapshotPort() != 0)
-            std::cout << "; snapshots on " << itch.snapshotBind << ":" << itchFeed->snapshotPort();
-        std::cout << "; "
-                  << (itch.storeFile.empty() ? "re-requests served from memory only"
-                                             : "re-requests served from the store " + itch.storeFile)
-                  << "; "
-                  << (itch.heartbeatMs == 0 ? std::string("no heartbeats")
-                                            : "heartbeat every " + std::to_string(itch.heartbeatMs) +
-                                                  " ms idle")
-                  << "\n";
-        itchFeed->releasePublishThread();
-    }
-    for (size_t s = 0; s < numSymbols; ++s) {
-        if (shmFeed) {
-            mdListeners.push_back(mdPub.createListener(static_cast<SymbolId>(s)));
-            bookFeeds[s].add(mdListeners.back().get());
-        }
-        if (itchFeed) bookFeeds[s].add(&itchFeed->listener(static_cast<SymbolId>(s)));
-        if (shmFeed || itchFeed)
-            engine.getOrderBook(static_cast<SymbolId>(s))->setEventListener(&bookFeeds[s]);
-    }
-
-    // Execution reports, and the market-data feed behind them, go out only
-    // once the journal holds what produced them. Installed on the books and
-    // the workers, so before they start.
+    // ── What a primary runs and a standby does not ────────────────────
+    // A primary opens these here, in this order. A standby opens them at its
+    // promotion, on the admin server's thread, with the replay behind it. Each
+    // is opened once, so a promotion asked for again after one of them failed
+    // goes on from there; `err` and `part` say which that was.
     TcpGateway gateway(engine);
-    gateway.enableExecutionReports();
-    if (!reportStore.empty()) {
-        std::string err;
-        if (!gateway.adoptReportStore(std::move(store), err)) {
-            std::cerr << "[Gateway] FATAL: " << err << " — refusing to start.\n";
-            return 1;
-        }
-        std::cout << "[Gateway] Report store " << reportStore << ": " << gateway.reportsStored()
-                  << " reports held";
-        if (rebuild.added() != 0)
-            std::cout << ", " << rebuild.added() << " of them made again from the journal";
-        std::cout << "; a session resumes from it"
-                  << (participantAuth.enabled()
-                          ? ""
-                          : " (not with --no-participant-auth: resume needs credentials)")
-                  << "\n";
-    }
-    // The ITCH feed fills datagrams; each pass of the event loop sends what it
-    // holds (ItchVenueFeed::tick), so no message waits longer than one pass.
-    if (ItchVenueFeed* f = itchFeed.get()) gateway.setTickHandler([f] { f->tick(); });
-
-    std::cout << "[Engine] Starting async mode with " << numThreads << " worker threads...\n";
-    engine.setWorkerCores(workerCores);
-    engine.startAsync(numThreads, 8192);
-    // GTD/DAY expiry. Nothing started this, so GTD orders rested and traded
-    // forever. Safe in async mode: each sweep is posted to every worker as an
-    // in-band control message, never run against a book from this thread.
-    engine.startExpiryTimer();
-
     std::unique_ptr<SessionScheduler> scheduler;
-    if (sessionSchedule) {
-        std::vector<SymbolId> universe;
-        for (size_t s = 0; s < numSymbols; ++s) universe.push_back(static_cast<SymbolId>(s));
-        scheduler = std::make_unique<SessionScheduler>(engine, std::move(universe),
-                                                       *sessionSchedule);
-        scheduler->start();
-        std::cout << "[Session] Scheduler on: " << sessionSpec
-                  << " UTC, Monday to Friday (pre-open, open, closing auction, close)\n";
-    }
+    bool shmFeed = false, feedsOpen = false, reportsOpen = false, workersOn = false;
+    const char* part = "";
+    // Set last: the main loop looks at the feed and the shipper only after it.
+    std::atomic<bool> serving{false};
 
-    if (std::string err; !replication.startShipping(engine, err)) {
-        std::cerr << "[Replication] FATAL: " << err << " — refusing to start.\n";
+    const auto openFeeds = [&](std::string& err) {
+        // After replay, so replayed orders are not republished, and before the workers
+        // start, because they read the listener slot unlocked.
+        if (shmFeed = mdPub.start(); shmFeed) {
+            std::cout << "[MarketData] Publishing to shared memory /orderbook_md\n";
+        } else {
+            std::cerr << "[MarketData] WARNING: could not open /orderbook_md; no feed\n";
+        }
+
+        // ITCH: the replayed books go out as the start of day, cut here while no
+        // worker runs, so every later event follows them. From now on every feed
+        // call is on the gateway's event thread (pumpReports, TcpGateway.cpp);
+        // main hands the publisher over before that thread starts.
+        if (itch.enabled) {
+            // Named, so a field added to the config can never take another's value.
+            itchFeed = std::make_unique<ItchVenueFeed>(ItchVenueFeedConfig{
+                .session = itch.session,
+                .destIp = itch.destIp,
+                .destPort = itch.destPort,
+                .ttl = itch.ttl,
+                .seqFile = itch.seqFile,
+                .seqReserveBlock = 65536,
+                .retransmitCapacity = size_t{1} << 16,
+                .retransmit = itch.retransmitPort != 0,
+                .retransmitBind = itch.retransmitBind,
+                .retransmitPort = itch.retransmitPort,
+                .retransmitStoreFile = itch.storeFile,
+                .snapshot = itch.snapshotPort != 0,
+                .snapshotBind = itch.snapshotBind,
+                .snapshotPort = itch.snapshotPort,
+                .moldRequest = itch.requestPort != 0,
+                .moldRequestBind = itch.requestBind,
+                .moldRequestPort = itch.requestPort,
+                .heartbeatIntervalNs = uint64_t{itch.heartbeatMs} * 1'000'000});
+            std::vector<BookSnapshotEvent> startOfDay;
+            try {
+                for (size_t s = 0; s < numSymbols; ++s) {
+                    OrderBook& book = *engine.getOrderBook(static_cast<SymbolId>(s));
+                    itchFeed->addBook(book);
+                    startOfDay.push_back(book.displayedSnapshot());
+                }
+            } catch (const std::exception& e) {
+                err = e.what();
+            }
+            if (!err.empty() || !itchFeed->start(err) || !itchFeed->publishStartOfDay(startOfDay, err)) {
+                part = "ITCH";
+                itchFeed.reset();
+                mdPub.stop();   // both again at the next call
+                return false;
+            }
+            std::cout << "[ITCH] Publishing ITCH 5.0 over MoldUDP64 to " << itch.destIp << ":"
+                      << itch.destPort << ", session " << itch.session << ", start of day sent ("
+                      << itchFeed->messagesSent() << " messages, next sequence "
+                      << itchFeed->nextSequence() << ")";
+            if (itchFeed->retransmitPort() != 0)
+                std::cout << "; retransmission on " << itch.retransmitBind << ":"
+                          << itchFeed->retransmitPort();
+            if (const MoldRequestServer* r = itchFeed->moldRequestServer())
+                std::cout << "; UDP re-request on " << itch.requestBind << ":" << r->boundPort();
+            if (itchFeed->snapshotPort() != 0)
+                std::cout << "; snapshots on " << itch.snapshotBind << ":" << itchFeed->snapshotPort();
+            std::cout << "; "
+                      << (itch.storeFile.empty() ? "re-requests served from memory only"
+                                                 : "re-requests served from the store " + itch.storeFile)
+                      << "; "
+                      << (itch.heartbeatMs == 0 ? std::string("no heartbeats")
+                                                : "heartbeat every " + std::to_string(itch.heartbeatMs) +
+                                                      " ms idle")
+                      << "\n";
+            itchFeed->releasePublishThread();
+        }
+        for (size_t s = 0; s < numSymbols; ++s) {
+            if (shmFeed) {
+                mdListeners.push_back(mdPub.createListener(static_cast<SymbolId>(s)));
+                bookFeeds[s].add(mdListeners.back().get());
+            }
+            if (itchFeed) bookFeeds[s].add(&itchFeed->listener(static_cast<SymbolId>(s)));
+            if (shmFeed || itchFeed)
+                engine.getOrderBook(static_cast<SymbolId>(s))->setEventListener(&bookFeeds[s]);
+        }
+        return true;
+    };
+    const auto openReports = [&](std::string& err) {
+        // Execution reports, and the market-data feed behind them, go out only
+        // once the journal holds what produced them. Installed on the books and
+        // the workers, so before they start.
+        gateway.enableExecutionReports();
+        if (!reportStore.empty()) {
+            if (!store || !gateway.adoptReportStore(std::move(store), err)) {
+                part = "Gateway";
+                if (err.empty()) err = "the report store was refused; restart this node";
+                return false;
+            }
+            std::cout << "[Gateway] Report store " << reportStore << ": " << gateway.reportsStored()
+                      << " reports held";
+            if (rebuild.added() != 0)
+                std::cout << ", " << rebuild.added() << " of them made again from the journal";
+            std::cout << "; a session resumes from it"
+                      << (participantAuth.enabled()
+                              ? ""
+                              : " (not with --no-participant-auth: resume needs credentials)")
+                      << "\n";
+        }
+        // The ITCH feed fills datagrams; each pass of the event loop sends what it
+        // holds (ItchVenueFeed::tick), so no message waits longer than one pass.
+        if (ItchVenueFeed* f = itchFeed.get()) gateway.setTickHandler([f] { f->tick(); });
+        return true;
+    };
+    const auto startWorkers = [&] {
+        std::cout << "[Engine] Starting async mode with " << numThreads << " worker threads...\n";
+        engine.setWorkerCores(workerCores);
+        engine.startAsync(numThreads, 8192);
+        // GTD/DAY expiry. Nothing started this, so GTD orders rested and traded
+        // forever. Safe in async mode: each sweep is posted to every worker as an
+        // in-band control message, never run against a book from this thread.
+        engine.startExpiryTimer();
+
+        if (sessionSchedule) {
+            std::vector<SymbolId> universe;
+            for (size_t s = 0; s < numSymbols; ++s) universe.push_back(static_cast<SymbolId>(s));
+            scheduler = std::make_unique<SessionScheduler>(engine, std::move(universe),
+                                                           *sessionSchedule);
+            scheduler->start();
+            std::cout << "[Session] Scheduler on: " << sessionSpec
+                      << " UTC, Monday to Friday (pre-open, open, closing auction, close)\n";
+        }
+    };
+    const auto startTrading = [&](std::string& err) {
+        if (!feedsOpen && !(feedsOpen = openFeeds(err))) return false;
+        if (!reportsOpen && !(reportsOpen = openReports(err))) return false;
+        if (!workersOn) startWorkers();
+        workersOn = true;
+        part = "Replication";
+        return replication.startShipping(engine, err);
+    };
+    if (std::string err; !isStandby && !startTrading(err)) {
+        std::cerr << "[" << part << "] FATAL: " << err << " — refusing to start.\n";
         return 1;
     }
 
+    // Declared before the admin server, which promotes, and in this order: the
+    // receiver hands records to the standby.
+    std::optional<Standby> standby;
+    std::optional<ReplicationReceiver> receiver;
+
     // ── Admin HTTP server ────────────────────────────────────────────
     AdminServer admin(engine, adminPort);
-    if (replication.shipper())
-        admin.setReplication(replication.primaryControl(
-            flagOrEnv(argc, argv, "--journal", "OB_JOURNAL_PATH") + ".promotions"));
+    const std::string promotionLog =
+        flagOrEnv(argc, argv, "--journal", "OB_JOURNAL_PATH") + ".promotions";
+    if (isStandby)
+        admin.setReplication({[&] { return replication.identity(); },
+                              [&] {   // this thread promotes, so it sees the shipper whole
+                                  return standby->promoted() && replication.shipper()
+                                             ? replication.shipper()->status()
+                                             : standby->status();
+                              },
+                              [&](uint64_t& term, std::string& err) {
+                                  return standby->promote(term, err);
+                              },
+                              promotionLog});
+    else if (replication.shipper())
+        admin.setReplication(replication.primaryControl(promotionLog));
     // What the order port lost on the way to the feeds, and the ITCH feed's
     // own state: a halted feed sends nothing until a restart.
     admin.addMetric("gatewayReportsDropped", [&gateway] { return gateway.reportsDropped(); });
@@ -799,23 +840,32 @@ int main(int argc, char* argv[]) {
     admin.addMetric("gatewayResumesServed", [&gateway] { return gateway.resumesServed(); });
     admin.addMetric("gatewayReportsReplayed", [&gateway] { return gateway.reportsReplayed(); });
     admin.addMetric("gatewayDropCopySessions", [&gateway] { return gateway.dropCopySessions(); });
-    if (ItchVenueFeed* f = itchFeed.get()) {
-        admin.addMetric("itchMessagesSent", [f] { return f->messagesSent(); });
-        admin.addMetric("itchDatagramsSent", [f] { return f->datagramsSent(); });
-        admin.addMetric("itchResyncs", [f] { return f->resyncs(); });
-        admin.addMetric("itchSeqPersists", [f] { return f->seqPersists(); });
-        admin.addMetric("itchHalted", [f] { return uint64_t{f->halted()}; });
-        admin.addMetric("itchHeartbeatsSent", [f] { return f->heartbeatsSent(); });
+    if (itch.enabled) {   // 0 on a standby, whose feed opens at its promotion
+        const auto feedMetric = [&](const char* name, uint64_t (*read)(ItchVenueFeed&)) {
+            admin.addMetric(name, [&itchFeed, read] { return itchFeed ? read(*itchFeed) : 0; });
+        };
+        using Feed = ItchVenueFeed&;
+        feedMetric("itchMessagesSent", [](Feed f) -> uint64_t { return f.messagesSent(); });
+        feedMetric("itchDatagramsSent", [](Feed f) -> uint64_t { return f.datagramsSent(); });
+        feedMetric("itchResyncs", [](Feed f) -> uint64_t { return f.resyncs(); });
+        feedMetric("itchSeqPersists", [](Feed f) -> uint64_t { return f.seqPersists(); });
+        feedMetric("itchHalted", [](Feed f) -> uint64_t { return f.halted(); });
+        feedMetric("itchHeartbeatsSent", [](Feed f) -> uint64_t { return f.heartbeatsSent(); });
         if (!itch.storeFile.empty())   // 1: the store stopped appending (disk full); Rule 13.7
-            admin.addMetric("itchStoreFailed", [f] { return uint64_t{f->journal().storeFailed()}; });
+            feedMetric("itchStoreFailed", [](Feed f) -> uint64_t { return f.journal().storeFailed(); });
         if (itch.snapshotPort != 0)
-            admin.addMetric("itchSnapshotsServed", [f] { return f->snapshotsServed(); });
-        if (const MoldRequestServer* r = f->moldRequestServer()) {
-            admin.addMetric("itchRequestsServed", [r] { return r->requestsServed(); });
-            admin.addMetric("itchRequestsIgnored", [r] { return r->requestsIgnored(); });
-            admin.addMetric("itchRequestsThrottled", [r] { return r->requestsThrottled(); });
-            admin.addMetric("itchRequestMessagesResent", [r] { return r->messagesResent(); });
-            admin.addMetric("itchRequestSendFailures", [r] { return r->sendFailures(); });
+            feedMetric("itchSnapshotsServed", [](Feed f) -> uint64_t { return f.snapshotsServed(); });
+        if (itch.requestPort != 0) {
+            feedMetric("itchRequestsServed",
+                       [](Feed f) -> uint64_t { return f.moldRequestServer()->requestsServed(); });
+            feedMetric("itchRequestsIgnored",
+                       [](Feed f) -> uint64_t { return f.moldRequestServer()->requestsIgnored(); });
+            feedMetric("itchRequestsThrottled",
+                       [](Feed f) -> uint64_t { return f.moldRequestServer()->requestsThrottled(); });
+            feedMetric("itchRequestMessagesResent",
+                       [](Feed f) -> uint64_t { return f.moldRequestServer()->messagesResent(); });
+            feedMetric("itchRequestSendFailures",
+                       [](Feed f) -> uint64_t { return f.moldRequestServer()->sendFailures(); });
         }
     }
     // Loopback unless widened. The Docker image sets OB_ADMIN_BIND=0.0.0.0: a
@@ -848,6 +898,69 @@ int main(int argc, char* argv[]) {
                   << "        port unauthenticated on purpose.\n";
         return 1;
     }
+    // ── Order entry ──────────────────────────────────────────────────
+    // After replay, so no order races the book being rebuilt, and before Ready.
+    const auto openOrderPort = [&](std::string& err) {
+        gateway.setBindAddress(gatewayBind);
+        gateway.setParticipantAuth(participantAuth.enabled() ? &participantAuth : nullptr);
+        if (!gateway.start(gatewayPort)) {
+            err = "Failed to start gateway on " + gatewayBind + ":" + std::to_string(gatewayPort);
+            return false;
+        }
+        std::cout << "[Gateway] Order Gateway listening on " << gatewayBind << ":" << gateway.port()
+                  << std::endl;
+
+        // ── Ready ────────────────────────────────────────────────────────
+        // A "warmup" used to run here: 200 Limit orders per symbol — 800 at the
+        // default --symbols 4 — attributed to participants 1 and 2 and submitted
+        // through processOrder before the engine announced itself. They were not a
+        // warmup. They rested in the live book and were served on /book, so a
+        // client's first fill was against a counterparty that had never submitted
+        // anything; they consumed client order ids 1..200*symbols, so a client
+        // numbering from 1 collided with DuplicateOrderId; and they were journaled,
+        // so the WAL opened with fabricated state. The log said "Warming up books",
+        // which reads as page-faulting, and then "System ready".
+        //
+        // Nothing replaces it. If pre-faulting the pools is ever worth doing,
+        // MemoryPool::warmup (include/MemoryPool.h:89) touches the memory without
+        // inventing orders — the book is the wrong place for a page-fault workaround.
+        admin.setReady(true);
+        std::cout << "[Engine] Ready for traffic.\n";
+
+        std::cout << "═══════════════════════════════════════════════════\n";
+        std::cout << "  Order entry:   port " << gateway.port() << "\n";
+        std::cout << "  Admin server:  http://localhost:" << adminPort << "\n";
+        std::cout << "  Endpoints:\n";
+        std::cout << "    GET /metrics              — throughput & queue depth\n";
+        std::cout << "    GET /otr?participantId=X  — order-to-trade ratio\n";
+        std::cout << "    GET /book?symbolId=Y      — L2 order book snapshot\n";
+        std::cout << "═══════════════════════════════════════════════════\n";
+        std::cout << "Press Ctrl-C to shut down.\n\n";
+        serving.store(true, std::memory_order_release);
+        return true;
+    };
+
+    if (isStandby) {
+        standby.emplace(engine, reportStore.empty() ? nullptr : &rebuild);
+        receiver.emplace(*standby, replication.identity(),
+                         ReplicationReceiverOptions{.host = replicationSettings.primaryIp,
+                                                    .port = replicationSettings.primaryPort});
+        std::string err;
+        if (!standby->start({[&] { receiver->stop(); }, [&] { return receiver->status(); },
+                             [&](std::string& why) {
+                                 return startTrading(why) && openOrderPort(why);
+                             }},
+                            err) ||
+            !receiver->start(err)) {
+            std::cerr << "[Standby] FATAL: " << err << " — refusing to start.\n";
+            return 1;
+        }
+        std::cout << "[Standby] Following " << replicationSettings.primaryIp << ":"
+                  << replicationSettings.primaryPort << " in term " << standby->term()
+                  << " from record " << engine.getJournal()->lastIndex()
+                  << ". No order port, timer or session schedule until POST /promote\n"
+                     "          (docs/Runbook.md §10).\n";
+    }
     // A failed bind used to be a line on stderr and nothing more: the engine
     // went on to announce "Ready for traffic" with no admin port, so the k8s
     // liveness probe hit nothing and the pod looked dead for an unrelated
@@ -858,52 +971,20 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // ── Order entry ──────────────────────────────────────────────────
-    // After replay, so no order races the book being rebuilt, and before Ready.
-    gateway.setBindAddress(gatewayBind);
-    gateway.setParticipantAuth(participantAuth.enabled() ? &participantAuth : nullptr);
-    if (!gateway.start(gatewayPort)) {
-        std::cerr << "[Gateway] FATAL: Failed to start gateway on " << gatewayBind << ":"
-                  << gatewayPort << "\n";
+    if (std::string err; !isStandby && !openOrderPort(err)) {
+        std::cerr << "[Gateway] FATAL: " << err << "\n";
         return 1;
     }
-    std::cout << "[Gateway] Order Gateway listening on " << gatewayBind << ":" << gateway.port()
-              << std::endl;
-
-    // ── Ready ────────────────────────────────────────────────────────
-    // A "warmup" used to run here: 200 Limit orders per symbol — 800 at the
-    // default --symbols 4 — attributed to participants 1 and 2 and submitted
-    // through processOrder before the engine announced itself. They were not a
-    // warmup. They rested in the live book and were served on /book, so a
-    // client's first fill was against a counterparty that had never submitted
-    // anything; they consumed client order ids 1..200*symbols, so a client
-    // numbering from 1 collided with DuplicateOrderId; and they were journaled,
-    // so the WAL opened with fabricated state. The log said "Warming up books",
-    // which reads as page-faulting, and then "System ready".
-    //
-    // Nothing replaces it. If pre-faulting the pools is ever worth doing,
-    // MemoryPool::warmup (include/MemoryPool.h:89) touches the memory without
-    // inventing orders — the book is the wrong place for a page-fault workaround.
-    admin.setReady(true);
-    std::cout << "[Engine] Ready for traffic.\n";
-
-    std::cout << "═══════════════════════════════════════════════════\n";
-    std::cout << "  Order entry:   port " << gateway.port() << "\n";
-    std::cout << "  Admin server:  http://localhost:" << adminPort << "\n";
-    std::cout << "  Endpoints:\n";
-    std::cout << "    GET /metrics              — throughput & queue depth\n";
-    std::cout << "    GET /otr?participantId=X  — order-to-trade ratio\n";
-    std::cout << "    GET /book?symbolId=Y      — L2 order book snapshot\n";
-    std::cout << "═══════════════════════════════════════════════════\n";
-    std::cout << "Press Ctrl-C to shut down.\n\n";
 
     // Block until SIGINT/SIGTERM
     bool itchHaltReported = false;
     bool deposedReported = false;
     while (g_running.load(std::memory_order_acquire)) {
+        if (standby) standby->stopLinkIfFaulted();
+        const bool isServing = serving.load(std::memory_order_acquire);
         // A feed whose sequence reservation could not be made durable sends
         // nothing more until a restart. Say so where an operator looks.
-        if (itchFeed && !itchHaltReported && itchFeed->halted()) {
+        if (isServing && itchFeed && !itchHaltReported && itchFeed->halted()) {
             itchHaltReported = true;
             std::cerr << "[ITCH] HALTED: the sequence file " << itch.seqFile
                       << " could not be written. The ITCH feed sends nothing until\n"
@@ -912,7 +993,7 @@ int main(int argc, char* argv[]) {
         }
         // Only the operator can stop it in phase 1; every order it takes from
         // here on is on a book nobody will keep.
-        if (!deposedReported && replication.shipper() &&
+        if (isServing && !deposedReported && replication.shipper() &&
             replication.shipper()->status().higherTermSeen) {
             deposedReported = true;
             std::cerr << "[Replication] DEPOSED: another node was promoted to a higher term. STOP "
@@ -939,14 +1020,14 @@ int main(int argc, char* argv[]) {
                 std::cerr << "[Config] ERROR: " << vr.errors.front() << "; rate limit unchanged\n";
             } else if (!replication.acceptReload(
                            matchingSettings(next, numSymbols, nextSchedule(), participantAuth),
-                           /*isStandby=*/false, err)) {
+                           /*isStandby=*/isStandby && !isServing, err)) {
                 std::cerr << "[Config] ERROR: reload refused, nothing changed: " << err << "\n";
             } else {
                 applyRateLimit(engine, next);
                 std::cout << "[Config] Reload applied\n";
             }
         }
-        if (journalMaxMb > 0) {
+        if (isServing && journalMaxMb > 0) {
             if (auto* j = engine.getJournal()) {
                 if (j->needsCheckpoint(std::numeric_limits<size_t>::max(), journalMaxMb * 1024 * 1024)) {
                     std::cout << "[Journal] Size limit reached — checkpointing...\n";
@@ -965,6 +1046,16 @@ int main(int argc, char* argv[]) {
     // orders on each one. Nothing here knows when a session ends, so nothing
     // here cancels them.
     std::cout << "\n[Engine] Shutting down — draining queues...\n";
+    // Waits out a promotion, and no other can begin. One that never got its
+    // workers has nothing to drain and writes nothing: its journal is the
+    // primary's, record for record.
+    if (standby) standby->close();
+    if (!workersOn) {
+        admin.stop();
+        std::cout << "[Standby] Stopped at record " << engine.getJournal()->lastIndex()
+                  << " of term " << standby->term() << ". Shutdown complete.\n";
+        return 0;
+    }
     gateway.stop();
     // The gateway's event thread is joined: main publishes the end of messages.
     // Events still queued in the gateway are not sent; the next start of day

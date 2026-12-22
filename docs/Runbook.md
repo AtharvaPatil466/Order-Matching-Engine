@@ -1462,6 +1462,7 @@ OB_REPL_CERT_DIR_B=/etc/orderengine/cluster/node-b
 Fail over with `docker compose stop engine-primary` (a `kill` is undone by its
 restart policy), the `POST` above to `https://localhost:8543/promote`, and then
 `OB_STANDBY_OF=` (empty) in `.env`.
+`scripts/compose_standby_smoke.sh` does this with throwaway certificates; CI runs it.
 
 ### Rehearsing it
 

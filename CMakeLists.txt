@@ -217,6 +217,7 @@ add_library(OrderMatcher
     src/ContingencyManager.cpp
     src/HierarchicalRiskManager.cpp
     src/TcpGateway.cpp
+    src/Replication.cpp
     src/FaultInjector.cpp
 )
 target_link_libraries(OrderMatcher PUBLIC Threads::Threads)

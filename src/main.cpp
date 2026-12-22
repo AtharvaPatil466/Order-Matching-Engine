@@ -11,6 +11,7 @@
 #include "Metrics.h"
 #include "MultiplexListener.h"
 #include "ParticipantAuth.h"
+#include "ReplicationNode.h"
 #include "ReportRebuild.h"
 #include "SessionScheduler.h"
 #include "TcpGateway.h"
@@ -174,7 +175,22 @@ int main(int argc, char* argv[]) {
         {"--report-store", "PATH",
          "every execution report, numbered per participant, for resume and drop copy; off "
          "unless set [OB_REPORT_STORE]"},
-        {"--role", "ROLE", "removed with replication; any value refuses to boot [OB_NODE_ROLE]"},
+        {"--cluster-id", "S",
+         "the replicating pair's name, the same on both nodes; required with replication "
+         "[OB_CLUSTER_ID]"},
+        {"--node-id", "S",
+         "this node's name in the pair; required with replication [OB_NODE_ID]"},
+        {"--replicate-listen", "IPV4:PORT",
+         "ship the journal to a standby that connects here; port 0 picks a free one; off unless "
+         "set [OB_REPLICATE_LISTEN]"},
+        {"--standby-of", "IPV4:PORT",
+         "run as the standby of the primary shipping there: no order port until POST /promote "
+         "[OB_STANDBY_OF]"},
+        {"--replicate-allow-plaintext", nullptr,
+         "let --replicate-listen or --standby-of leave loopback: every order crosses the network "
+         "unencrypted, unauthenticated [OB_REPLICATE_ALLOW_PLAINTEXT=1]"},
+        {"--role", "ROLE",
+         "removed: any value refuses to boot; see --replicate-listen, --standby-of [OB_NODE_ROLE]"},
         {"--help", nullptr, "this message"},
     };
     if (const std::string err = cliArgsError(argc, argv, kFlags); !err.empty()) {
@@ -279,16 +295,15 @@ int main(int argc, char* argv[]) {
                     "': parent directory does not exist or is not writable");
         }
 
-        // Replication was removed (roadmap 1.1 R1): it had no fencing, a
-        // promoted backup kept applying the old primary's stream, its send
-        // blocked the commit path, and resync only ever added orders
-        // (REPL-1..9). A role still refuses to boot, so a deployment that sets
-        // one finds out here rather than running as an unannounced single node.
+        // The role flag went with the first replication (roadmap 1.1 R1), which
+        // fenced nothing. A node is a standby by --standby-of now, so a
+        // deployment that still sets a role finds out here rather than running
+        // as a node it did not ask for.
         const std::string requestedRole = flagOrEnv(argc, argv, "--role", "OB_NODE_ROLE");
         if (!requestedRole.empty()) {
-            vr.fail("--role / OB_NODE_ROLE = '" + requestedRole + "': replication was "
-                    "removed. This engine runs as a single node and recovers from its "
-                    "journal; unset the role");
+            vr.fail("--role / OB_NODE_ROLE = '" + requestedRole + "': the role flag was removed. "
+                    "Unset it; a primary with a standby sets --replicate-listen, and a standby "
+                    "--standby-of (docs/Runbook.md §10)");
         }
 
         workerCores = validateWorkerCores(cfg, numThreads > 0 ? numThreads : 1,
@@ -388,6 +403,35 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
+    // A warm standby (lane ops). An empty token with --admin-no-auth is what
+    // leaves the admin port open; with both, the token wins.
+    ReplicationSettings replicationSettings;
+    {
+        ConfigValidationResult vr;
+        replicationSettings = validateReplication(
+            {.clusterId = setting("--cluster-id", "cluster_id", ""),
+             .nodeId = setting("--node-id", "node_id", ""),
+             .listen = setting("--replicate-listen", "replicate_listen", ""),
+             .standbyOf = setting("--standby-of", "standby_of", ""),
+             .allowPlaintext = flagOrEnvBool(argc, argv, "--replicate-allow-plaintext",
+                                             "OB_REPLICATE_ALLOW_PLAINTEXT"),
+             .journalWaived = flagOrEnv(argc, argv, "--journal", "OB_JOURNAL_PATH").empty(),
+             .adminAuthDisabled = flagOrEnv(argc, argv, "--admin-token", "OB_ADMIN_TOKEN").empty() &&
+                                  flagOrEnvBool(argc, argv, "--admin-no-auth", "OB_ADMIN_NO_AUTH")},
+            vr);
+        if (!vr.ok) {
+            std::cerr << "[Replication] FATAL: refusing to start:\n";
+            for (const auto& e : vr.errors) std::cerr << "  - " << e << "\n";
+            return 1;
+        }
+        // PLACEHOLDER for lane standby's boot path, which replaces it at the
+        // merge: without that, this node would open its order port as a second
+        // primary.
+        if (replicationSettings.isStandby()) {
+            std::cerr << "[Replication] FATAL: --standby-of: this build cannot run as a standby\n";
+            return 1;
+        }
+    }
     ParticipantAuth participantAuth;
     if (!loadParticipantAuth(setting("--participant-credentials", "participant_credentials", ""),
                              flagOrEnvBool(argc, argv, "--no-participant-auth",
@@ -408,9 +452,9 @@ int main(int argc, char* argv[]) {
     // The default per-participant rate limit, from the validated keys. At boot
     // and on SIGHUP: it used to be read only on SIGHUP, so every restart came
     // up unlimited whatever the file said (SURF-10).
-    const auto applyRateLimit = [&cfg](MatchingEngine& eng) {
-        const auto rate = static_cast<uint64_t>(cfg.getInt64("rate_limit.default_rate", 0));
-        const auto burst = static_cast<uint64_t>(cfg.getInt64("rate_limit.default_burst", 0));
+    const auto applyRateLimit = [](MatchingEngine& eng, const Config& from) {
+        const auto rate = static_cast<uint64_t>(from.getInt64("rate_limit.default_rate", 0));
+        const auto burst = static_cast<uint64_t>(from.getInt64("rate_limit.default_burst", 0));
         if (rate == 0) return;
         eng.getRateLimiter().reconfigure(rate, burst);
         std::cout << "[Config] Rate limit: " << rate << " msg/s, burst " << burst
@@ -470,7 +514,7 @@ int main(int argc, char* argv[]) {
                   << "\n";
     }
 
-    applyRateLimit(engine);
+    applyRateLimit(engine, cfg);
 
     // Enable, refuse and replay the journal (JournalBoot.h). Group commit by
     // default: the order port answers a request only once a synced step end of
@@ -594,6 +638,12 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
+
+    // The primary's end of replication. Declared after the engine, whose
+    // journal its shipper reads.
+    ReplicationNode replication;
+    replication.configure(replicationSettings,
+                          matchingSettings(cfg, numSymbols, sessionSpec, participantAuth), engine);
 
     // After replay, so replayed orders are not republished, and before the workers
     // start, because they read the listener slot unlocked.
@@ -719,8 +769,16 @@ int main(int argc, char* argv[]) {
                   << " UTC, Monday to Friday (pre-open, open, closing auction, close)\n";
     }
 
+    if (std::string err; !replication.startShipping(engine, err)) {
+        std::cerr << "[Replication] FATAL: " << err << " — refusing to start.\n";
+        return 1;
+    }
+
     // ── Admin HTTP server ────────────────────────────────────────────
     AdminServer admin(engine, adminPort);
+    if (replication.shipper())
+        admin.setReplication(replication.primaryControl(
+            flagOrEnv(argc, argv, "--journal", "OB_JOURNAL_PATH") + ".promotions"));
     // What the order port lost on the way to the feeds, and the ITCH feed's
     // own state: a halted feed sends nothing until a restart.
     admin.addMetric("gatewayReportsDropped", [&gateway] { return gateway.reportsDropped(); });
@@ -841,6 +899,7 @@ int main(int argc, char* argv[]) {
 
     // Block until SIGINT/SIGTERM
     bool itchHaltReported = false;
+    bool deposedReported = false;
     while (g_running.load(std::memory_order_acquire)) {
         // A feed whose sequence reservation could not be made durable sends
         // nothing more until a restart. Say so where an operator looks.
@@ -851,17 +910,39 @@ int main(int argc, char* argv[]) {
                          "        OrderEngine restarts; orders still trade. Fix the file's\n"
                          "        directory and restart (docs/Runbook.md §8).\n";
         }
+        // Only the operator can stop it in phase 1; every order it takes from
+        // here on is on a book nobody will keep.
+        if (!deposedReported && replication.shipper() &&
+            replication.shipper()->status().higherTermSeen) {
+            deposedReported = true;
+            std::cerr << "[Replication] DEPOSED: another node was promoted to a higher term. STOP "
+                         "THIS PROCESS: its\n"
+                         "              orders and acknowledgements are not on the new primary "
+                         "(docs/Runbook.md §10).\n";
+        }
         if (g_reload_config.exchange(false, std::memory_order_acq_rel) && !configPath.empty()) {
             std::cout << "[Config] SIGHUP received — reloading " << configPath << "\n";
             // A file that fails to load, or a bad rate, leaves the running limit.
             ConfigValidationResult vr;
-            if (!cfg.loadFile(configPath)) {
+            Config next;
+            std::string err;
+            // The schedule the file asks for, unless the flag decides it.
+            const auto nextSchedule = [&] {
+                const std::string flag = flagOrEnv(argc, argv, "--session-schedule",
+                                                   "OB_SESSION_SCHEDULE");
+                return flag.empty() ? next.getString("session_schedule") : flag;
+            };
+            if (!next.loadFile(configPath)) {
                 std::cerr << "[Config] ERROR: could not reload " << configPath
                           << "; nothing changed\n";
-            } else if (validateRateLimit(cfg, vr); !vr.ok) {
+            } else if (validateRateLimit(next, vr); !vr.ok) {
                 std::cerr << "[Config] ERROR: " << vr.errors.front() << "; rate limit unchanged\n";
+            } else if (!replication.acceptReload(
+                           matchingSettings(next, numSymbols, nextSchedule(), participantAuth),
+                           /*isStandby=*/false, err)) {
+                std::cerr << "[Config] ERROR: reload refused, nothing changed: " << err << "\n";
             } else {
-                applyRateLimit(engine);
+                applyRateLimit(engine, next);
                 std::cout << "[Config] Reload applied\n";
             }
         }
@@ -903,6 +984,7 @@ int main(int argc, char* argv[]) {
               << (shutdownReport.journalEnabled ? "" : " [no journal — not durable]")
               << "\n";
     engine.stopAsync();
+    replication.stopShipping();
     if (itchFeed) itchFeed->stop();  // records the exact next sequence
     mdPub.stop();
     std::cout << "[Engine] Shutdown complete.\n";

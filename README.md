@@ -262,9 +262,9 @@ OrderEngine --participant-credentials /etc/orderbook/participants.conf \
             --journal /var/lib/orderbook/engine.wal
 ```
 
-With a journal, **acks are durable**: the journal syncs every entry as it is
-written, and the order port answers only after the worker has run the request,
-so an order the client was told it has survives `kill -9` sent the moment the ack
+With a journal, **acks are durable**: the order port answers a request only
+once the worker has run it and a sync has covered its journal entry, so an
+order the client was told it has survives `kill -9` sent the moment the ack
 arrives — the scenario `GatewayJournalRestartTest`, `CrashRecoveryE2ETest` and
 `OrderEngineGatewayTest` run against the real binary. <!-- claim:gw-durable-ack -->
 In the library's synchronous mode with durable client acks on, fills and order
@@ -273,10 +273,13 @@ holds its execution reports and its market-data feed to the same rule: what a
 request produced leaves only once that request's journal entries are synced, and
 never if the journal refused them. <!-- claim:gw-exec-reports -->
 
-The cost is one fsync per order, and the order port's single event thread waits
-it out, so order-entry throughput is bounded by your disk's fsync latency.
-Measure it on the hardware you deploy to; this repository's published
-throughput figures do not apply to this configuration.
+The cost is one sync per order, or per run of orders queued together on a
+worker (`--journal-sync`, default `group`). The order port's event thread does
+not wait it out: it answers other sessions meanwhile, so a client that sends
+one order at a time is bounded by your disk's sync latency, and one that
+pipelines by how many orders a sync covers. Measure it on the hardware you
+deploy to (`benchmarks/ReportStoreBenchmark`, Runbook §8); this repository's
+published throughput figures do not apply to this configuration.
 
 ### Missed reports and drop copy
 

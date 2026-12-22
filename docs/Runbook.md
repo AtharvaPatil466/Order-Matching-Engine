@@ -423,9 +423,12 @@ restart.
 
 Each accepted order, cancel, modify and trading-state change is appended as a
 fixed-size record.
-Each append is synced before it returns (`Immediate`), and the order port
-answers a request only after the worker has run it, so an Ack means its entry is
-on disk and survives `kill -9`. That costs one fsync per order. Execution
+With `--journal-sync group` (the default) a worker syncs at the end of a
+request, or of a run of requests queued behind one another (up to 64), which
+share the sync; with `immediate` each append is synced before it returns.
+Either way the order port answers a request only once a sync has covered its
+entry, so an Ack means its entry is on disk and survives `kill -9`. That costs
+one sync per order, or per run (§8, "What it costs"). Execution
 reports and `/orderbook_md` are held to the same rule: what a request produced
 leaves only once its entries are synced, and never if the journal halted
 (`gateway_reports_undelivered_total` counts reports for a participant with no
@@ -996,12 +999,41 @@ report per side; an order makes one more for each status change (accepted,
 filled, cancelled). Budget 200 MB per million reports, and 4 bytes of memory
 per report for its index, rebuilt by reading the whole file at boot.
 
-**What it costs.** One write and one sync (`fdatasync`, `F_FULLFSYNC` on macOS)
-per pass of the order port's event loop that released reports, on that loop's
-thread, after the pass's answers and before its reports. A client sending one
-request at a time therefore waits for two syncs per order, the journal's and
-the store's; requests that arrive together share the store's.
-`benchmarks/ReportStoreBenchmark` measures both on your disk.
+**What it costs.** The order port's event thread waits for no sync. A
+request's answer leaves once a synced step end of its worker covers it: with
+`--journal-sync group` (the default) a worker syncs at the end of a request, or
+of a run of requests queued behind one another (up to 64), which share the
+sync; with `immediate` each append syncs. With `--report-store`, what a pass of
+the loop released is written (one `pwrite`) and synced (`fdatasync`,
+`F_FULLFSYNC` on macOS) on the store's own thread, one sync at a time, before
+any of it is sent. A client sending one order at a time waits for one journal
+sync per answer and gets its reports a store sync later; its next order's
+journal sync runs while that store sync does, and a disk that serializes the
+two makes it wait. Orders in flight together share syncs. A session with 256
+answers waiting is not read until half have gone out.
+
+`benchmarks/ReportStoreBenchmark DIR OrderEngine [-- extra flags]` measures it
+on your disk. What it printed on two (2026-12-22; IOCs against a resting sell,
+`--symbols 4 --threads 4`, loopback; microseconds per IOC, means; before is
+`1545888`, the order port waiting out each request and the store syncing on
+the event thread, under Immediate; ranges are 2-3 runs, interleaved):
+
+| | M3 Pro, APFS: before · group · immediate | ubuntu:24.04 container on that Mac (OrbStack), a docker volume: before · group · immediate |
+|---|---|---|
+| lockstep, journal only | 3,050–3,080 · 3,110–3,340 · 3,120–3,340 | 3,090–3,230 · 659 · 800–830 |
+| 200 in flight, journal only | 2,660–2,720 · 45–54 · 2,970–3,050 | 3,140–3,230 · 17–20 · 525–697 |
+| lockstep, store | 5,770–5,780 · 5,380–7,050 · 5,350–5,670 | 3,330–3,420 · 1,134–1,142 · 1,020–1,483 |
+| 200 in flight, store | 2,790–2,860 · 79–93 · 5,730–6,070 | 3,150–3,180 · 23–25 · 738–834 |
+| 4 sessions lockstep, orders/s in all, journal only | 341–342 · 411–483 · 330–336 | 312–320 · 1,062–1,662 · 1,577–1,755 |
+| 4 sessions lockstep, orders/s in all, store | 217–286 · 210–246 · 187–210 | 297–298 · 771–781 · 728–800 |
+
+On the Mac a sync is about 3 ms and lockstep is bound by it, before and after;
+with the store, `immediate` pays for the overlap (the store's sync and the
+worker's contend at the device). In the container a sync is about 0.5–0.7 ms
+(`immediate`, 200 in flight); before, a lockstep request took about 3 ms there
+all the same, spent in the event thread's wait per request, which was not
+traced further. The container shared the Mac with other work (another lane's
+soak), so read its figures as ratios. Run it on the disk you deploy to.
 
 **Retention.** One file per trading session; the engine never trims or rotates
 it. Rotate between sessions with the engine stopped: move the file to your

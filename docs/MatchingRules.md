@@ -325,11 +325,12 @@ changes nothing either, and the book in memory is the book a restart builds from
 - a breaker trip is recorded after the operation that tripped it, where replay, which
   re-trips it from that operation's own record, ignores it (Rule 7.4), so a refused trip record changes nothing a restart does not rebuild.
 
-This is exact under `Immediate` sync, which `OrderEngine` runs: every record is on disk
-before the operation behind it is applied. Under `GroupCommit` (library) a record is accepted
-into a batch, the operation is applied, and the batch is written later; a batch whose write
-or sync fails is cut from the file whole, so the operations in it stay applied in memory
-until restart (nothing they produced is shown, and nothing can act on them).
+This is exact under `Immediate` sync (`OrderEngine --journal-sync immediate`): every record
+is on disk before the operation behind it is applied. Under `GroupCommit` (the library's and
+`OrderEngine`'s default) a record is accepted into a batch, the operation is applied, and the
+batch is written later; a batch whose write or sync fails is cut from the file whole, so the
+operations in it stay applied in memory until restart (nothing they produced is shown,
+nothing can act on them, and the order port answers each Error, `JournalHalted`).
 
 Reads while halted: the admin port's views of a book (`/book`, `/audit`, `/auction`) still
 answer 503 `{"status":"journal_halted"}`. Under `Immediate` the book in memory is now the book

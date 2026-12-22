@@ -20,6 +20,14 @@
 // Host byte order: only the process that wrote a store reads it. A build whose
 // GatewayResponse has another layout names other R and B, and refuses the file.
 //
+// Marks. A store that follows a journal ends every flush with one more record,
+// whose participant is kMarkParticipant and whose response's sequenceId is a
+// journal index X: every report of the records through X is stored. A restart
+// makes again the reports after the last mark, less the ones that follow it
+// (a flush cut short), and stores the rest (ReportRebuild.h). A mark is an
+// ordinary record of a stream nobody can ask for, so a build from before marks
+// reads the file, and this one reads a file without any.
+//
 // Memory: one 4-byte record number per stored report (a participant's stream
 // is an array of them), so 10 million reports is 40 MB.
 // ponytail: whole index in memory; a sparse per-participant index plus a scan
@@ -69,6 +77,7 @@ public:
     static constexpr size_t kPrefixBytes = 20;   // CRC, participant, stream number
     static constexpr size_t kResponseBytes = offsetof(GatewayResponse, errorMessage);
     static constexpr size_t kRecordBytes = (kPrefixBytes + kResponseBytes + 7) / 8 * 8;
+    static constexpr ParticipantId kMarkParticipant = ~ParticipantId{0};
 
     ReportStore() = default;
     ~ReportStore() { if (fd_ >= 0) ::close(fd_); }
@@ -131,13 +140,40 @@ public:
 
     // Take everything buffered for one write and sync. False, taking nothing,
     // when nothing is buffered or the store has failed. Not while a flush is
-    // in flight.
-    bool beginFlush() {
+    // in flight. `through`, if not 0, is marked: the buffered reports end the
+    // reports of journal records through it.
+    bool beginFlush(uint64_t through = 0) {
         if (buffered_.empty()) return false;
         if (failed()) return dropBuffered(), false;
+        if (through != 0) appendMark(through);
         inFlight_.swap(buffered_);
         return true;
     }
+
+    // Store a mark now, with whatever is buffered before it.
+    bool mark(uint64_t through) {
+        appendMark(through);
+        return flush();
+    }
+    // The last stored mark, and how many reports were stored after it.
+    bool marked() const { return marked_; }
+    uint64_t markedThrough() const { return markedThrough_; }
+    uint64_t reportsAfterMark() const { return afterMark_; }
+    // The `n`th (from 0) report after the last mark; false if it does not read back.
+    bool readAfterMark(uint64_t n, ParticipantId& p, GatewayResponse& out) const {
+        uint8_t rec[kRecordBytes];
+        const off_t at = end_ - static_cast<off_t>((afterMark_ - n) * kRecordBytes);
+        uint64_t seq = 0;
+        if (n >= afterMark_ ||
+            ::pread(fd_, rec, sizeof rec, at) != static_cast<ssize_t>(sizeof rec) ||
+            !wholeRecord(rec, p, seq))
+            return false;
+        out = GatewayResponse{};
+        std::memcpy(static_cast<void*>(&out), rec + kPrefixBytes, kResponseBytes);
+        return true;
+    }
+    // Forget what append() buffered and no flush has taken.
+    void discardBuffered() { dropBuffered(); }
 
     // Write and sync what beginFlush() took; any one thread. False when the
     // store has failed: the file is cut back to its last stored record.
@@ -170,9 +206,9 @@ public:
             Stream& s = streams_[who];
             s.records.push_back(recordNo);
             --s.pending;
+            noteStored(who, inFlight_.data() + at);
         }
         end_ += static_cast<off_t>(inFlight_.size());
-        stored_.fetch_add(inFlight_.size() / kRecordBytes, std::memory_order_relaxed);
         bytes_.store(static_cast<uint64_t>(end_), std::memory_order_relaxed);
         inFlight_.clear();
         return true;
@@ -239,6 +275,25 @@ private:
         std::memcpy(&who, rec + 4, sizeof who);
         std::memcpy(&seq, rec + 12, sizeof seq);
         return crc == computeCRC32(rec + 4, kRecordBytes - 4) && seq != 0;
+    }
+
+    void appendMark(uint64_t through) {
+        GatewayResponse m{};
+        m.sequenceId = through;
+        (void)append(kMarkParticipant, m);
+    }
+
+    // One record is stored: a report counts, a mark moves the store's position.
+    void noteStored(uint64_t who, const uint8_t* rec) {
+        if (who != kMarkParticipant) {
+            stored_.fetch_add(1, std::memory_order_relaxed);
+            ++afterMark_;
+            return;
+        }
+        std::memcpy(&markedThrough_, rec + kPrefixBytes + offsetof(GatewayResponse, sequenceId),
+                    sizeof markedThrough_);
+        marked_ = true;
+        afterMark_ = 0;
     }
 
     void dropBuffered() {
@@ -308,10 +363,10 @@ private:
                                    std::to_string(recs.size() + 1)),
                            false;
                 recs.push_back(static_cast<uint32_t>(i + k));
+                noteStored(who, buf.data() + k * rec);
             }
         }
         end_ = body + (damaged >= 0 ? damaged : whole) * rec;
-        stored_.store(static_cast<uint64_t>((end_ - body) / rec), std::memory_order_relaxed);
         bytes_.store(static_cast<uint64_t>(end_), std::memory_order_relaxed);
         if (st.st_size <= end_) return true;
         errno = 0;
@@ -329,6 +384,9 @@ private:
     std::vector<uint8_t> buffered_;                  // appended, not yet flushed
     std::vector<uint8_t> inFlight_;                  // taken by beginFlush, not yet ended
     std::unordered_map<ParticipantId, Stream> streams_;
+    bool marked_{false};                             // any mark stored
+    uint64_t markedThrough_{0};
+    uint64_t afterMark_{0};                          // reports stored since it
     std::atomic<bool> failed_{false};
     std::atomic<uint64_t> stored_{0};
     std::atomic<uint64_t> bytes_{0};

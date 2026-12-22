@@ -499,6 +499,56 @@ public:
         stepEndHook_ = std::move(fn);
     }
 
+    // ── Records and reports ─────────────────────────────────────────────────
+    // Every event a worker emits is caused by a journal record; these name it,
+    // so what is told can be put in journal order (TcpGateway, "Report
+    // streams"). Indexes are Journal::lastIndex()'s; 0 is no record.
+    struct RecordRef { uint64_t index{0}; uint64_t time{0}; bool cancel{false}; };
+    static constexpr uint64_t kNeverDurable = std::numeric_limits<uint64_t>::max();
+    // On a worker, while it runs a request or its step-end hook: the record
+    // whose events are being emitted now ({} before the request's first); the
+    // step's first and latest records; and whether the request is one no
+    // client awaits (a sweep, a kill, a session change).
+    RecordRef currentRecord() const;
+    struct StepRecords { uint64_t first{0}; uint64_t last{0}; bool control{false}; };
+    StepRecords stepRecords() const;
+    // On a worker: write the Outcome record of an update that has no record of
+    // its own. {kNeverDurable} when the journal takes nothing more.
+    RecordRef recordOutcome(SymbolId symbol, const OrderUpdate& u);
+    // Every record up to this index is on stable storage, as far as the step
+    // ends that synced know. Any thread.
+    uint64_t durableIndex() const { return durableIndex_.load(std::memory_order_acquire); }
+    // Sync the journal and bring durableIndex() to its end. Any thread.
+    void syncDurableIndex();
+    // The record at which worker `w` may still emit: its current step's first
+    // (for a control request, its latest, everything before which has been
+    // emitted), 0 between steps. Read after durableIndex(): a record that
+    // covers is then either open here or its step has been closed.
+    uint64_t openRecord(size_t w) const { return steps_[w].open.load(std::memory_order_acquire); }
+    // In the step-end hook, once the step's events are handed over.
+    void closeStep(size_t w) { steps_[w].open.store(0, std::memory_order_release); }
+    size_t workerCount() const { return numThreads_; }
+
+    // Replay with events on: while replayJournal runs, `listener` hears what
+    // each record causes, exactly as a live listener did, and is told each
+    // record's index first. The engine's own observer hears nothing (positions
+    // are rebuilt afterwards). nullptr, the default, replays silently.
+    struct ReplayListener : EventListener {
+        // `last`: the journal's last index. `whole`: it holds every record since
+        // the first; false once a checkpoint has replaced some.
+        virtual void onReplayBegin(uint64_t last, bool whole) = 0;
+        virtual void onReplayRecord(uint64_t index, const JournalEntry& e) = 0;
+    };
+    void setReplayListener(ReplayListener* l) { replayListener_ = l; }
+
+    // Asked before a checkpoint drops the records up to `index`: true once
+    // nothing needs them (their reports are stored). It may block; false skips
+    // this checkpoint. Called with no book or journal lock held.
+    void setCheckpointGate(std::function<bool(uint64_t index)> gate) {
+        std::lock_guard<std::mutex> lock(checkpointMutex_);
+        checkpointGate_ = std::move(gate);
+    }
+
     // Whether every entry appended so far is on stable storage, making it so
     // first under a policy that batches. False once the journal has halted:
     // what produced those entries must never be shown. True with no journal.
@@ -731,6 +781,29 @@ private:
     DurabilityGate           durabilityGate_;
     std::function<void(size_t)> stepEndHook_;
     static thread_local uint64_t tlsQueuedEnd_;   // lastQueuedEnd()
+    // One worker's request in progress (records and reports, above). `open` is
+    // stored under journalMutex_ with the append it names, so whoever sees that
+    // record durable sees it open; the rest is the worker's own.
+    struct alignas(64) Step {
+        std::atomic<uint64_t> open{0};
+        RecordRef cause;            // what the events emitted now belong to
+        uint64_t first{0}, last{0};
+        bool control{false};
+    };
+    std::unique_ptr<Step[]> steps_;
+    static thread_local Step* tlsStep_;           // null off the workers
+    std::atomic<uint64_t> durableIndex_{0};
+    void noteRecordLocked(bool causesWhatFollows = true);   // journalMutex_ held
+    ReplayListener* replayListener_{nullptr};
+    std::function<bool(uint64_t)> checkpointGate_;          // under checkpointMutex_
+    // Replay: silence the book's own listeners, or put `replayListener_` in
+    // their place; and back.
+    void beginReplay(OrderBook& book);
+    void endReplay();
+    std::vector<std::pair<OrderBook*, EventListener*>> replayed_;
+    // Index of the record before the first replayed; below 0 when a checkpoint's
+    // image has more records than the journal has numbered.
+    int64_t replayBase_{0};
     // Atomic because Journal's io_uring path fires onDurable_ from its reaper
     // thread. The callback now only publishes here; draining the gate is the
     // order-processing thread's job. See enableDurableClientAcks.

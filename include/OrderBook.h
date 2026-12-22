@@ -1024,9 +1024,29 @@ public:
     }
     void restoreLocQueue(OrderId orderId);
 
-    // Replay mode: suppresses all callbacks during journal replay
-    void setReplayMode(bool replay) { replayMode_ = replay; }
+    // Replay mode: re-applies records without re-judging them, and silently.
+    void setReplayMode(bool replay) { replayMode_ = muted_ = replay; }
     bool isReplayMode() const { return replayMode_; }
+    // Within replay mode, tell the listeners what each record causes, as live
+    // (MatchingEngine::setReplayListener). With no listener the event numbers
+    // are still drawn, so a replayed book goes on from the live one's.
+    void setReplayEvents(bool on) { muted_ = replayMode_ && !on; }
+
+    // The number the book's next event takes; a checkpoint carries it, so a
+    // report's sequenceId is the same whoever computes it from the journal.
+    uint64_t nextEventSequence() const {
+        return nextSequenceNumber_.load(std::memory_order_relaxed);
+    }
+    void restoreNextEventSequence(uint64_t next) {
+        if (next > nextEventSequence()) nextSequenceNumber_.store(next, std::memory_order_relaxed);
+    }
+    // Replay of an Outcome record (Journal.h): the update as it was told live.
+    void replayOutcome(OrderUpdate u) {
+        if (muted_) return;
+        // The live event drew a number unless the engine told it (reportAmendOutcome).
+        if (u.sequenceNumber != 0) u.sequenceNumber = nextSequenceNumber_++;
+        listener_->onOrderUpdate(u);
+    }
 
     // MD-8: ITCH carries price and shares in 32 bits. ItchPublisher sets this
     // on its book, and admission (new orders and replaces) then rejects a
@@ -1219,6 +1239,8 @@ private:
     // record was refused; the cancels before it stand (they are on disk) and
     // the operation changes nothing else.
     bool recordFirst(RecordFn record, OrderId self);
+    // Its first half alone, for an admission that reads what may expire.
+    bool expireBeforeRecord(OrderId self);
     void endRecordedApply() { recordedApply_ = false; }
     bool transitionAllowed(TradingState to, uint32_t tradingDate) const;
     // H5: the orders STP takes out before discovery (see the definition).
@@ -1295,6 +1317,7 @@ private:
                tradingState_ == TradingState::AuctionClose ||
                tradingState_ == TradingState::VolatilityAuction;
     }
+    void announceAccepted(const Order& order);
     OB_ALWAYS_INLINE Order* allocateAndRegisterOrder(OrderId orderId, ParticipantId participantId, Side side,
                                     Price price, Quantity qty, OrderType type, Price stopPrice,
                                     Quantity displayQty, TimeInForce tif, uint64_t expiryTime,
@@ -1504,8 +1527,10 @@ private:
                             (engineListener_ != &nullListener());
     }
 
-    // Replay mode flag — suppresses callbacks during journal recovery
+    // Replay mode flag — re-applies records without re-judging them.
     bool replayMode_{false};
+    // No events and no event numbers: a silent replay, or an order put back.
+    bool muted_{false};
     bool itchFieldLimits_{false};  // MD-8, see setItchFieldLimits
 
     // Identity

@@ -46,11 +46,11 @@ public:
     virtual void onBookVisible(const BookVisibleUpdate& /*update*/) {}
 
     // Called once per uncross that printed, after its onTrade calls (each of
-    // which carries Trade::auctionCross). Not called in replay.
+    // which carries Trade::auctionCross). Not called in a silent replay.
     virtual void onUncross(const UncrossReport& /*report*/) {}
 
     // Called once per actual trading-state change, under the book lock, after
-    // the change. Not called in replay. See TradingStateUpdate.
+    // the change. Not called in a silent replay. See TradingStateUpdate.
     virtual void onTradingState(const TradingStateUpdate& /*update*/) {}
 
     // A consistent cut of the displayed book (see BookSnapshotEvent). The book

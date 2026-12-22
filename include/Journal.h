@@ -89,7 +89,7 @@ inline uint32_t computeCRC32(const void* data, size_t length) {
 // ever written here".
 //
 // LEGACY DISCRIMINATION. A pre-header file begins with a JournalEntry, whose
-// first byte is entryType — always 1..9. `magic` begins with 'O' (0x4F), which
+// first byte is entryType — always 1..10. `magic` begins with 'O' (0x4F), which
 // no entryType can be, so "starts with the magic" separates a headered file
 // from a pre-header one with certainty rather than by probability. Files
 // written before this header are still read, as bare records.
@@ -213,7 +213,16 @@ struct JournalEntry {
         // newQty = trades executed. Written by a checkpoint after the orders,
         // whose re-adds count again, so replay sets rather than adds. Safe to
         // skip like Counters: an older reader restarts them at 0, as it did.
-        Position = 9
+        Position = 9,
+        // An order update no other record causes: the worker refused a request
+        // (post-only, FOK, a cancel of an unknown id) and changed no book.
+        // Written only while a report store is open, so that every report has
+        // a record and a participant's stream is a function of the journal
+        // (TcpGateway.h, "Report streams"). orderId, quantity = remainingQty,
+        // newQty = filledQty, price = lastFillPrice, displayQty = OrderStatus,
+        // minQty = RejectReason, hidden = the event drew the book's event
+        // number. Safe to skip like Counters: it changes nothing.
+        Outcome = 10
     };
 
     Type entryType;
@@ -327,6 +336,10 @@ inline bool countersAnchoredRange(const JournalEntry& e, Price& minPrice) {
     minPrice = e.stopPrice;
     return true;
 }
+
+// And, in minQty, the number the book's next event takes (0: none), so a
+// report's sequenceId continues across a checkpoint and a restart.
+inline uint64_t countersNextEvent(const JournalEntry& e) { return e.minQty; }
 
 // An iceberg Snapshot's remaining slice; 0 restores nothing (see ICEBERG_SLICE).
 inline Quantity snapshotIcebergSlice(const JournalEntry& e) {
@@ -575,12 +588,14 @@ public:
                      Price lastTradePrice = 0, Price referencePrice = 0,
                      Quantity lastTradeQty = 0, uint64_t nextArrival = 0,
                      bool anchored = false, Price anchoredMin = 0,
-                     bool volatilityStarted = false, uint64_t volatilityStart = 0) {
+                     bool volatilityStarted = false, uint64_t volatilityStart = 0,
+                     uint64_t nextEvent = 0) {
         JournalEntry entry{};
         entry.entryType = JournalEntry::Type::Counters;
         entry.expiryTime = nextArrival;  // see countersNextArrival
         entry.hidden = anchored;         // see countersAnchoredRange
         entry.stopPrice = anchoredMin;
+        entry.minQty = nextEvent;        // see countersNextEvent
         entry.displayQty = volatilityStarted ? volatilityStart + 1 : 0;  // see countersVolatilityClock
         entry.timestamp = now();
         entry.symbolId = symbolId;
@@ -589,6 +604,23 @@ public:
         entry.price = lastTradePrice;
         entry.newPrice = referencePrice;
         entry.newQty = lastTradeQty;
+        appendEntry(entry);
+    }
+
+    // `u`: an OrderUpdate (a template so this header need not include OrderBook.h).
+    template <typename Update>
+    void logOutcome(SymbolId symbolId, const Update& u) {
+        JournalEntry entry{};
+        entry.entryType = JournalEntry::Type::Outcome;
+        entry.timestamp = now();
+        entry.symbolId = symbolId;
+        entry.orderId = u.orderId;
+        entry.quantity = u.remainingQty;
+        entry.newQty = u.filledQty;
+        entry.price = u.lastFillPrice;
+        entry.displayQty = static_cast<Quantity>(u.status);
+        entry.minQty = static_cast<Quantity>(u.rejectReason);
+        entry.hidden = u.sequenceNumber != 0;
         appendEntry(entry);
     }
 
@@ -929,6 +961,9 @@ public:
     // records and are marked so before the first).
     uint32_t formatVersion() const { return isV3_ ? JOURNAL_FORMAT_V3 : JOURNAL_FORMAT_V4; }
 
+    // That entry's timestamp (0: none this run), read under the same lock.
+    uint64_t lastTimestamp() const { return lastTimestamp_; }
+
     // True when the journal opened a file it could not read at all and is
     // therefore refusing to append. See checkRecoverable().
     bool recoveryFailed() const { return recoveryFailed_; }
@@ -1131,6 +1166,7 @@ protected:
         // decides the format the entry is numbered and sealed for.
         if (tornBytes_ != 0) cutTornTail();
         batch_.push_back(entry);
+        lastTimestamp_ = entry.timestamp;
         if (!checkpointRecords_ && !isV3_) batch_.back().term = lastTerm_ = term_;
         // Append ordinal, distinct from sequenceNumber: sequences are assigned
         // at COMMIT time so a crash leaks no phantom numbers, which makes them
@@ -2060,7 +2096,7 @@ private:
         isV3_ = f.isV3;
         if (f.headerBytes == 0) {
             // Pre-header file: a bare array of records, still readable. Its
-            // first byte is an entryType (1..9) and the magic starts with 'O',
+            // first byte is an entryType (1..10) and the magic starts with 'O',
             // so this is a definite answer, not a guess.
             dataOffset_ = 0;
             // Older than the header itself, so certainly older than the build
@@ -2379,6 +2415,7 @@ private:
     std::atomic<size_t> persistedEntries_{0};
     // Set by halt(), on the writer or the io_uring reaper; never cleared.
     std::atomic<bool>   halted_{false};
+    uint64_t            lastTimestamp_{0};   // see lastTimestamp()
     uint64_t            entriesAppended_{0};
     std::vector<JournalEntry> batch_;
     // CONTRACT: onDurable_ fires on the reaper thread — must be lock-free and

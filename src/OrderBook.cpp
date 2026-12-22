@@ -167,7 +167,7 @@ void OrderBook::updatePoolUtilization(size_t inUse, size_t cap) {
 void OrderBook::notifyOrderUpdate(OrderId orderId, OrderStatus status, Quantity filledQty,
                                    Quantity remainingQty, Price lastFillPrice, RejectReason reason) {
 #ifndef OB_LEAN_MODE
-    if (replayMode_) return;
+    if (muted_) return;
     // No real listener wired (the flag is set by setEventListener /
     // setEngineListener): no update, no clock read, no dispatch (PERF-9). The
     // sequence number is still drawn, so numbering does not depend on whether
@@ -191,7 +191,7 @@ void OrderBook::notifyOrderUpdate(OrderId orderId, OrderStatus status, Quantity 
 
 void OrderBook::notifyMarketData(MarketDataUpdate::Action action, Side side, Price price) {
 #ifndef OB_LEAN_MODE
-    if (replayMode_) return;
+    if (muted_) return;
     // As notifyOrderUpdate: the sequence number is drawn with or without a
     // listener (PERF-9). It used to be drawn only with one, so a book's trade
     // sequence numbers depended on whether a feed was attached.
@@ -221,7 +221,7 @@ void OrderBook::notifyMarketData(MarketDataUpdate::Action action, Side side, Pri
 void OrderBook::notifyBookVisible(BookVisibleUpdate::Action action, OrderId orderId,
                                   Side side, Price price, Quantity quantity) {
 #ifndef OB_LEAN_MODE
-    if (replayMode_) return;
+    if (muted_) return;
     // As notifyOrderUpdate: nothing built and no clock read without a
     // listener, but the sequence number is drawn either way (PERF-9).
     if (!hasTradeListener_) { ++nextSequenceNumber_; return; }
@@ -924,9 +924,17 @@ Order* OrderBook::allocateAndRegisterOrder(OrderId orderId, ParticipantId partic
         earliestExpiry_ = expiryTime;
 
     orderLookup_.insert(orderId, order);
-    notifyOrderUpdate(orderId, OrderStatus::Accepted, 0, qty);
-    if (obSinkActive()) obSink().log(logOrderAccepted(orderId, symbolId_, participantId, price, qty));
     return order;
+}
+
+// Precondition: bookLock_ held. Told once the order's record stands, not when
+// it is allocated: the expiries recorded ahead of that record (recordFirst)
+// are told first, live as in replay, so an owner's reports keep one order.
+void OrderBook::announceAccepted(const Order& order) {
+    notifyOrderUpdate(order.id, OrderStatus::Accepted, 0, order.initialQty);
+    if (obSinkActive())
+        obSink().log(logOrderAccepted(order.id, symbolId_, order.participantId, order.price,
+                                      order.initialQty));
 }
 
 // --- MOC/LOC: park or release immediately ---
@@ -956,6 +964,7 @@ std::optional<AddOrderResult> OrderBook::parkOnCloseOrder(OrderId orderId,
                                           RejectReason::CapacityExhausted)};
     if (!recordAdmitted(order, qty, record)) [[unlikely]]
         return AddOrderResult{RejectReason::JournalHalted};
+    announceAccepted(*order);
 
     // Each push has a slot: admitParkCapacity checked before the ack.
     if (tradingState_ == TradingState::AuctionClose) {
@@ -1111,6 +1120,7 @@ std::optional<RejectReason> OrderBook::screenFOK(Order* order, OrderId orderId,
                                                  Quantity qty, OrderType type) {
     if (type == OrderType::FOK) [[unlikely]] {
         if (sweepFillQty(*order) < qty) {
+            announceAccepted(*order);   // as it always was, then refused
             orderLookup_.erase(orderId);
             orderPool_.deallocate(order);
             notifyOrderUpdate(orderId, OrderStatus::Rejected, 0, qty, 0, RejectReason::FOKInsufficientLiquidity);
@@ -1216,18 +1226,21 @@ bool OrderBook::recordAdmitted(Order* order, Quantity qty, RecordFn record) {
     return false;
 }
 
+// Precondition: bookLock_ held. False: the journal refused a cancel.
+bool OrderBook::expireBeforeRecord(OrderId self) {
+    if (earliestExpiry_ == UINT64_MAX) [[likely]] return true;
+    if (sweepNow_ == 0) sweepNow_ = expiryClockNow();
+    if (sweepNow_ < earliestExpiry_) return true;
+    bool refused = false;
+    while (expireDueLocked(sweepNow_, onLazyExpire_, refused, self) == kMaxExpiryBatch &&
+           !refused) {}
+    return !refused;
+}
+
 // Precondition: bookLock_ held. See the declaration.
 bool OrderBook::recordFirst(RecordFn record, OrderId self) {
     if (!record) return true;
-    if (earliestExpiry_ != UINT64_MAX) [[unlikely]] {
-        if (sweepNow_ == 0) sweepNow_ = expiryClockNow();
-        if (sweepNow_ >= earliestExpiry_) {
-            bool refused = false;
-            while (expireDueLocked(sweepNow_, onLazyExpire_, refused, self) == kMaxExpiryBatch &&
-                   !refused) {}
-            if (refused) return false;
-        }
-    }
+    if (!expireBeforeRecord(self)) return false;
     if (!record()) return false;
     recordedApply_ = true;
     return true;
@@ -1294,9 +1307,15 @@ AddOrderResult OrderBook::addOrderLocked(OrderId orderId, ParticipantId particip
 
     if (auto r = admitPriceBand(orderId, participantId, price, qty, type)) return *r;
     if (auto r = admitPostOnly(orderId, participantId, side, price, qty, type)) return *r;
-    if (type == OrderType::Pegged) [[unlikely]]
+    // A peg is priced off the best orders, which may be past their expiry: those
+    // leave first, as they will in replay, whose book has to admit it as well.
+    // The other refusals here only grow fewer as orders leave.
+    if (type == OrderType::Pegged) [[unlikely]] {
+        if (record && !expireBeforeRecord(orderId))
+            return rejectOrder(orderId, participantId, qty, RejectReason::JournalHalted);
         if (auto r = admitPeg(orderId, participantId, side, price, qty, pegType, pegOffset))
             return *r;
+    }
 
     if (auto r = admitParkCapacity(orderId, participantId, qty, type)) return *r;
 
@@ -1315,6 +1334,7 @@ AddOrderResult OrderBook::addOrderLocked(OrderId orderId, ParticipantId particip
     if (auto r = screenFOK(order, orderId, qty, type)) return *r;
     if (record && !recordAdmitted(order, qty, record)) [[unlikely]]
         return RejectReason::JournalHalted;
+    announceAccepted(*order);
 
     if (auto id = parkNonMatchingOrder(order, orderId, side, price, qty, type,
                                        pegType, pegOffset, trailAmount)) return *id;
@@ -1553,7 +1573,7 @@ Price OrderBook::match(Order* incoming) {
     // before a maker's Filled or a refreshed slice goes out, and once after
     // the loop.
     auto flushFills = [&]() {
-        const bool dispatchTrades = (!replayMode_ && hasTradeListener_);
+        const bool dispatchTrades = (!muted_ && hasTradeListener_);
         const bool auditLog = obSinkActive();
         // dispatchOne carries the exact per-fill side effects (audit log then
         // onTrade, in the original order), shared by the fast and slow paths so
@@ -2095,7 +2115,7 @@ Price OrderBook::matchProRata(Order* incoming) {
             t.symbolId = symbolId_;
             t.aggressorSide = incoming->side;
             tradeHistory_.pushOverwrite(t);
-            if (!replayMode_ && hasTradeListener_) { listener_->onTrade(t); engineListener_->onTrade(t); }
+            if (!muted_ && hasTradeListener_) { listener_->onTrade(t); engineListener_->onTrade(t); }
 
             if (bookOrder->remainingQty == 0) {
                 bookOrder->status = OrderStatus::Filled;
@@ -2303,7 +2323,7 @@ bool OrderBook::setTradingStateLocked(TradingState s, uint32_t tradingDate, Reco
     // The feed's 'H': after the flip and the cross it ends, before what the new
     // state does (on-close release, the PostClose cancels, the elections, which
     // may trip the breaker again and report that change after this one).
-    if (!replayMode_) listener_->onTradingState(TradingStateUpdate{symbolId_, from, s, nowNs()});
+    if (!muted_) listener_->onTradingState(TradingStateUpdate{symbolId_, from, s, nowNs()});
     if (s == TradingState::VolatilityAuction) volatilityClockStarted_ = false;  // a new dwell
     if (s == TradingState::AuctionClose) {
         releaseOnCloseOrders();
@@ -3412,7 +3432,7 @@ void OrderBook::uncrossLocked() {
         if (report.volume == 0) report.firstTradeId = t.tradeId;
         report.volume += fillQty;
         tradeHistory_.pushOverwrite(t);
-        if (!replayMode_ && hasTradeListener_) { listener_->onTrade(t); engineListener_->onTrade(t); }
+        if (!muted_ && hasTradeListener_) { listener_->onTrade(t); engineListener_->onTrade(t); }
 
         // After the execution, before either side is torn down — both
         // pointers are still valid here, and a fully-filled order is skipped
@@ -3493,7 +3513,7 @@ void OrderBook::uncrossLocked() {
     // Cancel any LOC orders that did not fill at the uncross price.
     cancelLocOrders();
 
-    if (report.volume > 0 && !replayMode_) listener_->onUncross(report);
+    if (report.volume > 0 && !muted_) listener_->onUncross(report);
 }
 
 void OrderBook::cancelAuctionMarketOrders() {
@@ -3982,6 +4002,13 @@ RejectReason OrderBook::restoreOrder(OrderId orderId, ParticipantId participantI
     std::unique_lock<std::mutex> lock(bookLock_);
     if (qty == 0) return RejectReason::InvalidQuantity;
     if (orderLookup_.find(orderId)) return RejectReason::DuplicateOrderId;
+    // Putting an order back is nobody's news, and draws no event number: the
+    // checkpoint's Counters record carries the book's next one.
+    struct Muted {
+        bool& flag; const bool was;
+        ~Muted() { flag = was; }
+    } muted{muted_, muted_};
+    muted_ = true;
 
     const TradingState state =
         tradingState_ == TradingState::Halted ? preHaltState_ : tradingState_;

@@ -148,6 +148,7 @@ private:
     double t0_{0};
     std::string scheduleSpec_;
     uint64_t kills_{0};
+    uint64_t regenerated_{0};   // reports the restarts had to make again
     double bootSecMax_{0};
     std::vector<std::string> endNotes_;
     std::set<std::string> statesSeen_;
@@ -475,7 +476,9 @@ void Soak::crashRestart() {
     event("caught up after kill -9 #" + std::to_string(kills_) + " in " +
           std::to_string(long(monoSec() - tKill)) + " s; so far, acked orders whose reports a crash lost: " +
           std::to_string(orphans) + " resting, " + std::to_string(ended) + " ended; models corrected " +
-          std::to_string(corrected));
+          std::to_string(corrected) + "; reports the restart had to make again " +
+          std::to_string(d->regenerated));
+    regenerated_ += d->regenerated;
     sh_.load = true;
 }
 
@@ -730,7 +733,8 @@ int Soak::judge() {
     o << "achieved rate " << fmt(double(sum.sent) / std::max(1.0, cfg_.minutes * 60)) << " requests/s\n";
     o << "kill -9 restarts " << kills_ << "; acked orders whose reports a crash lost: "
       << sum.orphanResting << " still resting, " << sum.endedUnreported << " ended; models corrected "
-      << sum.leavesCorrected << "; requests in flight at a kill " << sum.inflightAtCrash
+      << sum.leavesCorrected << "; reports made again from the journal " << regenerated_
+      << "; requests in flight at a kill " << sum.inflightAtCrash
       << "; slowest boot " << fmt(bootSecMax_) << " s\n";
     o << "book rejects " << sum.bookRejects << ", cancels of an order already gone "
       << sum.cancelsNotFound << ", DAY orders cancelled by the close " << sum.dayCancels

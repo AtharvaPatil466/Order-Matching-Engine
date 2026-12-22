@@ -8,6 +8,7 @@
 #include "Journal.h"
 #include "MatchingEngine.h"
 #include "OrderBook.h"
+#include "ReportRebuild.h"
 #include "ReportStore.h"
 
 #include <arpa/inet.h>
@@ -283,7 +284,9 @@ struct DurableOrder {
 struct Durable {
     std::map<OrderId, DurableOrder> orders;   // book ids, as the journal replays them
     std::set<OrderId> journaled;              // every order id an AddOrder or Snapshot names
-    std::map<ParticipantId, uint64_t> storeLast;
+    std::map<ParticipantId, uint64_t> storeLast;   // as the crash left the store
+    std::map<ParticipantId, uint64_t> streamEnd;   // once the restart has caught it up
+    uint64_t regenerated{0};
     std::string error;
 };
 
@@ -319,15 +322,8 @@ inline Durable readDurable(const std::string& journal, const std::string& store,
             d.error = "the journal copy could not be opened";
             return d;
         }
-        eng.start();
-        eng.replayJournal();
-        for (size_t s = 0; s < symbols; ++s)
-            eng.getOrderBook(SymbolId(s))->forEachOrderLocked([&](const Order& o) {
-                d.orders[o.id] = DurableOrder{SymbolId(s), o.side, o.price, o.remainingQty, o.cumQty};
-            });
-        eng.stop();
-    }
-    {
+        // The restart is to make again what the store lacks: do the same to the
+        // copy, for where each stream must then end.
         ReportStore rs;
         std::string err;
         if (!rs.open(sc, err)) {
@@ -335,6 +331,22 @@ inline Durable readDurable(const std::string& journal, const std::string& store,
             return d;
         }
         for (ParticipantId p : participants) d.storeLast[p] = rs.last(p);
+        ReportRebuild rebuild(rs);
+        eng.setReplayListener(&rebuild);
+        eng.start();
+        eng.replayJournal();
+        eng.setReplayListener(nullptr);
+        if (!rebuild.finish(err)) {
+            d.error = err;
+            return d;
+        }
+        d.regenerated = rebuild.added();
+        for (ParticipantId p : participants) d.streamEnd[p] = rs.last(p);
+        for (size_t s = 0; s < symbols; ++s)
+            eng.getOrderBook(SymbolId(s))->forEachOrderLocked([&](const Order& o) {
+                d.orders[o.id] = DurableOrder{SymbolId(s), o.side, o.price, o.remainingQty, o.cumQty};
+            });
+        eng.stop();
     }
     fs::remove(jc, ec);
     fs::remove(sc, ec);

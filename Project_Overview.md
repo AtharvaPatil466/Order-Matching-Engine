@@ -104,7 +104,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 - **Execution reports.** A `TradeNotification` goes to both sides of every fill; an `OrderUpdateNotification` goes to the owner for every status change, including the engine's own cancels (IOC/FOK/Market remainders, expiry, kill, session end, STP), a post-ack reject, and the outcome of each cancel, modify and replace. They leave only once the journal entry behind them is durable, and never if the journal refused it. <!-- claim:gw-exec-reports --> A session that stops reading is disconnected at 1 MiB of queued output.
 - **Stop elections and replaces.** A stop's election is reported once, as `Triggered` (status value 7 on the wire; not terminal, not an execution), before any fill it makes. A replace is restated before the sweep its new price causes, so its own fills carry the new leaves. (`GatewayExecutionReportTest`, case `elections`)
 - **Report streams** (`--report-store`). Each participant's reports are numbered from 1 with no gaps and written and synced to the store before they leave for any socket. A session that logs in and resumes after N is sent N+1 onward, once and in order, then its live reports, whether it disconnected, was reaped for not reading, or the engine restarted in between (kill -9 included). <!-- claim:gw-report-resume --> A drop-copy credential (`user:secret:ids:drop-copy`, or `*` for every participant) hears every report of the participants it covers, tagged with participant and number, can resume each, and has each order it sends refused. <!-- claim:gw-drop-copy --> A client that never resumes gets the frames it always got. Resume needs participant auth.
-- **What is still not delivered:** without `--report-store`, a report to a participant with no live session is dropped and counted. With it, a report the queue dropped under load never reaches the store, and its participant sees no gap; a report released but not yet stored when the process dies (at most one pass of the event loop) is lost, because replay produces no reports. The library's synchronous `TcpGateway` mode sends no reports.
+- **What is still not delivered:** without `--report-store`, a report to a participant with no live session is dropped and counted. With it and a journal, a stream is a function of the journal, and a restart stores every report a crash kept from the store, once and with its number, before the order port opens. <!-- claim:gw-report-regeneration --> What that cannot bring back is in `docs/Runbook.md` §8, "What can still be lost". The library's synchronous `TcpGateway` mode sends no reports.
 
 ---
 
@@ -343,6 +343,16 @@ Each lane of this round chose a rule where the review did not settle one. They a
 4. The term file is `<journal>.term`, with no flag, and a missing one is taken as a first boot when the journal holds nothing above term 1. Once promotions exist (phase 1), a missing file should refuse instead unless the operator says the node is new.
 5. A checkpoint that does not account for every entry appended is refused; `Journal::commitRewrite` used to discard what was appended in between (the engine never asked it to).
 
+**Lane reports** (execution reports as a function of the journal)
+1. A participant's reports are numbered in the order of the journal records behind them, and within a record in the order the book told them. The wire is unchanged: numbers stay dense per participant.
+2. An update no record causes (a post-only or FOK refusal, a cancel of an unknown order) gets an `Outcome` record when a report store is open, so the journal grows by one record per refusal. The alternative, leaving such reports unnumbered, would lose them in a crash.
+3. A stored report carries its record's timestamp, not the time the worker told it, so a replay makes the same bytes.
+4. `Accepted` is told once the order's record stands, after any expiry that record's request recorded first; it used to be told before.
+5. The store records its place with a mark at the end of each flush, not with an index on every report: the layout does not change, so an old store opens and an older build still reads a new one.
+6. A checkpoint waits for the store, and is refused if the store has failed: a journal that grows is preferred to a report that cannot be made again.
+7. A store and a journal that do not belong together are not reconciled by guesswork: the store is marked at the journal's end and logged, and the boot goes on.
+8. With a store and a journal a full report queue spills to memory instead of dropping, since a dropped report would shift every later number.
+
 ---
 
 ## 10. Known gaps
@@ -357,7 +367,7 @@ Open on this commit.
 - Pro-rata and market-maker roles cannot be enabled in the binary.
 
 **Order entry**
-- Without `--report-store` reports to an absent session are lost. With it: a report dropped on a full queue leaves no mark in its participant's stream; reports released but not yet stored when the process dies are lost, and the journal cannot regenerate them (replay emits no events); a lockstep client still waits for about two syncs per order (below, lane pipeline).
+- Without `--report-store` reports to an absent session are lost. With it: a store deleted after a checkpoint cannot be made again, a replaced journal that has grown past the store's last mark is not noticed, and a replica started from a checkpoint would need each stream's count to number on (lane reports); a lockstep client still waits for about two syncs per order (below, lane pipeline).
 - Admin reads of a book (`/book`, `/audit`, `/auction`, `/otr`) take that book's lock and wait behind its worker. While the worker is saturated a read is slowed by orders of magnitude, though not starved (seen once in a local flood on Linux, not recorded as a measurement).
 - Refusal and "no such order" updates from the engine carry sequence id 0.
 - An early return in `main` after `startAsync` destroys the gateway before the workers stop (error paths only).

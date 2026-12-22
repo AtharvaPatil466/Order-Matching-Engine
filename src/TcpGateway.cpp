@@ -68,6 +68,7 @@ TcpGateway::TcpGateway(MatchingEngine& engine)
 
 TcpGateway::~TcpGateway() {
     stop();
+    if (ordered_) engine_.setCheckpointGate(nullptr);
     for (int& fd : wakePipe_) {
         if (fd >= 0) close(fd);
         fd = -1;
@@ -75,13 +76,23 @@ TcpGateway::~TcpGateway() {
 }
 
 bool TcpGateway::openReportStore(const std::string& path, std::string& error) {
-    if (running_ || store_) {
-        error = "report store " + path + ": open it once, before start()";
+    auto store = std::make_unique<ReportStore>();
+    return store->open(path, error) && adoptReportStore(std::move(store), error);
+}
+
+bool TcpGateway::adoptReportStore(std::unique_ptr<ReportStore> store, std::string& error) {
+    // The workers read store_ and ordered_ with no lock.
+    if (running_ || store_ || engine_.isAsync()) {
+        error = "report store: open it once, before the engine's workers start";
         return false;
     }
-    auto store = std::make_unique<ReportStore>();
-    if (!store->open(path, error)) return false;
     store_ = std::move(store);
+    ordered_ = reports_ && engine_.getJournal();
+    if (ordered_) {
+        releasedThrough_ = engine_.durableIndex();
+        storedThrough_.store(releasedThrough_, std::memory_order_release);
+        engine_.setCheckpointGate([this](uint64_t index) { return storeReportsThrough(index); });
+    }
     return true;
 }
 
@@ -159,15 +170,10 @@ bool TcpGateway::start(uint16_t port, int backlog) {
         setNonBlocking(shutdownPipe_[0]);
         addToEventLoop(shutdownPipe_[0]);
     }
-    // And one for work: without it the loop would find a finished sync only at
-    // its 10 ms poll timeout. Kept open until the destructor, so a thread that
-    // wakes a stopped gateway writes into a pipe nobody reads, never a closed fd.
-    if (wakePipe_[0] < 0 && pipe(wakePipe_) == 0) {
-        setNonBlocking(wakePipe_[0]);
-        setNonBlocking(wakePipe_[1]);
-    }
     if (wakePipe_[0] >= 0) addToEventLoop(wakePipe_[0]);
 
+    std::lock_guard<std::mutex> standIn(standInMu_);
+    stopped_ = false;
     running_ = true;
     if (store_) {
         storeSyncQuit_ = false;
@@ -179,6 +185,9 @@ bool TcpGateway::start(uint16_t port, int backlog) {
 
 void TcpGateway::stop() {
     if (!running_) return;
+    // A checkpoint that needs reports stored does not stand in for the event
+    // thread until that thread is gone and what it left is stored.
+    std::lock_guard<std::mutex> standIn(standInMu_);
     running_ = false;
 
     // Wake event loop immediately via self-pipe
@@ -191,6 +200,7 @@ void TcpGateway::stop() {
     // Reports a request released in the loop's last pass are stored, so a
     // resume after the restart finds them.
     drainReportStore();
+    stopped_ = true;
 
     // Now safe to clean up — event loop is no longer running
     {
@@ -1049,6 +1059,15 @@ void TcpGateway::enableExecutionReports(size_t queueSlots) {
     if (queueSlots == 0 || (queueSlots & (queueSlots - 1)) != 0)
         throw std::invalid_argument("TcpGateway: report queue slots must be a power of two");
     reports_ = std::make_unique<MpscQueue<Report>>(queueSlots);
+    // A pipe for work: without it the loop would find a finished sync only at
+    // its 10 ms poll timeout. Opened here, before the workers run, since a
+    // sweep's step end can wake the loop before start(). Kept open until the
+    // destructor, so a thread that wakes a stopped gateway writes into a pipe
+    // nobody reads, never a closed fd.
+    if (pipe(wakePipe_) == 0) {
+        setNonBlocking(wakePipe_[0]);
+        setNonBlocking(wakePipe_[1]);
+    }
     for (SymbolId sym : engine_.symbolIds()) {
         OrderBook* book = engine_.getOrderBook(sym);
         if (!book) continue;
@@ -1060,7 +1079,7 @@ void TcpGateway::enableExecutionReports(size_t queueSlots) {
         // Orders already resting (replayed) report their fills from where
         // they stand. The workers have not started, so the walk is safe.
         book->forEachOrder([&](const Order& o) {
-            legs_[o.id] = Leg{o.cumQty, o.remainingQty};
+            builder_.rest(sym, o.id, o.cumQty, o.remainingQty);
         });
         book->setEventListener(tap.get());
         taps_.push_back(std::move(tap));
@@ -1085,8 +1104,23 @@ void TcpGateway::capture(BookTap& tap, Report::Kind kind, const E& e) {
     Report r;
     r.kind = kind;
     r.worker = static_cast<uint32_t>(engine_.workerOf(tap.symbol));
+    r.symbol = tap.symbol;
     r.downstream = tap.downstream;
     r.event = e;
+    if (ordered_) {
+        MatchingEngine::RecordRef record = engine_.currentRecord();
+        if constexpr (std::is_same_v<E, OrderUpdate>) {
+            // A cancel's record causes no refusal: that is of the order whose
+            // admission came after an expiry (a peg with nothing left to follow).
+            if (record.index == 0 || (record.cancel && e.status == OrderStatus::Rejected))
+                record = engine_.recordOutcome(tap.symbol, e);
+        }
+        r.index = record.index;
+        r.time = record.time;
+        r.control = engine_.stepRecords().control;
+        enqueueOrdered(r);
+        return;
+    }
     if (reports_->push(r)) return;
     reportsDropped_.fetch_add(1, std::memory_order_relaxed);
     // The feed behind this book has a hole: resync it (queueResyncs).
@@ -1131,7 +1165,16 @@ void TcpGateway::onStepEnd(size_t worker) {
     if (r.synced && r.durable && booksAwaitingResync_.load(std::memory_order_acquire) != 0)
         queueResyncs(worker);
     if (stepEndWindow_) [[unlikely]] stepEndWindow_(worker);
-    if (!reports_->push(r)) {
+    if (ordered_) {
+        const MatchingEngine::StepRecords step = engine_.stepRecords();
+        r.first = step.first;
+        // Halted: nothing this step did may be answered as durable.
+        r.index = journal && journal->halted() ? MatchingEngine::kNeverDurable : step.last;
+        r.control = step.control;
+        enqueueOrdered(r);
+        // Before the wake below, so the pass it brings finds the step closed.
+        engine_.closeStep(worker);
+    } else if (!reports_->push(r)) {
         reportsDropped_.fetch_add(1, std::memory_order_relaxed);
         if (r.synced && running_.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lock(lostMu_);
@@ -1174,8 +1217,178 @@ void TcpGateway::queueResyncs(size_t worker) {
     }
 }
 
+TcpGateway::Lane& TcpGateway::lane(size_t worker) {
+    std::call_once(lanesOnce_, [this] {
+        laneCount_ = engine_.workerCount();
+        lanes_ = std::make_unique<Lane[]>(laneCount_);
+    });
+    return lanes_[worker];
+}
+
+// Worker thread. A report dropped here would shift every later number of its
+// stream away from what a replay gives, so a full queue spills. What it can
+// hold is what the workers were asked to do and the event thread has not yet
+// told: at most kMaxWaitingAnswers requests per session, and the sweeps.
+void TcpGateway::enqueueOrdered(Report& r) {
+    Lane& l = lane(r.worker);
+    // An event of no record (a halted journal's, a kNeverDurable step end) never
+    // goes under one already handed over: a lane is in index order.
+    l.lastIndex = r.index = std::max(r.index, l.lastIndex);
+    if (l.spilling.load(std::memory_order_acquire) || !reports_->push(r)) {
+        std::lock_guard<std::mutex> lock(l.mu);
+        if (!l.spilling.load(std::memory_order_relaxed)) {
+            l.spillFrom = l.pushed.load(std::memory_order_relaxed);
+            l.spilling.store(true, std::memory_order_release);
+        }
+        l.spill.push_back(r);
+    }
+    l.pushed.store(l.pushed.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+}
+
+void TcpGateway::take(Lane& l, Report& r) {
+    ++l.popped;
+    l.seenIndex = r.index;
+    l.inControl = r.control && r.kind != Report::Kind::StepEnd;
+    if (r.kind == Report::Kind::StepEnd) {
+        l.endedIndex = r.index;
+        l.steps.push_back({r.first, r.index, r.taken, r.synced, r.durable});
+    } else {
+        l.events.push_back(std::move(r));
+    }
+}
+
+void TcpGateway::takeOrdered() {
+    Report r;
+    while (reports_->pop(r)) take(lane(r.worker), r);
+    lane(0);   // laneCount_ is set
+    for (size_t w = 0; w < laneCount_; ++w) {
+        Lane& l = lanes_[w];
+        if (!l.spilling.load(std::memory_order_acquire)) continue;
+        std::vector<Report> spilled;
+        {
+            std::lock_guard<std::mutex> lock(l.mu);
+            // What it queued before it spilled comes first; a slot another
+            // worker has claimed and not filled can still hide some of that.
+            if (l.popped != l.spillFrom) continue;
+            spilled.swap(l.spill);
+            l.spilling.store(false, std::memory_order_release);
+        }
+        for (Report& s : spilled) take(l, s);
+    }
+    if (takenWindow_) [[unlikely]] takenWindow_();
+    releaseInJournalOrder();
+}
+
+// Journal order. The watermark is the first index some event not yet taken, or
+// not yet allowed out, may still have; everything below it is here, durable, and
+// goes out merged by index. It is the least of:
+//   - the first record not known durable;
+//   - each worker's open step: its first record (its latest for a sweep, whose
+//     earlier records' events are all handed over). A worker between requests
+//     has none, so an idle one holds nobody;
+//   - for a worker that has handed over more than was taken, what the last item
+//     taken leaves possible;
+//   - the first record of an ended step that is not all durable: a request's
+//     answer goes out before its reports, and it is not answered yet.
+// Durable is read first: a record it covers was open before it was durable
+// (MatchingEngine::Step), so its step is seen open, or closed, and then what it
+// handed over is counted in `pushed`.
+//
+// Answers do not wait for the watermark, only for their own step to be durable,
+// which another worker's sync can make it. The last worker to close a step wakes
+// this thread, so what an open step held never waits for further traffic.
+//
+// Once the journal halts, the watermark stops at the first step it refused:
+// what is durable past that is told by the restart that replays it.
+void TcpGateway::releaseInJournalOrder() {
+    constexpr uint64_t kNever = MatchingEngine::kNeverDurable;
+    const uint64_t durable = engine_.durableIndex();
+    uint64_t watermark = durable + 1;
+    for (size_t w = 0; w < laneCount_; ++w) {
+        const Lane& l = lanes_[w];
+        if (const uint64_t open = engine_.openRecord(w)) watermark = std::min(watermark, open);
+        if (l.pushed.load(std::memory_order_acquire) == l.popped) continue;
+        watermark = std::min(watermark, l.inControl ? l.seenIndex
+                                                    : l.endedIndex + (l.endedIndex != kNever));
+    }
+    for (size_t w = 0; w < laneCount_; ++w) {
+        Lane& l = lanes_[w];
+        while (!l.steps.empty() && l.steps.front().last <= durable) {
+            releaseAnswers(w, l.steps.front().taken, true);
+            l.steps.pop_front();
+        }
+        // A refused sync answers for every step it covers.
+        const auto refused = std::find_if(l.steps.rbegin(), l.steps.rend(),
+                                          [](const Mark& m) { return m.synced && !m.durable; });
+        if (refused != l.steps.rend()) {
+            const uint64_t through = refused->taken;
+            releaseAnswers(w, through, false);
+            haltedAt_ = std::min(haltedAt_, durable + 1);
+            while (!l.steps.empty()) {
+                const Mark m = l.steps.front();
+                l.steps.pop_front();
+                if (m.first != 0) haltedAt_ = std::min(haltedAt_, m.first);
+                if (m.synced && !m.durable && m.taken >= through) break;
+            }
+        }
+        if (!l.steps.empty() && l.steps.front().first != 0)
+            watermark = std::min(watermark, l.steps.front().first);
+    }
+    watermark = std::min(watermark, haltedAt_);
+    // ponytail: a scan of the workers per record; a heap if one runs many.
+    for (;;) {
+        Lane* next = nullptr;
+        for (size_t w = 0; w < laneCount_; ++w) {
+            Lane& l = lanes_[w];
+            if (!l.events.empty() && l.events.front().index < watermark &&
+                (!next || l.events.front().index < next->events.front().index))
+                next = &l;
+        }
+        if (!next) break;
+        const uint64_t index = next->events.front().index;
+        // Between two records only: a flush is marked with the last whole one.
+        releasedThrough_ = std::max(releasedThrough_, index - (index != 0));
+        if (released_.size() >= kMaxReleasedPerSync) releaseReports();
+        while (!next->events.empty() && next->events.front().index == index) {
+            deliver(next->events.front());
+            next->events.pop_front();
+        }
+    }
+    if (watermark != 0) releasedThrough_ = std::max(releasedThrough_, watermark - 1);
+    if (haltedAt_ == kNever) return;
+    for (size_t w = 0; w < laneCount_; ++w)
+        while (!lanes_[w].events.empty() && lanes_[w].events.back().index >= haltedAt_) {
+            lanes_[w].events.pop_back();
+            reportsWithheld_.fetch_add(1, std::memory_order_relaxed);
+        }
+}
+
+// The checkpoint's thread, before it drops the records through `index`.
+bool TcpGateway::storeReportsThrough(uint64_t index) {
+    engine_.syncDurableIndex();
+    while (storedThrough_.load(std::memory_order_acquire) < index) {
+        const Journal* j = engine_.getJournal();
+        if (store_->failed() || !j || j->halted()) return false;
+        if (std::unique_lock<std::mutex> standIn(standInMu_, std::try_to_lock);
+            standIn && !running_) {
+            // No event thread. Before start(), skip this checkpoint. After
+            // stop(), do its work here (a sweep or a session change since), for
+            // the reports alone: the market-data feed has ended its session.
+            if (!stopped_) return false;
+            pumpReports();
+            drainReportStore();
+        } else {
+            wakeForWork();
+        }
+        if (storedThrough_.load(std::memory_order_acquire) >= index) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
 void TcpGateway::pumpReports() {
     if (!reports_) return;
+    if (ordered_) return takeOrdered();
     Report r;
     while (reports_->pop(r)) {
         if (r.worker >= held_.size()) held_.resize(r.worker + 1);
@@ -1254,6 +1467,7 @@ void TcpGateway::answerWhatWasRead() {
     const bool durable = engine_.syncJournalForReports();
     for (size_t w = 0; w < awaited_.size(); ++w)
         releaseAnswers(w, engine_.requestsTaken(w), durable);
+    if (ordered_) pumpReports();   // what that sync made durable
 }
 
 void TcpGateway::releaseLostStepEnds() {
@@ -1285,19 +1499,23 @@ void TcpGateway::resumePausedReads() {
 }
 
 void TcpGateway::deliver(const Report& r) {
-    EventListener* down = r.downstream;
+    EventListener* down = stopped_ ? nullptr : r.downstream;   // storeReportsThrough
     switch (r.kind) {
     case Report::Kind::Trade: {
         const Trade& t = std::get<Trade>(r.event);
         if (down) down->onTrade(t);
-        deliverTrade(t, t.buyOrderId, Side::Buy);
-        deliverTrade(t, t.sellOrderId, Side::Sell);
+        for (const Side side : {Side::Buy, Side::Sell}) {
+            const auto report = builder_.fill(
+                t, side == Side::Buy ? t.buyOrderId : t.sellOrderId, side, r.time);
+            sendToParticipant(report.participant, report.resp);
+        }
         break;
     }
     case Report::Kind::Update: {
         const OrderUpdate& u = std::get<OrderUpdate>(r.event);
         if (down) down->onOrderUpdate(u);
-        deliverUpdate(u);
+        const auto report = builder_.update(u, r.symbol, r.time);
+        sendToParticipant(report.participant, report.resp);
         break;
     }
     case Report::Kind::MarketData:
@@ -1320,16 +1538,19 @@ void TcpGateway::deliver(const Report& r) {
     }
 }
 
-void TcpGateway::deliverTrade(const Trade& t, OrderId own, Side side) {
-    Leg& leg = legs_[own];
+ExecutionReports::Report ExecutionReports::fill(const Trade& t, OrderId own, Side side,
+                                               uint64_t recordTime) {
+    Leg& leg = legs_[t.symbolId][own];
     leg.cum += t.quantity;
     leg.leaves = leg.leaves > t.quantity ? leg.leaves - t.quantity : 0;
 
-    GatewayResponse resp{};
+    Report report{gatewayOrderOwner(own), {}};
+    GatewayResponse& resp = report.resp;
     resp.type = GatewayResponse::Type::TradeNotification;
     resp.orderId = clientOrderId(own);
     resp.sequenceId = t.sequenceNumber;
     resp.trade = t;
+    if (recordTime != 0) resp.trade.timestamp = recordTime;
     // The contra side stays anonymous.
     if (side == Side::Buy) {
         resp.trade.buyOrderId = resp.orderId;
@@ -1345,18 +1566,29 @@ void TcpGateway::deliverTrade(const Trade& t, OrderId own, Side side) {
     resp.orderUpdate.filledQty = leg.cum;
     resp.orderUpdate.remainingQty = leg.leaves;
     resp.orderUpdate.lastFillPrice = t.price;
-    resp.orderUpdate.timestamp = t.timestamp;
+    resp.orderUpdate.timestamp = resp.trade.timestamp;
     resp.orderUpdate.sequenceNumber = t.sequenceNumber;
-    sendToParticipant(gatewayOrderOwner(own), resp);
+    return report;
 }
 
-void TcpGateway::deliverUpdate(const OrderUpdate& u) {
-    if (isTerminalStatus(u.status)) {
-        legs_.erase(u.orderId);
-    } else {
-        legs_[u.orderId] = Leg{u.filledQty, u.remainingQty};
-    }
-    GatewayResponse resp{};
+// Whether `u` is the last the book says of an order it holds. A new order
+// refused at admission is told Rejected under its id, which may be a live
+// order's (a duplicate, or one refused before the duplicate check for its
+// price or its risk). These two reasons refuse an order already Accepted; a
+// rest outside the book's range does too, and its Cancelled follows.
+static bool endsOrder(const OrderUpdate& u) {
+    if (u.status != OrderStatus::Rejected) return isTerminalStatus(u.status);
+    return u.rejectReason == RejectReason::FOKInsufficientLiquidity ||
+           u.rejectReason == RejectReason::JournalHalted;
+}
+
+ExecutionReports::Report ExecutionReports::update(const OrderUpdate& u, SymbolId symbol,
+                                                 uint64_t recordTime) {
+    if (endsOrder(u)) legs_[symbol].erase(u.orderId);
+    else if (u.status != OrderStatus::Rejected)
+        legs_[symbol][u.orderId] = Leg{u.filledQty, u.remainingQty};
+    Report report{gatewayOrderOwner(u.orderId), {}};
+    GatewayResponse& resp = report.resp;
     resp.type = GatewayResponse::Type::OrderUpdateNotification;
     resp.orderId = clientOrderId(u.orderId);
     resp.rejectReason = clientVisibleReason(u.rejectReason);
@@ -1364,7 +1596,8 @@ void TcpGateway::deliverUpdate(const OrderUpdate& u) {
     resp.orderUpdate = u;
     resp.orderUpdate.orderId = resp.orderId;
     resp.orderUpdate.rejectReason = resp.rejectReason;
-    sendToParticipant(gatewayOrderOwner(u.orderId), resp);
+    if (recordTime != 0) resp.orderUpdate.timestamp = recordTime;
+    return report;
 }
 
 bool TcpGateway::serves(const ClientState& state, ParticipantId p) const {
@@ -1382,7 +1615,7 @@ void TcpGateway::sendToParticipant(ParticipantId p, const GatewayResponse& resp)
         return;
     }
     released_.push_back({p, seq, resp});
-    if (released_.size() >= kMaxReleasedPerSync) releaseReports();
+    if (!ordered_ && released_.size() >= kMaxReleasedPerSync) releaseReports();
 }
 
 // A sync that has finished sends its reports, in release order; then what was
@@ -1394,6 +1627,7 @@ void TcpGateway::releaseReports() {
         storeSyncDone_.store(0, std::memory_order_relaxed);
         storeSyncing_ = false;
         if (store_->endFlush(done == 1)) {
+            storedThrough_.store(syncingThrough_, std::memory_order_release);
             for (const Released& r : syncing_) sendReport(r.participant, r.resp, r.seq);
         } else {
             // The store failed: what it took and what it buffered since are gone.
@@ -1403,13 +1637,18 @@ void TcpGateway::releaseReports() {
         }
         syncing_.clear();
     }
-    if (released_.empty()) return;
-    if (!store_->beginFlush()) {        // failed: nothing more is stored or sent
+    if (released_.empty()) {            // every record released so far is told and stored
+        if (ordered_ && !store_->failed())
+            storedThrough_.store(releasedThrough_, std::memory_order_release);
+        return;
+    }
+    if (!store_->beginFlush(ordered_ ? releasedThrough_ : 0)) {   // failed: nothing more is stored or sent
         reportsWithheld_.fetch_add(released_.size(), std::memory_order_relaxed);
         released_.clear();
         return;
     }
     syncing_.swap(released_);
+    syncingThrough_ = releasedThrough_;
     storeSyncing_ = true;
     {
         std::lock_guard<std::mutex> lock(storeSyncMu_);

@@ -763,7 +763,10 @@ int main(int argc, char* argv[]) {
         }
         // The ITCH feed fills datagrams; each pass of the event loop sends what it
         // holds (ItchVenueFeed::tick), so no message waits longer than one pass.
-        if (ItchVenueFeed* f = itchFeed.get()) gateway.setTickHandler([f] { f->tick(); });
+        if (ItchVenueFeed* f = itchFeed.get()) {
+            gateway.setTickHandler([f] { f->tick(); });
+            gateway.setLoopEndHandler([f] { f->releasePublishThread(); });
+        }
         return true;
     };
     const auto startWorkers = [&] {

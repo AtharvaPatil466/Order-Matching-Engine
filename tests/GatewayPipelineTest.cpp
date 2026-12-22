@@ -514,6 +514,34 @@ void aStopAnswersWhatItRead() {
 
 }  // namespace
 
+// Stopping with market data still to deliver: stop()'s caller delivers it, after
+// the event thread gave the feed up. OrderEngine's ITCH publisher asserts one
+// thread at a time, so a SIGTERM just then aborted it before its checkpoint.
+void theFeedIsHandedOverBeforeAStopDeliversTheRest() {
+    struct Feed : EventListener {
+        std::atomic<bool> handedOver{false};
+        std::thread::id stopper = std::this_thread::get_id();
+        int before{0}, after{0};   // what the stopping thread delivered
+        void onOrderUpdate(const OrderUpdate&) override {
+            if (std::this_thread::get_id() != stopper) return;
+            ++(handedOver ? after : before);
+        }
+    } feed;
+    Venue v(false, Journal::SyncPolicy::Immediate, 0, &feed);
+    v.gateway.setLoopEndHandler([&] { feed.handedOver = true; });
+    // The step ends once the event thread is gone, so nobody else can take it.
+    TcpGatewayTestAccess::setStepEndWindow(v.gateway, [&](size_t) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!feed.handedOver && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+    });
+    v.start();
+    CHECK(v.engine.submitOrder(0, 1, 1, Side::Buy, 100, 10, OrderType::Limit).isAccepted(), "submit");
+    v.gateway.stop();
+    CHECK(feed.before == 0, "the stopping thread published before the event thread gave the feed up");
+    CHECK(feed.after == 1, "the last update was delivered");
+    std::puts("PASS theFeedIsHandedOverBeforeAStopDeliversTheRest");
+}
+
 int main(int argc, char** argv) {
     // One case by name, or every case.
     const std::string only = argc > 1 ? argv[1] : "";
@@ -536,6 +564,7 @@ int main(int argc, char** argv) {
          }},
         {"disconnect", anAnswerOutlivingItsSessionGoesNowhere},
         {"stop", aStopAnswersWhatItRead},
+        {"handover", theFeedIsHandedOverBeforeAStopDeliversTheRest},
     };
     for (const auto& [name, run] : cases)
         if (only.empty() || only == name) run();

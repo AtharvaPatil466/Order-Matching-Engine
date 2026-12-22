@@ -7,14 +7,19 @@
 // function instead of each carrying its own copy of it.
 
 #include "CliFlags.h"
+#include "DurableFile.h"
 #include "Journal.h"
 #include "MatchingEngine.h"
 #include "TermStore.h"
 
 #include <cstddef>
+#include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <string>
+
+#include <unistd.h>
 
 namespace OrderMatcher {
 
@@ -32,10 +37,28 @@ namespace OrderMatcher {
 // The node's term (TermStore.h) lives beside the journal, in <journal>.term.
 // `policy` is when appends reach the disk (see MatchingEngine::enableJournal):
 // the order-entry binary passes Immediate so that its acks are durable.
+//
+// `follow`: this node is a standby (Standby.h). The books stay in replay mode
+// for the records still to come, and the journal gets the standby mark, which
+// refuses every boot without `follow` until a promotion takes it away.
 inline int bootJournal(MatchingEngine& engine, int argc, char** argv,
-                       Journal::SyncPolicy policy = Journal::SyncPolicy::GroupCommit) {
+                       Journal::SyncPolicy policy = Journal::SyncPolicy::GroupCommit,
+                       bool follow = false) {
     const std::string journalPath = flagOrEnv(argc, argv, "--journal", "OB_JOURNAL_PATH");
     if (journalPath.empty()) return 0;
+
+    // Before the journal is opened: nothing of this node's may be appended to a
+    // log it was following, under a term that is still the old primary's.
+    const std::string standbyMark = journalPath + ".standby";
+    if (!follow && ::access(standbyMark.c_str(), F_OK) == 0) {
+        std::cerr << "[Engine] FATAL: " << journalPath << " is a standby's (" << standbyMark
+                  << " exists).\n"
+                  << "        Started as a primary it would write under the old primary's term, and\n"
+                  << "        two nodes could then take orders in one term. Refusing to start. Start\n"
+                  << "        it with --standby-of and promote it (POST /promote), which writes a new\n"
+                  << "        term first and removes the mark.\n";
+        return 1;
+    }
 
     // A journal we cannot safely append to is not the same as no journal.
     // Starting anyway would serve an empty or partial book while the real
@@ -52,6 +75,19 @@ inline int bootJournal(MatchingEngine& engine, int argc, char** argv,
         return 1;
     }
     std::cout << "[Engine] Journal enabled at " << journalPath << "\n";
+    if (follow) {
+        if (engine.getJournal()->formatVersion() < JOURNAL_FORMAT_CURRENT) {
+            std::cerr << "[Engine] FATAL: " << journalPath << " is in format v3, which has no terms:\n"
+                      << "        a standby cannot follow with it. Copy the primary's journal once the\n"
+                      << "        primary has rewritten its own (any clean stop does).\n";
+            return 1;
+        }
+        if (const char* what = replaceFileDurably(standbyMark, "ob-standby v1\n")) {
+            std::cerr << "[Engine] FATAL: standby mark " << standbyMark << ": " << what << ": "
+                      << std::strerror(errno) << ". Refusing to start.\n";
+            return 1;
+        }
+    }
 
     // Records are written under this node's term. No file is a first boot, at
     // term 1. The term is never taken from the journal: one that holds a higher
@@ -156,7 +192,7 @@ inline int bootJournal(MatchingEngine& engine, int argc, char** argv,
                      "         way back, copy the file now (docs/Runbook.md, upgrades).\n";
     }
 
-    const size_t replayed = engine.replayJournal();
+    const size_t replayed = engine.replayJournal(/*finish=*/!follow);
 
     // A checkpoint order replay could not put back has no other record: the
     // checkpoint replaced the journal that held its history. Serving the book

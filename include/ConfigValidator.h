@@ -472,10 +472,10 @@ inline void validateGatewayBind(const std::string& bind, bool allowPlaintext,
 // OrderEngine speaks no TLS: both ends stay on loopback behind the sidecars in
 // deploy/tls unless --replicate-allow-plaintext, as the order port does.
 struct ReplicationFlags {
-    std::string clusterId;           // --cluster-id S             (OB_CLUSTER_ID)
-    std::string nodeId;              // --node-id S                (OB_NODE_ID)
-    std::string listen;              // --replicate-listen IP:PORT (OB_REPLICATE_LISTEN)
-    std::string standbyOf;           // --standby-of IP:PORT       (OB_STANDBY_OF)
+    std::string clusterId{};         // --cluster-id S             (OB_CLUSTER_ID)
+    std::string nodeId{};            // --node-id S                (OB_NODE_ID)
+    std::string listen{};            // --replicate-listen IP:PORT (OB_REPLICATE_LISTEN)
+    std::string standbyOf{};         // --standby-of IP:PORT       (OB_STANDBY_OF)
     bool allowPlaintext = false;     // --replicate-allow-plaintext
     bool journalWaived = false;      // --no-journal
     bool adminAuthDisabled = false;  // --admin-no-auth

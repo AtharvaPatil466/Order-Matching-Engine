@@ -238,7 +238,7 @@ bool Soak::setup(std::string& err) {
     csv_ << "t_s,epoch,restart,states,rss_kb,fds,threads,requests,acks,errors,reports,"
             "dropcopy_reports,dropcopy_lag,rtt_n,rtt_p50_us,rtt_p99_us,rtt_p999_us,rtt_max_us,"
             "journal_bytes,store_bytes,itch_store_bytes,reports_stored,live_orders,"
-            "reports_dropped,store_failed,queue_dropped,backpressure,rate_limited,itch_halted,"
+            "reports_dropped,reports_withheld,store_failed,queue_dropped,backpressure,rate_limited,itch_halted,"
             "itch_store_failed,journal_write_failures,books_awaiting_resync,undelivered,"
             "resumes_served,reports_replayed,dropcopy_sessions,dropcopy_disconnects,"
             "participant_reconnects,itch_messages,itch_gaps\n";
@@ -413,6 +413,7 @@ void Soak::sample(bool restarted) {
     // Counters that mean something was lost; each must stay 0.
     const std::vector<std::pair<std::string, long long>> loss = {
         {"reports_dropped", jsonNum(m, "gatewayReportsDropped")},
+        {"reports_withheld", jsonNum(m, "gatewayReportsWithheld")},
         {"store_failed", jsonNum(m, "gatewayReportStoreFailed")},
         {"queue_dropped", jsonNum(m, "queueDropped")},
         {"backpressure", jsonNum(m, "backpressureRejected")},

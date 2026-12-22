@@ -303,7 +303,7 @@ for your replay time.
 |---|---|---|
 | `GET /health` | none | `{"status":"ok"}` |
 | `GET /readyz` | none | 200 `{"status":"ready"}`, or 503 before the engine is ready |
-| `GET /metrics` | token | JSON: `submitted`, `processed`, `rateLimited`, `backpressureRejected`, `queueDropped`, `pendingOrders`, the order port's `gatewayReportsDropped`, `gatewaySnapshotsQueued`, `gatewayBooksAwaitingResync`, the report streams' counters (§8, "Report streams"), with `--itch-dest` the ITCH feed's counters (§8), and `e2eLatency` percentiles in ns |
+| `GET /metrics` | token | JSON: `submitted`, `processed`, `rateLimited`, `backpressureRejected`, `queueDropped`, `pendingOrders`, the order port's `gatewayReportsDropped`, `gatewayReportsWithheld`, `gatewayReportsUndelivered`, `gatewaySnapshotsQueued`, `gatewayBooksAwaitingResync`, the report streams' counters (§8, "Report streams"), with `--itch-dest` the ITCH feed's counters (§8), and `e2eLatency` percentiles in ns |
 | `GET /prometheus` | token | Text exposition of the metrics registry, then every counter `/metrics` lists by name (the order port's and the ITCH feed's), untyped, under the same name |
 | `GET /book?symbolId=N` | token | 10 levels per side and the last trade; 503 `journal_halted` while the journal is halted (§7) |
 | `GET /auction?symbolId=N` | token | Trading state and indicative auction price, paired and imbalance quantity; 503 while halted |
@@ -661,6 +661,23 @@ level; the reader is right again from there. A subscriber that falls a lap
 behind the ring (`[GAP]` in `MdSubscriber`) gets no snapshot on demand: it has
 nothing to resync from until the next such snapshot or a restart.
 
+### Heartbeats
+
+The order port closes a logged-in session that sends nothing for 60 s. Any
+frame counts; a client with nothing to say sends the heartbeat: a V2 header with
+flag `4` (`GATEWAY_FLAG_HEARTBEAT`) and no payload, 28 bytes with its length
+prefix (`makeGatewayHeartbeat` in `include/TcpGateway.h`). Every 20 s is ample.
+The answer is an Ack with the heartbeat's `clientRequestId`, in request order:
+it follows the answer of every request sent before it, so a late one means the
+requests ahead of it are waiting too. A client that never sends one is treated
+as before.
+
+With participant auth on, a connection has 60 s from its accept to log in,
+whatever it sends before that: a heartbeat or an order before the login is
+refused with an Error and does not keep the connection. An engine older than
+this frame answers it "Unsupported gateway frame flags" and closes the
+connection, so upgrade the engine before the clients.
+
 ### TLS on the order port
 
 `OrderEngine` speaks no TLS. Its order port listens on `127.0.0.1` and refuses
@@ -669,9 +686,10 @@ client off the host reaches it through a TLS sidecar on the same host:
 stunnel with [`deploy/tls/stunnel.conf`](../deploy/tls/stunnel.conf). That file
 accepts TLS 1.2 and up (1.3 whenever the client offers it) with forward-secret
 AEAD suites only, listens on 9443 and forwards to `127.0.0.1:9001`.
-`docker-compose.yml` runs it as `tls-sidecar` in the engine's network namespace
-and publishes only 9443 for order entry. `GatewayTlsSidecarTest` runs the file
-end to end. The engine logs every client behind the sidecar as `127.0.0.1`;
+`docker-compose.yml` runs it as `tls-sidecar` in the engine's network namespace,
+with a second service for the admin port (§11, "Docker"), and publishes only
+9443 for order entry. `GatewayTlsSidecarTest` runs the file end to end, and
+`scripts/compose_smoke.sh` the compose deployment. The engine logs every client behind the sidecar as `127.0.0.1`;
 stunnel's log has the real address.
 
 Which ports carry what:
@@ -679,7 +697,7 @@ Which ports carry what:
 | Port | Carries | TLS |
 |---|---|---|
 | Order entry (`--gateway-port`, 9001) | Logins (user and secret) and orders | Required: loopback behind this sidecar, or `--gateway-allow-plaintext` on purpose |
-| Admin (`--port`, 8080) | The bearer token, the book, risk state | Loopback by default. The Docker image widens it for probes; put an HTTPS proxy or ingress in front before exposing it beyond the host (not this sidecar) |
+| Admin (`--port`, 8080) | The bearer token, the book, risk state | Loopback by default. Compose serves it as TLS on 8443, on the host's loopback unless `OB_ADMIN_PUBLISH` widens it (§11). The Docker image alone binds it to every interface, in plaintext, for probes: put TLS in front before exposing it beyond the host |
 | ITCH retransmission and snapshots (SoupBinTCP) | Public market data. The login's password field is not checked, so a client need not send one | None needed; loopback by default |
 | ITCH feed and re-requests (MoldUDP64, UDP) | Public market data, no credentials | Not encrypted, by choice: it is what a venue multicasts to every subscriber |
 
@@ -692,15 +710,37 @@ mkdir -p /etc/orderengine/tls
 (
   cd /etc/orderengine/tls
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-      -keyout ca.key -out ca.crt -days 365 -subj "/CN=orderengine-trial-ca"
+      -keyout ca.key -out ca.crt -days 365 -subj "/CN=orderengine-trial-ca" \
+      -addext keyUsage=critical,keyCertSign,cRLSign
   openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
       -keyout server.key -out server.csr -subj "/CN=localhost"
-  printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n' > server.ext
+  printf '%s\n' subjectAltName=DNS:localhost extendedKeyUsage=serverAuth \
+      authorityKeyIdentifier=keyid > server.ext
   openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
       -days 90 -extfile server.ext -out server.crt
   chmod 600 server.key ca.key
 )
 ```
+
+**Who owns the key.** `server.key` belongs to the user stunnel runs as and is
+readable by nobody else. The compose sidecar runs as uid 10001 (no name on the
+host is needed), so there:
+
+<!-- runbook-smoke: skip — for the compose deployment; scripts/compose_smoke.sh runs it that way -->
+```bash
+sudo chown 10001 /etc/orderengine/tls/server.key
+sudo chmod 400 /etc/orderengine/tls/server.key
+sudo chmod 644 /etc/orderengine/tls/server.crt
+sudo chmod 755 /etc/orderengine/tls
+```
+
+A key it cannot read stops the sidecar: `docker compose ps` shows it
+restarting, its log says `Permission denied`, and 9443 and 8443 refuse
+connections. A rotated key needs the same owner before the `SIGHUP`; one it
+cannot read leaves the old certificate in use. Keep `ca.key` out of a
+production directory altogether: the sidecar needs only `server.crt` and
+`server.key`. When you run stunnel yourself, as below, give it a user of its
+own and that user the key.
 
 **Run it.** From a checkout of this repository, on the engine's host: the
 shipped file with the certificate directory pointed at the one above. stunnel
@@ -1129,6 +1169,9 @@ journal refuses them. Free space, stop the engine and start it: the store
 reopens, a torn tail from a crash is cut (`report_store_torn_tail`) and
 the reports withheld in between are made again from the journal, with the
 numbers they would have had. The book and the journal are not affected.
+`gatewayReportsWithheld` counts them; it rises too when the journal refuses a
+write. `gatewayReportsUndelivered` counts reports whose participant had no
+session: with the store on they wait for its resume, without it they are lost.
 
 **After a crash.** With a journal, a stream is a function of it: a participant's
 reports in the order of the records that caused them. A refusal the engine
@@ -1167,6 +1210,7 @@ record; so does a store written by a build with another report layout.
 | `[Journal] HALTED: ... failed`, every request answered `JournalHalted` | Disk space, I/O errors | §7 "Write failures": fix the disk and restart |
 | `[Journal] REFUSING TO APPEND` | The repair line in the message | §7; keep a copy of the file before truncating |
 | Clients cannot connect, or their TLS handshake fails | stunnel's log; `openssl s_client -connect HOST:9443` | §8, "TLS on the order port": the sidecar down, a certificate expired or not naming the host clients dial, or mTLS on without a client certificate |
+| Compose: 9443 and 8443 refuse connections, `tls-sidecar` restarting | `docker compose logs tls-sidecar`: `Permission denied` on `server.key` | The key must be readable by uid 10001 (§8, "Who owns the key") |
 | Webhook alerts never arrive | Startup `[Alert]` line | Only `http://` is delivered; check the sidecar |
 | A client keeps trading after a kill message | Nothing is wrong | The kill is a one-shot cancel, not a halt (§8) |
 | An ITCH subscriber stays behind a gap | Its retransmission requests, `itchRequestsThrottled` | No `--itch-retransmit-port` or `--itch-request-port` means no recovery; a UDP request for a range not held gets no answer; an End of Session (`Z`) answer means the rest of the range is gone, and the books wait for their resync markers (§8, "ITCH market-data feed") |
@@ -1236,11 +1280,18 @@ copy of `config/engine.conf.example`: bands for symbols 0-3, position limits for
 participants 100 and 101) and `OB_JOURNAL_PATH=/app/journal/engine.wal` on a
 volume. `docker-compose.yml` uses `/app/journal/primary.wal`, mounts
 `OB_ENGINE_CONFIG` (default `config/engine.conf.example`) over the image's
-config, publishes 8080 and, for order entry, only 9443: its `tls-sidecar`
-service runs `deploy/tls` in the engine's network namespace in front of the
-engine's `127.0.0.1:9001` (§8, "TLS on the order port"). It requires
-`OB_ADMIN_TOKEN`, `OB_PARTICIPANT_CREDENTIALS_FILE` and `OB_TLS_CERT_DIR` (a
-directory with `server.crt` and `server.key`). Every participant id in the credentials file
+config, and publishes two ports, both TLS. Its `tls-sidecar` service runs
+`deploy/tls` in the engine's network namespace, where the engine's own ports
+stay on `127.0.0.1` in plaintext, unpublished:
+
+| Published | Serves | In front of |
+|---|---|---|
+| 9443, every interface | Order entry (§8, "TLS on the order port") | `127.0.0.1:9001` |
+| 8443, the host's `127.0.0.1` | Admin HTTP (§4) | `127.0.0.1:8080` |
+
+It requires `OB_ADMIN_TOKEN`, `OB_PARTICIPANT_CREDENTIALS_FILE` and
+`OB_TLS_CERT_DIR`: a directory with `server.crt` and `server.key`, the key
+owned by uid 10001 (§8, "Who owns the key"). Every participant id in the credentials file
 needs a position limit in that config, or the engine refuses to start (§3). Its
 `md-subscriber` shares the engine's IPC namespace and reads the `orderbook_md`
 segment the engine creates.
@@ -1251,8 +1302,26 @@ OB_ADMIN_TOKEN=$(openssl rand -hex 32) \
 OB_PARTICIPANT_CREDENTIALS_FILE=/etc/orderengine/participants.cred \
 OB_TLS_CERT_DIR=/etc/orderengine/tls \
     docker compose up -d
-curl -sf http://localhost:8080/health
+curl -sf --cacert /etc/orderengine/tls/ca.crt https://localhost:8443/health
 ```
+
+To scrape or administer it from another host, set `OB_ADMIN_PUBLISH` to the
+address to listen on (`0.0.0.0` for all) and firewall 8443 to the hosts that
+need it: past TLS only the bearer token guards it. The certificate must name
+the host they dial, and Prometheus takes `scheme: https` and
+`tls_config: {ca_file: ...}` in the job of §4. If the sidecar is down, the
+admin port still answers inside:
+`docker compose exec engine-primary curl -s http://localhost:8080/health`.
+
+**Upgrading a deployment that published 8080.** Before `docker compose up -d
+--build`: give `server.key` to uid 10001, or the new sidecar does not start.
+After it, `http://HOST:8080` is gone; point monitoring at `https://HOST:8443`
+and set `OB_ADMIN_PUBLISH` if it runs on another host. Then change
+`OB_ADMIN_TOKEN`: the old one crossed the network unencrypted.
+
+`scripts/compose_smoke.sh` runs this deployment with a throwaway certificate and
+credentials, trades through it and checks what the network can reach; CI runs
+it (the job "Docker compose end to end").
 
 ### Host tuning
 
@@ -1355,7 +1424,7 @@ reports on `/version`.
 |---|---|---|
 | Stream numbers | Every report, on every session | A participant's session or the drop copy sees any number but the last plus one (a gap or a duplicate), or a resume is refused |
 | Drop copy | Every 1024th report of a participant | The drop copy's digest of that participant's reports differs from the participant's own |
-| Loss counters | Each interval (`/metrics`, `/prometheus`) | `gatewayReportsDropped`, `gatewayReportStoreFailed`, `queueDropped`, `itchHalted`, `itchStoreFailed`, `journal_write_failures_total` or `gatewayBooksAwaitingResync` above 0. `rateLimited` and `backpressureRejected` are recorded, not judged: the client is told |
+| Loss counters | Each interval (`/metrics`, `/prometheus`) | `gatewayReportsDropped`, `gatewayReportsWithheld`, `gatewayReportStoreFailed`, `queueDropped`, `itchHalted`, `itchStoreFailed`, `journal_write_failures_total` or `gatewayBooksAwaitingResync` above 0. `rateLimited` and `backpressureRejected` are recorded, not judged: the client is told |
 | After a kill -9 | Once every client has caught up | An acked order with no report is not in the journal; the replayed journal holds an order its owner was told had ended; the store holds fewer reports than a client did; the reports differ from `/book` |
 | RSS | Each interval, per engine life, after `--warmup-min` | RSS less 4 bytes per stored report (the store's index, by design) grows faster than 64 MiB a day or a quarter of the life's first sample, whichever is larger. Judged only on a life that ran 10 min past its warm-up |
 | Open fds, threads | The same | fds more than 4 above the life's first sample, or the thread count moving by more than 2 |
@@ -1384,10 +1453,10 @@ missing" is UDP on loopback, which may drop under load, and is not judged.
 ### What the soak's clients do that yours must too
 
 1. **Send something within every 60 seconds.** The order port closes a
-   participant's session that has sent nothing for 60 s, and the protocol has
-   no heartbeat message: a quiet client reconnects and resumes. A drop copy
-   only listens and is never closed for it, so "drop copy disconnects while
-   the engine was up" should be 0.
+   participant's session that has sent nothing for 60 s. A client with nothing
+   to say sends a heartbeat frame (§8, "Heartbeats"); the soak's send one after
+   20 s of silence. A drop copy only listens and is never closed for it, so
+   "drop copy disconnects while the engine was up" should be 0.
 2. **Drop reports that arrive before a resume's Ack.** A session hears its
    participant's live reports from its login on, and a drop copy every
    participant's. The replay that follows the Ack starts at the resume point

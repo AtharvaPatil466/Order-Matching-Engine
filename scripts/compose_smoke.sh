@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Run the shipped docker-compose.yml end to end, as docs/Runbook.md §11
+# "Docker" says to, and look at it from outside.
+#
+# WHY. Nothing ran compose: the image was built and booted by itself, and the
+# sidecar's config was tested outside its container. What only the deployment
+# decides (which ports the network can reach, who the sidecar runs as, whether
+# that user can read the key) was checked by hand once.
+#
+# Certificates and credentials are generated here and removed at the end, with
+# every container, network, volume and image this run made (project
+# ob-compose-smoke). It refuses to start if the deployment's fixed container
+# names are taken, so it cannot touch a running one.
+#
+# Needs docker compose, openssl, curl and python3; ports 9443 and 8443 free.
+#
+# Usage: scripts/compose_smoke.sh [--no-build]   (--no-build: reuse this project's images,
+#                                                 and keep them)
+
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+BUILD=1
+[ "${1:-}" = "--no-build" ] && BUILD=0
+
+COMPOSE=(docker compose -p ob-compose-smoke -f docker-compose.yml)
+CLIENT=(python3 scripts/compose_smoke_client.py)
+SIDECAR_UID=10001
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+ok()   { echo "  ok  $*"; }
+
+for name in orderengine-primary orderengine-tls orderengine-mdsub; do
+    if docker container inspect "$name" >/dev/null 2>&1; then
+        fail "a container named $name exists; this test will not touch it"
+    fi
+done
+
+# Under HOME, not /tmp: Docker on macOS shares only some directories.
+DIR="$(mktemp -d "$PWD/build-compose-smoke.XXXXXX")"
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    if [ "$rc" -ne 0 ]; then "${COMPOSE[@]}" logs --no-color --tail 40 2>&1 || true; fi
+    local images=()
+    [ "$BUILD" = 1 ] && images=(--rmi local)
+    "${COMPOSE[@]}" down -v --remove-orphans ${images[@]+"${images[@]}"} >/dev/null 2>&1 \
+        || echo "warning: docker compose down failed" >&2
+    rm -rf "$DIR"
+    exit "$rc"
+}
+trap cleanup EXIT
+
+# ── Throwaway certificate and credentials ────────────────────────────────────
+mkdir "$DIR/tls"
+issue() {   # a server certificate for localhost, into $DIR/tls
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -keyout "$DIR/tls/server.key.new" -out "$DIR/server.csr" -subj "/CN=localhost"
+    openssl x509 -req -in "$DIR/server.csr" -CA "$DIR/ca.crt" -CAkey "$DIR/ca.key" \
+        -CAcreateserial -days 1 -extfile "$DIR/server.ext" -out "$DIR/tls/server.crt.new"
+    chmod 600 "$DIR/tls/server.key.new"
+    mv -f "$DIR/tls/server.key.new" "$DIR/tls/server.key"
+    mv -f "$DIR/tls/server.crt.new" "$DIR/tls/server.crt"
+}
+# As the Runbook's `sudo chown`, without needing sudo here. It counts on Linux
+# (CI): there a key left with its host owner stops the sidecar. Docker on macOS
+# shows a bind mount's files as owned by whoever looks.
+own_key() {
+    docker run --rm --user 0 --entrypoint chown -v "$DIR/tls:/tls" \
+        ob-compose-smoke-tls-sidecar "$1" /tls/server.key
+}
+{
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -keyout "$DIR/ca.key" -out "$DIR/ca.crt" -days 1 -subj "/CN=compose-smoke-ca" \
+        -addext keyUsage=critical,keyCertSign,cRLSign
+    printf '%s\n' subjectAltName=DNS:localhost extendedKeyUsage=serverAuth \
+        authorityKeyIdentifier=keyid > "$DIR/server.ext"
+    issue
+} > "$DIR/openssl.log" 2>&1 || { cat "$DIR/openssl.log"; fail "openssl"; }
+SECRET="$(openssl rand -hex 16)"
+echo "smoke:$SECRET:100,101" > "$DIR/participants.cred"
+chmod 600 "$DIR/participants.cred"
+OB_ADMIN_TOKEN="$(openssl rand -hex 32)"
+export OB_ADMIN_TOKEN
+export OB_PARTICIPANT_CREDENTIALS_FILE="$DIR/participants.cred"
+export OB_TLS_CERT_DIR="$DIR/tls"
+unset OB_ENGINE_CONFIG OB_ADMIN_PUBLISH
+
+# ── Up ───────────────────────────────────────────────────────────────────────
+if [ "$BUILD" = 1 ]; then "${COMPOSE[@]}" build --quiet; fi
+own_key "$SIDECAR_UID"
+"${COMPOSE[@]}" up -d --no-build
+for i in $(seq 60); do
+    if "${CLIENT[@]}" open localhost 9443 >/dev/null 2>&1; then break; fi
+    [ "$i" -lt 60 ] || fail "9443 never opened"
+    sleep 1
+done
+ok "compose up: the engine is healthy and 9443 is open"
+
+# ── Order entry: TLS on 9443, and nothing else ───────────────────────────────
+"${CLIENT[@]}" trade localhost 9443 "$DIR/ca.crt" smoke "$SECRET" 100 101
+"${CLIENT[@]}" closed localhost 9001
+"${CLIENT[@]}" closed localhost 8080
+
+# From another container, on the engine's own network: what a published port
+# list does not hide.
+NETWORK="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' \
+    orderengine-primary)"
+inside() {   # inside PORT: "open" or "closed", as a neighbour sees engine-primary
+    docker run --rm --network "$NETWORK" --entrypoint bash ob-compose-smoke-tls-sidecar -c \
+        "(exec 3<>/dev/tcp/engine-primary/$1) 2>/dev/null && echo open || echo closed"
+}
+[ "$(inside 9443)" = open ]   || fail "a neighbour cannot reach 9443, so the probe shows nothing"
+[ "$(inside 9001)" = closed ] || fail "a container on the network reaches the plaintext order port"
+[ "$(inside 8080)" = closed ] || fail "a container on the network reaches the plaintext admin port"
+ok "a neighbour on the compose network reaches 9443, not 9001 or 8080"
+
+# ── Admin: TLS on 8443, on the host's loopback ───────────────────────────────
+admin() { curl -s --max-time 10 --cacert "$DIR/ca.crt" "$@"; }
+[ "$(admin -o /dev/null -w '%{http_code}' https://localhost:8443/metrics)" = 401 ] \
+    || fail "/metrics without the token did not answer 401 over TLS"
+admin -f -H "Authorization: Bearer $OB_ADMIN_TOKEN" https://localhost:8443/metrics > "$DIR/metrics" \
+    || fail "/metrics with the token failed over TLS"
+grep -q '"gatewayReportsWithheld":0' "$DIR/metrics" || fail "/metrics: $(cat "$DIR/metrics")"
+if curl -s --max-time 10 http://localhost:8443/health >/dev/null 2>&1; then
+    fail "plain HTTP was answered on 8443"
+fi
+[ "$(docker port orderengine-primary 8443/tcp)" = "127.0.0.1:8443" ] \
+    || fail "8443 is published on $(docker port orderengine-primary 8443/tcp)"
+[ -z "$(docker port orderengine-primary 8080/tcp 2>/dev/null)" ] || fail "8080 is published"
+ok "admin answers over TLS on 127.0.0.1:8443 with the token, 401 without; no plain HTTP"
+
+# ── The sidecar's user, and its key ──────────────────────────────────────────
+[ "$("${COMPOSE[@]}" exec -T tls-sidecar id -u)" = "$SIDECAR_UID" ] \
+    || fail "the sidecar runs as uid $("${COMPOSE[@]}" exec -T tls-sidecar id -u)"
+ok "the sidecar runs as uid $SIDECAR_UID, with a 0600 key of that uid's"
+
+# Rotation: a new key, SIGHUP, and the new certificate is served on both ports.
+issue > "$DIR/openssl.log" 2>&1 || { cat "$DIR/openssl.log"; fail "openssl"; }
+own_key "$SIDECAR_UID"
+"${COMPOSE[@]}" kill -s HUP tls-sidecar >/dev/null 2>&1
+served() {
+    openssl s_client -connect "localhost:$1" -servername localhost </dev/null 2>/dev/null \
+        | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true
+}
+want="$(openssl x509 -in "$DIR/tls/server.crt" -noout -fingerprint -sha256)"
+for port in 9443 8443; do
+    for _ in $(seq 50); do [ "$(served "$port")" = "$want" ] && break; sleep 0.2; done
+    [ "$(served "$port")" = "$want" ] || fail "$port still serves the old certificate after SIGHUP"
+done
+ok "SIGHUP serves a rotated certificate on 9443 and 8443"
+echo "compose smoke passed"

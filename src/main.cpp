@@ -724,6 +724,11 @@ int main(int argc, char* argv[]) {
     // What the order port lost on the way to the feeds, and the ITCH feed's
     // own state: a halted feed sends nothing until a restart.
     admin.addMetric("gatewayReportsDropped", [&gateway] { return gateway.reportsDropped(); });
+    // Never shown: the journal or the report store refused what is behind them.
+    admin.addMetric("gatewayReportsWithheld", [&gateway] { return gateway.reportsWithheld(); });
+    // No session to hear them; lost unless --report-store holds them for a resume.
+    admin.addMetric("gatewayReportsUndelivered",
+                    [&gateway] { return gateway.reportsUndelivered(); });
     admin.addMetric("gatewaySnapshotsQueued", [&gateway] { return gateway.snapshotsQueued(); });
     admin.addMetric("gatewayBooksAwaitingResync",
                     [&gateway] { return gateway.booksAwaitingResync(); });

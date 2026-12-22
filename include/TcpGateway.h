@@ -56,7 +56,10 @@ constexpr uint32_t GATEWAY_FLAG_LOGIN  = 1u << 0;
 // participant's execution reports after a point in that participant's report
 // stream; payload GatewayResumeRequest. See "Report streams" below.
 constexpr uint32_t GATEWAY_FLAG_RESUME = 1u << 1;
-constexpr uint32_t GATEWAY_FLAGS_KNOWN = GATEWAY_FLAG_LOGIN | GATEWAY_FLAG_RESUME;
+// Heartbeat: a header and no payload. See "Heartbeats" below.
+constexpr uint32_t GATEWAY_FLAG_HEARTBEAT = 1u << 2;
+constexpr uint32_t GATEWAY_FLAGS_KNOWN =
+    GATEWAY_FLAG_LOGIN | GATEWAY_FLAG_RESUME | GATEWAY_FLAG_HEARTBEAT;
 
 #pragma pack(push, 1)
 struct GatewayRequestHeader {
@@ -97,6 +100,10 @@ struct GatewayResumeV2 {
     GatewayRequestHeader header{};
     GatewayResumeRequest resume{};
 };
+
+struct GatewayHeartbeatV2 {
+    GatewayRequestHeader header{};
+};
 #pragma pack(pop)
 
 // Build a login frame. One place knows the wire rules — the flag bit, the
@@ -124,6 +131,28 @@ inline GatewayResumeV2 makeGatewayResume(uint64_t participant, uint64_t afterSeq
     frame.resume.afterSeq        = afterSeq;
     return frame;
 }
+
+inline GatewayHeartbeatV2 makeGatewayHeartbeat(uint64_t clientRequestId = 0) {
+    GatewayHeartbeatV2 frame{};
+    frame.header.payloadSize     = 0;
+    frame.header.flags           = GATEWAY_FLAG_HEARTBEAT;
+    frame.header.clientRequestId = clientRequestId;
+    return frame;
+}
+
+// Heartbeats. A session that sends nothing for 60 s is closed, so one with
+// nothing to say sends a GATEWAY_FLAG_HEARTBEAT frame (every 20 s is ample).
+// It is answered with an Ack carrying its clientRequestId, orderId and
+// sequenceId 0. The Ack takes its place in request order, behind the answers
+// of requests sent before it: it says the gateway has dealt with everything
+// up to it, not merely that the socket is open. Optional: any frame from a
+// logged-in session refreshes the clock, and a client that never sends one is
+// treated as before. Like login and resume it is a V2 frame.
+//
+// On a gateway with participant auth only a logged-in session has a clock to
+// refresh. Until its login succeeds a connection has 60 s from its accept,
+// whatever it sends; a heartbeat before then is refused with an Error, the
+// connection staying up for the login.
 
 // Ack and Error answer the request named by the V2 header's clientRequestId.
 // TradeNotification and OrderUpdateNotification are execution reports: sent
@@ -223,7 +252,7 @@ struct GatewayResponseV2 {
 // other; its session hears every report of the participants it covers, tagged,
 // can resume each, and each order it sends is refused with an Error. It is
 // never closed for being idle; any other session is, after 60 s in which it
-// sends nothing.
+// sends nothing ("Heartbeats" above).
 constexpr uint32_t GATEWAY_RESPONSE_FLAG_STREAM = 1u << 0;
 
 #pragma pack(push, 1)
@@ -261,6 +290,8 @@ constexpr ParticipantId gatewayOrderOwner(OrderId gatewayId) {
     return gatewayId >> kClientOrderIdBits;
 }
 
+struct TcpGatewayTestAccess;
+
 // Turns what a book tells into the execution reports its owners get, keeping
 // each live order's cumulative and leaves on the way. The order port's event
 // thread runs one over live events, a restart one over the replayed journal's
@@ -277,10 +308,13 @@ public:
     Report update(const OrderUpdate& u, SymbolId symbol, uint64_t recordTime = 0);
 
 private:
+    friend struct TcpGatewayTestAccess;
+
     // An order's cumulative and leaves, as its events have told them.
     struct Leg { Quantity cum{0}; Quantity leaves{0}; };
     // By symbol, then order: a book scopes ids by symbol, and one participant
-    // may use an id on two.
+    // may use an id on two. An order's entry ends with its last update; one lost
+    // to a full queue (reportsDropped) leaves its entry until a restart.
     std::unordered_map<SymbolId, std::unordered_map<OrderId, Leg>> legs_;
 };
 
@@ -571,7 +605,7 @@ private:
     // a connection sends at most a handful of logins, so they sit side by side
     // rather than in a variant.
     struct DecodedFrame {
-        enum class Kind { Order, Login, Resume };
+        enum class Kind { Order, Login, Resume, Heartbeat };
         Kind                 kind{Kind::Order};
         OrderRequest         order{};
         GatewayLoginRequest  login{};
@@ -592,6 +626,12 @@ private:
     // fd, so the caller does the removal once it is done with `state`.
     bool handleLogin(int fd, ClientState& state, const GatewayLoginRequest& login);
     void handleResume(int fd, ClientState& state, const GatewayResumeRequest& resume);
+    void handleHeartbeat(int fd, const ClientState& state);
+    // With auth on, a connection that has not logged in is not kept alive by
+    // what it sends.
+    bool refreshesIdleClock(const ClientState& state) const {
+        return !(auth_ && auth_->enabled()) || state.identity.valid();
+    }
     void removeClient(int fd);
     // `unsolicited`: an execution report, sent with clientRequestId 0;
     // `stream`: and tagged with its stream (GATEWAY_RESPONSE_FLAG_STREAM).

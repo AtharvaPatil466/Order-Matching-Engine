@@ -5,6 +5,7 @@
 #include "StructuredLog.h"
 #include <iostream>
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <cerrno>
 #include <stdexcept>
@@ -566,7 +567,7 @@ void TcpGateway::handleClientData(int fd) {
             break; // EAGAIN — no more data
         }
         state.readPos += static_cast<size_t>(n);
-        state.lastActivity = std::chrono::steady_clock::now();
+        if (refreshesIdleClock(state)) state.lastActivity = std::chrono::steady_clock::now();
 
         // Frame + decode + submit every whole frame now buffered (shared with
         // any kernel-bypass transport). false = client removed — stop.
@@ -616,6 +617,8 @@ bool TcpGateway::feedBytes(int fd, ClientState& state) {
             }
         } else if (frame.kind == DecodedFrame::Kind::Resume) {
             handleResume(fd, state, frame.resume);
+        } else if (frame.kind == DecodedFrame::Kind::Heartbeat) {
+            handleHeartbeat(fd, state);
         } else {
             processMessage(fd, state, frame.order);
         }
@@ -691,14 +694,16 @@ bool TcpGateway::decodeFrame(ClientState& state, uint32_t msgLen,
 
     const bool isLogin = (header.flags & GATEWAY_FLAG_LOGIN) != 0;
     const bool isResume = (header.flags & GATEWAY_FLAG_RESUME) != 0;
-    if (isLogin && isResume) {
+    const bool isHeartbeat = (header.flags & GATEWAY_FLAG_HEARTBEAT) != 0;
+    if (std::popcount(header.flags) > 1) {
         std::snprintf(errorResp.errorMessage, sizeof(errorResp.errorMessage),
-                      "Invalid gateway frame flags: login and resume are separate frames");
+                      "Invalid gateway frame flags: login, resume and heartbeat are separate frames");
         return false;
     }
-    const uint32_t expectedPayload = isLogin    ? sizeof(GatewayLoginRequest)
-                                     : isResume ? sizeof(GatewayResumeRequest)
-                                                : sizeof(OrderRequest);
+    const uint32_t expectedPayload = isLogin       ? sizeof(GatewayLoginRequest)
+                                     : isResume    ? sizeof(GatewayResumeRequest)
+                                     : isHeartbeat ? 0
+                                                   : sizeof(OrderRequest);
     if (header.payloadSize != expectedPayload ||
         header.headerSize + header.payloadSize != msgLen) {
         std::snprintf(errorResp.errorMessage, sizeof(errorResp.errorMessage),
@@ -712,6 +717,8 @@ bool TcpGateway::decodeFrame(ClientState& state, uint32_t msgLen,
     } else if (isResume) {
         out.kind = DecodedFrame::Kind::Resume;
         std::memcpy(&out.resume, payload + header.headerSize, sizeof(out.resume));
+    } else if (isHeartbeat) {
+        out.kind = DecodedFrame::Kind::Heartbeat;
     } else {
         std::memcpy(&out.order, payload + header.headerSize, sizeof(out.order));
     }
@@ -777,6 +784,7 @@ bool TcpGateway::handleLogin(int fd, ClientState& state,
     if (state.identity.valid() && state.identity.dropCopy())
         dropCopySessions_.fetch_sub(1, std::memory_order_relaxed);
     state.identity = std::move(id);
+    state.lastActivity = std::chrono::steady_clock::now();   // its idle clock starts here
     // A drop copy always gets its reports tagged: they are many participants'.
     state.tagged = state.identity.dropCopy();
     state.replays.clear();
@@ -789,6 +797,19 @@ bool TcpGateway::handleLogin(int fd, ClientState& state,
     resp.type = GatewayResponse::Type::Ack;
     sendResponse(fd, resp);
     return true;
+}
+
+// The bytes refreshed the idle clock when they arrived (handleClientData); what
+// is left is the answer. sendResponse puts it behind any still waiting.
+void TcpGateway::handleHeartbeat(int fd, const ClientState& state) {
+    GatewayResponse resp{};
+    resp.type = GatewayResponse::Type::Ack;
+    if (!refreshesIdleClock(state)) {
+        resp.type = GatewayResponse::Type::Error;
+        std::snprintf(resp.errorMessage, sizeof(resp.errorMessage),
+                      "not logged in; send a login frame first");
+    }
+    sendResponse(fd, resp);
 }
 
 // A resume is answered at once; the reports it asks for follow from

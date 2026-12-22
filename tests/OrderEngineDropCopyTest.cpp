@@ -140,6 +140,9 @@ void restartAndResume(const char* bin, const std::string& journal, const std::st
     CHECK(metric(p.admin, "gatewayReportsStored") >= 5, "gatewayReportsStored");
     CHECK(metric(p.admin, "gatewayReportStoreBytes") > 0, "gatewayReportStoreBytes");
     CHECK(metric(p.admin, "gatewayReportStoreFailed") == 0, "gatewayReportStoreFailed");
+    // -1 when /metrics does not carry it.
+    CHECK(metric(p.admin, "gatewayReportsWithheld") == 0, "gatewayReportsWithheld");
+    CHECK(metric(p.admin, "gatewayReportsUndelivered") == 0, "gatewayReportsUndelivered");
     CHECK(stopCleanly(g_engine), "OrderEngine did not stop cleanly");
     g_engine = -1;
     std::puts("restartAndResume passed");

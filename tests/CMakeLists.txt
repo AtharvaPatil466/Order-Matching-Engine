@@ -1530,6 +1530,13 @@ add_test(NAME ConfigValidationTest COMMAND ConfigValidationTest)
 set_tests_properties(ConfigValidationTest PROPERTIES TIMEOUT 15
                      LABELS "project;config")
 
+# Lane ops: the configuration hash the replication handshake compares.
+add_executable(ConfigHashTest ConfigHashTest.cpp)
+target_link_libraries(ConfigHashTest PRIVATE OrderMatcher)
+enable_assertions(ConfigHashTest)
+add_test(NAME ConfigHashTest COMMAND ConfigHashTest)
+set_tests_properties(ConfigHashTest PROPERTIES TIMEOUT 15 LABELS "project;config")
+
 # AlertDispatcher webhook tests
 add_executable(AlertDispatcherTest AlertDispatcherTest.cpp)
 target_link_libraries(AlertDispatcherTest PRIVATE OrderMatcher)

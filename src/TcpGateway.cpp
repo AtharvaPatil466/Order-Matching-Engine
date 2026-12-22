@@ -1081,7 +1081,7 @@ void TcpGateway::enableExecutionReports(size_t queueSlots) {
         // Orders already resting (replayed) report their fills from where
         // they stand. The workers have not started, so the walk is safe.
         book->forEachOrder([&](const Order& o) {
-            legs_[o.id] = Leg{o.cumQty, o.remainingQty};
+            legs_[sym][o.id] = Leg{o.cumQty, o.remainingQty};
         });
         book->setEventListener(tap.get());
         taps_.push_back(std::move(tap));
@@ -1106,6 +1106,7 @@ void TcpGateway::capture(BookTap& tap, Report::Kind kind, const E& e) {
     Report r;
     r.kind = kind;
     r.worker = static_cast<uint32_t>(engine_.workerOf(tap.symbol));
+    r.symbol = tap.symbol;
     r.downstream = tap.downstream;
     r.event = e;
     if (reports_->push(r)) return;
@@ -1311,14 +1312,14 @@ void TcpGateway::deliver(const Report& r) {
     case Report::Kind::Trade: {
         const Trade& t = std::get<Trade>(r.event);
         if (down) down->onTrade(t);
-        deliverTrade(t, t.buyOrderId, Side::Buy);
-        deliverTrade(t, t.sellOrderId, Side::Sell);
+        deliverTrade(t, r.symbol, t.buyOrderId, Side::Buy);
+        deliverTrade(t, r.symbol, t.sellOrderId, Side::Sell);
         break;
     }
     case Report::Kind::Update: {
         const OrderUpdate& u = std::get<OrderUpdate>(r.event);
         if (down) down->onOrderUpdate(u);
-        deliverUpdate(u);
+        deliverUpdate(u, r.symbol);
         break;
     }
     case Report::Kind::MarketData:
@@ -1341,8 +1342,8 @@ void TcpGateway::deliver(const Report& r) {
     }
 }
 
-void TcpGateway::deliverTrade(const Trade& t, OrderId own, Side side) {
-    Leg& leg = legs_[own];
+void TcpGateway::deliverTrade(const Trade& t, SymbolId symbol, OrderId own, Side side) {
+    Leg& leg = legs_[symbol][own];
     leg.cum += t.quantity;
     leg.leaves = leg.leaves > t.quantity ? leg.leaves - t.quantity : 0;
 
@@ -1371,11 +1372,21 @@ void TcpGateway::deliverTrade(const Trade& t, OrderId own, Side side) {
     sendToParticipant(gatewayOrderOwner(own), resp);
 }
 
-void TcpGateway::deliverUpdate(const OrderUpdate& u) {
-    if (isTerminalStatus(u.status)) {
-        legs_.erase(u.orderId);
-    } else {
-        legs_[u.orderId] = Leg{u.filledQty, u.remainingQty};
+// Whether `u` is the last the book says of an order it holds. A new order
+// refused at admission is told Rejected under its id, which may be a live
+// order's (a duplicate, or one refused before the duplicate check for its
+// price or its risk). Only these two reasons refuse an order already Accepted.
+static bool endsOrder(const OrderUpdate& u) {
+    if (u.status != OrderStatus::Rejected) return isTerminalStatus(u.status);
+    return u.rejectReason == RejectReason::FOKInsufficientLiquidity ||
+           u.rejectReason == RejectReason::JournalHalted;
+}
+
+void TcpGateway::deliverUpdate(const OrderUpdate& u, SymbolId symbol) {
+    if (endsOrder(u)) {
+        legs_[symbol].erase(u.orderId);
+    } else if (u.status != OrderStatus::Rejected) {
+        legs_[symbol][u.orderId] = Leg{u.filledQty, u.remainingQty};
     }
     GatewayResponse resp{};
     resp.type = GatewayResponse::Type::OrderUpdateNotification;

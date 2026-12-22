@@ -448,6 +448,7 @@ private:
         bool synced{false};
         bool durable{false};
         uint32_t worker{0};
+        SymbolId symbol{0};            // the book an event came from
         uint64_t taken{0};             // StepEnd: requestsTaken(worker) there
         EventListener* downstream{nullptr};
         // ponytail: a snapshot rides the ring by value; its orders stay
@@ -505,8 +506,8 @@ private:
     void resumePausedReads();
     void setReadInterest(int fd, ClientState& state, bool on);
     void deliver(const Report& r);
-    void deliverTrade(const Trade& t, OrderId own, Side side);
-    void deliverUpdate(const OrderUpdate& u);
+    void deliverTrade(const Trade& t, SymbolId symbol, OrderId own, Side side);
+    void deliverUpdate(const OrderUpdate& u, SymbolId symbol);
     void sendToParticipant(ParticipantId p, const GatewayResponse& resp);
     // Event thread, each pass: send the reports of a store sync that has
     // finished, then hand what was released since to the next sync.
@@ -650,7 +651,10 @@ private:
     // Under a batching journal a step end defers its sync while its worker's
     // next request is already queued, at most this many in a row.
     static constexpr uint32_t kMaxDeferredSyncs = 64;
-    std::unordered_map<OrderId, Leg> legs_;
+    // By symbol, then order: a book scopes ids by symbol, and one participant
+    // may use an id on two. An order's entry ends with its terminal update; one
+    // lost to a full queue (reportsDropped) leaves its entry until a restart.
+    std::unordered_map<SymbolId, std::unordered_map<OrderId, Leg>> legs_;
     std::atomic<uint64_t> reportsDropped_{0};
     std::atomic<uint64_t> reportsWithheld_{0};
     std::atomic<uint64_t> reportsUndelivered_{0};

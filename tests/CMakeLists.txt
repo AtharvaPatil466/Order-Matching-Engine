@@ -1866,6 +1866,13 @@ enable_assertions(GatewayHeartbeatTest)
 add_test(NAME GatewayHeartbeatTest COMMAND GatewayHeartbeatTest)
 set_tests_properties(GatewayHeartbeatTest PROPERTIES TIMEOUT 180 LABELS "project;integration")
 
+# The gateway's per-order fill state ends with the order, and only then.
+add_executable(GatewayOrderLegsTest GatewayOrderLegsTest.cpp)
+target_link_libraries(GatewayOrderLegsTest PRIVATE OrderMatcher)
+enable_assertions(GatewayOrderLegsTest)
+add_test(NAME GatewayOrderLegsTest COMMAND GatewayOrderLegsTest)
+set_tests_properties(GatewayOrderLegsTest PROPERTIES TIMEOUT 120 LABELS "project;integration;recovery")
+
 # The report store's file: numbering across reopen, torn tail cut, damage refused.
 add_executable(ReportStoreTest ReportStoreTest.cpp)
 target_link_libraries(ReportStoreTest PRIVATE OrderMatcher)

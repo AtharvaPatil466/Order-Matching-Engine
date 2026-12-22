@@ -449,7 +449,7 @@ Open on this commit.
 - Trace validation is sampled, limited to limit orders and their amendments, and drives `OrderBook` only.
 
 **High availability (lane ha)**
-- A single node: losing its host or disk stops trading until the journal is recovered on another machine by hand. The replicated journal that would remove this is designed in `docs/HighAvailability.md` (phases 0 to 5, each sized for one lane) and only its protocol is model-checked, at three nodes and journals of one or two records. Phase 0, which makes one node's journal replicable, is built; nothing is replicated yet.
+- A single node: losing its host or disk stops trading until the journal is recovered on another machine by hand. The replicated journal that would remove this is designed in `docs/HighAvailability.md` (phases 0 to 5, each sized for one lane) and only its protocol is model-checked, at three nodes and journals of one or two records. Phase 0, which makes one node's journal replicable, is built, and so is phase 1's link, which ships the durable journal to one standby asynchronously: a record not yet shipped when the primary's host is lost is lost with it.
 
 **Research**
 - The BCS paper's Exp 4 does not reproduce on the current engine, and its headline is gross of fees (§8).
@@ -493,8 +493,8 @@ The first two blocks were run by hand on one machine; the third is CI.
 ## 12. File structure
 
 ```
-include/        76 headers
-src/            11 sources; main.cpp is OrderEngine
+include/        87 headers
+src/            12 sources; main.cpp is OrderEngine
 tests/          test sources, shell tests of the real binary, CTest registrations
 benchmarks/     HonestBenchmark, RealisticFlow, CoordinatedOmission, ColdCache,
                 SustainedLoadTest and others

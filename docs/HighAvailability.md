@@ -349,10 +349,10 @@ Each phase is one lane. Every phase keeps existing clients working unchanged and
 ## 13. Decisions for the author
 
 1. Hand-written replication held to the spec, rather than NuRaft (§4.3). **Confirmed by the author, 2026-12-22.**
-2. Three nodes with a journal-only witness as the third (§4.1).
-3. The operator triggers promotion, through a vote; automatic elections only in phase 5 (§4.2).
-4. An ack waits for a majority (one of two replicas); a primary without a quorum stops acking and never falls back to asynchronous on its own (§5.2).
-5. A deposed primary halts and restarts as a replica, rather than trying to roll its book back (§5.3).
+2. Three nodes with a journal-only witness as the third (§4.1). **Confirmed by the author, 2026-12-23.**
+3. The operator triggers promotion, through a vote; automatic elections only in phase 5 (§4.2). **Confirmed by the author, 2026-12-23.**
+4. An ack waits for a majority (one of two replicas); a primary without a quorum stops acking and never falls back to asynchronous on its own (§5.2). **Confirmed by the author, 2026-12-23.**
+5. A deposed primary halts and restarts as a replica, rather than trying to roll its book back (§5.3). **Confirmed by the author, 2026-12-23.**
 6. Reports numbered in journal order, derived on every node, rather than a replicated report store (§6.2). **Confirmed by the author, 2026-12-22.**
 7. A new MoldUDP64 session per term, rather than continuing the old session's numbers; subscribers may miss the old primary's last trade messages (§6.3).
 8. One floating address rather than a client-side list, so existing clients need no change (§7).

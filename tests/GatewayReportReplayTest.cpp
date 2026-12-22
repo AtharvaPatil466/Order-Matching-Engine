@@ -229,9 +229,14 @@ void reapedSessionCatchesUp() {
     std::printf("  %s after %zu frames (%d fills); %d in all; pacing %s\n",
                 reaped ? "reaped" : "not reaped: left", reapFrames, beforeReap, fills,
                 paceTested ? "tested" : "not tested: kernel buffers too big");
-    // Every fill is stored once the taker hears of its last one.
+    // Every fill is stored once the taker hears of a report released after
+    // its last one: the store syncs in release order, one batch at a time, off
+    // the event thread, and a batch can end inside one request's reports.
     CHECK(taker.await([&](const Frame& f) { return f.r.orderId == static_cast<OrderId>(fills); }),
           "the last fill");
+    constexpr OrderId kMarker = 900'000;   // rests below the maker's sell
+    CHECK(taker.request(limit(kTaker, kMarker, Side::Buy, 99, 1)).r.type == kAck, "marker");
+    CHECK(taker.await([&](const Frame& f) { return f.r.orderId == kMarker; }), "marker's report");
     slow.disconnect();
     v.awaitClients(1);
 

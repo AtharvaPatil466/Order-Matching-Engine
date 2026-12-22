@@ -137,6 +137,7 @@ void itPromotes() {
         // What the old primary would have sent next, which its journal would take.
         JournalEntry late = log.back();
         late.logIndex = log.size() + 1;
+        late.checksum = computeCRC32(&late, offsetof(JournalEntry, checksum));
         CHECK(!n.standby->append({&late, 1}, err), "it takes nothing of the old primary's");
         CHECK(n.standby->promote(term, err) && term == 2 && n.opened == 1, "asked twice, done once");
 
@@ -199,6 +200,12 @@ void theTermIsDurableBeforeItIsUsed() {
         CHECK(disk == 2 || fs::exists(Standby::markPath(f.journal)),
               "without its mark it would start as a primary of the old term");
         CHECK(n.engine.isAsync() == (step == "open"), "nothing runs before the last step");
+        JournalEntry late = oldLog().back();   // the old primary's next, in a term still held
+        late.logIndex = oldLog().size() + 1;
+        late.checksum = computeCRC32(&late, offsetof(JournalEntry, checksum));
+        std::string err;
+        CHECK(!n.standby->append({&late, 1}, err) && n.standby->last().index == oldLog().size(),
+              "it still takes records");
     });
     uint64_t term = 0;
     CHECK(n.standby->promote(term, n.err), n.err.c_str());

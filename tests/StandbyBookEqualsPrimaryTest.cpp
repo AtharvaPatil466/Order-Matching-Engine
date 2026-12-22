@@ -272,7 +272,7 @@ void aStoreThatIsNotThePrimarysRefusesToStart() {
     fs::copy_file(primary.journal, standby.journal);
     StandbyNode n(standby.journal, standby.store);   // an empty store: it would number from 1
     CHECK(n.rc == 0 && !n.ok() && n.err.find("Copy the primary's store") != std::string::npos,
-          n.err.c_str());
+          ("a store that is not the primary's: " + n.err).c_str());
     std::puts("PASS refusal: a new report store beside a checkpointed journal");
 }
 

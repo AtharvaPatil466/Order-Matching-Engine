@@ -104,7 +104,7 @@ std::string AdminServer::handlePromote(const std::string& body, const std::strin
     // It must not also let them start a second primary.
     if (adminToken_.empty())
         return refuse("403 Forbidden", "promotion needs an admin token, and this port runs without one");
-    if (!replication_.status || !replication_.promote)
+    if (!replication_.status)
         return refuse("409 Conflict", "this node replicates nothing: it is not a standby");
 
     const auto audited = [&](const char* status, const std::string& why) {
@@ -117,7 +117,7 @@ std::string AdminServer::handlePromote(const std::string& body, const std::strin
                        std::string("kill or power off the old primary first, then send the body: ") +
                            kPromoteConfirmation);
     const ReplicationStatus s = replication_.status();
-    if (s.role != ReplicationStatus::Role::Standby)
+    if (s.role != ReplicationStatus::Role::Standby || !replication_.promote)
         return audited("409 Conflict", "this node is not a standby");
     // The confirmation is about a process this node is still hearing from.
     if (s.connected)

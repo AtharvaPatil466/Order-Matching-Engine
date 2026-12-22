@@ -23,7 +23,7 @@
 //   handover:   a report handed over after the event thread's take goes out
 //               before a later record's that it has taken.
 //   leg:        a refused duplicate of a resting order's id leaves the order's
-//               cumulative quantity alone.
+//               cumulative quantity alone, as does its id on another symbol.
 
 #include "GatewayStreamClient.h"
 #include "MatchingEngine.h"
@@ -606,6 +606,8 @@ void aRefusedDuplicateKeepsTheCumulative() {
         CHECK(maker.resume(kMaker, 0).r.type == kAck, "resume");
         CHECK(maker.request(order(kMaker, 1, Side::Sell, 100, 10)).r.type == kAck, "resting");
         CHECK(taker.request(order(kTaker, 1, Side::Buy, 100, 4)).r.type == kAck, "take 4");
+        CHECK(maker.request(order(kMaker, 1, Side::Sell, 100, 50, 1)).r.type == kAck,
+              "the same id on another symbol");
         (void)maker.request(order(kMaker, 1, Side::Sell, 105, 7));   // the same id again
         CHECK(taker.request(order(kTaker, 2, Side::Buy, 100, 3)).r.type == kAck, "take 3");
         CHECK(maker.await([](const Frame& f) {

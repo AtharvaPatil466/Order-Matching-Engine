@@ -1077,7 +1077,7 @@ void TcpGateway::enableExecutionReports(size_t queueSlots) {
         // Orders already resting (replayed) report their fills from where
         // they stand. The workers have not started, so the walk is safe.
         book->forEachOrder([&](const Order& o) {
-            builder_.rest(o.id, o.cumQty, o.remainingQty);
+            builder_.rest(sym, o.id, o.cumQty, o.remainingQty);
         });
         book->setEventListener(tap.get());
         taps_.push_back(std::move(tap));
@@ -1102,6 +1102,7 @@ void TcpGateway::capture(BookTap& tap, Report::Kind kind, const E& e) {
     Report r;
     r.kind = kind;
     r.worker = static_cast<uint32_t>(engine_.workerOf(tap.symbol));
+    r.symbol = tap.symbol;
     r.downstream = tap.downstream;
     r.event = e;
     if (ordered_) {
@@ -1508,7 +1509,7 @@ void TcpGateway::deliver(const Report& r) {
     case Report::Kind::Update: {
         const OrderUpdate& u = std::get<OrderUpdate>(r.event);
         if (down) down->onOrderUpdate(u);
-        const auto report = builder_.update(u, r.time);
+        const auto report = builder_.update(u, r.symbol, r.time);
         sendToParticipant(report.participant, report.resp);
         break;
     }
@@ -1534,7 +1535,7 @@ void TcpGateway::deliver(const Report& r) {
 
 ExecutionReports::Report ExecutionReports::fill(const Trade& t, OrderId own, Side side,
                                                uint64_t recordTime) {
-    Leg& leg = legs_[own];
+    Leg& leg = legs_[t.symbolId][own];
     leg.cum += t.quantity;
     leg.leaves = leg.leaves > t.quantity ? leg.leaves - t.quantity : 0;
 
@@ -1565,16 +1566,22 @@ ExecutionReports::Report ExecutionReports::fill(const Trade& t, OrderId own, Sid
     return report;
 }
 
-ExecutionReports::Report ExecutionReports::update(const OrderUpdate& u, uint64_t recordTime) {
-    // A refusal can name an order that rests on: a duplicate of its id, an
-    // amendment not taken. Its fills go on counting from where they were. A
-    // refused FOK was told Accepted first and is gone.
-    // ponytail: an order told Accepted that then cannot rest (a price outside a
-    // book's range) keeps its 24 bytes; erase by reason if that ever adds up.
-    const bool refusedOnly = u.status == OrderStatus::Rejected &&
-                             u.rejectReason != RejectReason::FOKInsufficientLiquidity;
-    if (!isTerminalStatus(u.status)) legs_[u.orderId] = Leg{u.filledQty, u.remainingQty};
-    else if (!refusedOnly) legs_.erase(u.orderId);
+// Whether `u` is the last the book says of an order it holds. A new order
+// refused at admission is told Rejected under its id, which may be a live
+// order's (a duplicate, or one refused before the duplicate check for its
+// price or its risk). These two reasons refuse an order already Accepted; a
+// rest outside the book's range does too, and its Cancelled follows.
+static bool endsOrder(const OrderUpdate& u) {
+    if (u.status != OrderStatus::Rejected) return isTerminalStatus(u.status);
+    return u.rejectReason == RejectReason::FOKInsufficientLiquidity ||
+           u.rejectReason == RejectReason::JournalHalted;
+}
+
+ExecutionReports::Report ExecutionReports::update(const OrderUpdate& u, SymbolId symbol,
+                                                 uint64_t recordTime) {
+    if (endsOrder(u)) legs_[symbol].erase(u.orderId);
+    else if (u.status != OrderStatus::Rejected)
+        legs_[symbol][u.orderId] = Leg{u.filledQty, u.remainingQty};
     Report report{gatewayOrderOwner(u.orderId), {}};
     GatewayResponse& resp = report.resp;
     resp.type = GatewayResponse::Type::OrderUpdateNotification;

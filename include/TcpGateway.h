@@ -269,15 +269,19 @@ class ExecutionReports {
 public:
     struct Report { ParticipantId participant{0}; GatewayResponse resp{}; };
     // An order already resting: its fills are counted from here.
-    void rest(OrderId id, Quantity cum, Quantity leaves) { legs_[id] = Leg{cum, leaves}; }
+    void rest(SymbolId symbol, OrderId id, Quantity cum, Quantity leaves) {
+        legs_[symbol][id] = Leg{cum, leaves};
+    }
     // `own`'s side of `t`. `recordTime`, if not 0, replaces the event's time.
     Report fill(const Trade& t, OrderId own, Side side, uint64_t recordTime = 0);
-    Report update(const OrderUpdate& u, uint64_t recordTime = 0);
+    Report update(const OrderUpdate& u, SymbolId symbol, uint64_t recordTime = 0);
 
 private:
     // An order's cumulative and leaves, as its events have told them.
     struct Leg { Quantity cum{0}; Quantity leaves{0}; };
-    std::unordered_map<OrderId, Leg> legs_;
+    // By symbol, then order: a book scopes ids by symbol, and one participant
+    // may use an id on two.
+    std::unordered_map<SymbolId, std::unordered_map<OrderId, Leg>> legs_;
 };
 
 class ReportStore;
@@ -455,6 +459,7 @@ private:
         bool synced{false};
         bool durable{false};
         uint32_t worker{0};
+        SymbolId symbol{0};            // the book an event came from
         uint64_t taken{0};             // StepEnd: requestsTaken(worker) there
         // In journal order (ordered_): the record that caused the event and its
         // time; for a StepEnd, `index` is the step's last record and `first`

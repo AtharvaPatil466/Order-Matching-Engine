@@ -68,18 +68,19 @@ public:
     void onReplayRecord(uint64_t index, const JournalEntry& e) override {
         index_ = index;
         time_ = e.timestamp;
+        symbol_ = e.symbolId;
         // An order a checkpoint put back is told to nobody; its fills are
         // counted from where it stood.
         if (e.entryType == JournalEntry::Type::Snapshot &&
             (e.newQty & (SNAPSHOT_PEG_QUEUE | SNAPSHOT_LOC_QUEUE)) == 0)
-            reports_.rest(e.orderId, snapshotCumQty(e), e.quantity);
+            reports_.rest(e.symbolId, e.orderId, snapshotCumQty(e), e.quantity);
     }
 
     void onTrade(const Trade& t) override {
         add(reports_.fill(t, t.buyOrderId, Side::Buy, time_));
         add(reports_.fill(t, t.sellOrderId, Side::Sell, time_));
     }
-    void onOrderUpdate(const OrderUpdate& u) override { add(reports_.update(u, time_)); }
+    void onOrderUpdate(const OrderUpdate& u) override { add(reports_.update(u, symbol_, time_)); }
 
     // Store what is missing and mark the store at the journal's end. False,
     // with `error`, when it cannot be written. A no-op if nothing was replayed.
@@ -142,6 +143,7 @@ private:
     uint64_t added_{0};
     uint64_t index_{0};     // the record being replayed, and its time
     uint64_t time_{0};
+    SymbolId symbol_{0};    // its book, whose events it causes
     bool began_{false};
 };
 

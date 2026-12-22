@@ -1040,6 +1040,16 @@ all the same, spent in the event thread's wait per request, which was not
 traced further. The container shared the Mac with other work (another lane's
 soak), so read its figures as ratios. Run it on the disk you deploy to.
 
+Numbering in journal order (lane reports) did not move these figures beyond the
+spread of three interleaved runs before and after it on the Mac, which was not
+idle: lockstep with the store 4,900-5,680 before and 4,760-5,510 after; 200 in
+flight with it 56-80 before and 53-65 after. The boot replays the journal with
+its events on and reads the whole store: with 240,000 records (a checkpoint cuts
+the journal at 250,000) and 720,000 reports (145 MB) that took about 70 ms on
+the same Mac with the files in cache, 25 ms of it the replay every boot makes.
+Making a new store from that journal took 150-310 ms, and holds every report it
+makes in memory until the replay ends.
+
 **Retention.** One file per trading session; the engine never trims or rotates
 it. Rotate between sessions with the engine stopped: move the file to your
 archive and start again, and an empty store is created. Keep archives as long

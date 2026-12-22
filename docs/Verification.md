@@ -6,6 +6,8 @@
 
 > **Library-only specs**: Oco.tla · Risk.tla — each verified with a broken-variant sanity check (TLC finds a violation in under 1,000 states); 198 and 800 distinct states. They model code `OrderEngine` never calls (see Scope) <!-- claim:tla-small-specs -->
 
+> **ReplicatedJournal.tla** (the replicated journal of [HighAvailability.md](HighAvailability.md); a design, no engine code): zero violations at `ReplicatedJournal.cfg` (265,440 distinct states) and `ReplicatedJournalTerms.cfg` (579,685), and, run by hand, `ReplicatedJournalDeep.cfg` (13,469,529) · each of six broken cfgs, one per finding of the deleted replication's audit and one that commits an older term's record by count, fails on its property, and each of three witnesses fails, so promotion, acks after it, a deposed primary's writes and a resync that cuts a suffix are all reached · checked by CI on every push <!-- claim:tla-replicated-journal -->
+
 ## Scope: what each spec models, and whether OrderEngine runs it
 
 "Runs" means the shipped binary `OrderEngine` (`src/main.cpp`) executes that
@@ -20,6 +22,7 @@ Checked by reading every caller in `src/` on 2026-11-14.
 | `EngineConsumer.tla` | `MatchingEngine::workerLoop` wake-up protocol | Yes |
 | `SnapshotLocked.tla` | `OrderBook::getSnapshot` under `bookLock_` | Yes, when the admin server serves `GET /book` or `/audit` |
 | `Oco.tla` | `ContingencyManager` behind `MatchingEngine::registerOco` | **No.** Nothing in `src/` outside `MatchingEngine.cpp` calls `registerOco`; no gateway message or admin route creates an OCO pair. Library code, exercised by tests |
+| `ReplicatedJournal.tla` | The replication protocol of [HighAvailability.md](HighAvailability.md) §5 | **No.** No code implements it: it is the design the implementation will be held to (trace validation against it is part of that design's phase 2) |
 | `Risk.tla` | `HierarchicalRiskManager` and the position ledger (`tryReserveWorking`) | **No.** `mapParticipant`, `setRiskTierLimits` and `setPositionLimit` have no caller in `src/`, so `riskActive_` and `positionLimitsActive_` stay false and the checks return at their first line. Library code, exercised by tests. The spec has two tiers; the code has four |
 
 `Oco.tla` and `Risk.tla` stay in CI, in their own step labelled library-only,
@@ -42,7 +45,7 @@ terminal step is as narrow as the end it describes:
 | `Auction.tla` | `BudgetSpent`: `eventCount = MaxEvents` | the event budget is spent; with budget left every state has a move on the table | bound (modelling artefact) |
 | `EngineConsumer.tla` | `Idle`: every item consumed, worker parked, no wake pending | the producers are done; the worker waits for ever, as `workerLoop` does | real end (quiescence) |
 | `Oco.tla` | `Done`: no leg live | every leg is resolved | real end |
-| `MpscQueue.tla`, `Risk.tla`, `SnapshotLocked.tla` | none needed | some action is always enabled | — |
+| `MpscQueue.tla`, `Risk.tla`, `SnapshotLocked.tla`, `ReplicatedJournal.tla` | none needed | some action is always enabled (in `ReplicatedJournal`, a crash and restart) | — |
 
 Without the terminal steps, TLC reported a deadlock in exactly those three
 specs, each at the end named above, and nothing else. `EngineConsumerBroken.cfg`
@@ -326,6 +329,102 @@ without its uncross. Now `Halted` resumes only to the state it was halted
 from (or the session ends), `NoReopenAfterClose` is in `Auction.cfg`, and
 `AuctionBrokenHalt.cfg` puts the detour back and must fail it.
 
+## ReplicatedJournal.tla (a design, no engine code)
+
+### What it models
+
+The protocol of [HighAvailability.md](HighAvailability.md) §5: a term-fenced quorum journal (Raft's log rules) under the engine's journal-first rule. Three nodes, each with a journal, its synced prefix and a durable term, and volatile state a crash loses (role, how far the journal is known to match the primary's, the commit index, the book). The actions, and what each stands for:
+
+- `Write`: a primary writes a record and applies it to its book (journal first), releasing nothing yet.
+- `Sync`: a node syncs everything written (group commit); a replica then acknowledges the highest index that is both synced and known to match its primary.
+- `Ship(p, r, k)`: primary `p` sends record `k` to `r`. A replica in a newer term refuses and `p` steps down (and restarts); otherwise `r` adopts the term, checks it holds record `k - 1` from the same term, and if its record at `k` differs, cuts its journal there (durably) and takes `p`'s. `p` may send any record of its journal at any time, which covers a message delayed or repeated within its term.
+- `Commit`: a primary commits through the highest record of its own term that is synced on itself and acknowledged by enough replicas for a quorum, and releases (acks) everything up to it.
+- `Apply`: a replica's book takes the next committed record.
+- `Elect(c)`: `c` is promoted to a new term by a quorum that durably moves to it, each member's journal no more up to date than `c`'s. Any node, at any moment, while the old primary runs or not: who triggers it is not modelled and not trusted. A primary among the voters steps down and restarts.
+- `Restart(n)`: a crash; the synced journal and the term survive, nothing else.
+
+**Abstractions.** A vote is one atomic step. A message is delivered as it is sent; one delayed past its sender's change of term is not modelled, and can only be taken by a node still in that term, where it does what it would have done on time (its record is the only one of that term at that index; the commit index it carries is an older, lower one). Records carry no content; the book is the sequence of records applied. Not modelled: checkpoints and snapshot transfer, the report store and market data, membership change, liveness.
+
+### Properties
+
+| Property | Says | Broken cfg (`BUG`) that must break it |
+|---|---|---|
+| `OnePrimaryPerTerm` | No two nodes are primary in one term | — (`volatile_term` breaks it on the way to `OneAckerPerTerm`; see below) |
+| `OneAckerPerTerm` | At most one node releases anything in a term | `ReplicatedJournalBrokenEpoch.cfg` (`volatile_term`: a restart takes the term from the last journal record; the lease epoch a restart could regress) |
+| `AckedOnQuorum` | Every acked record is synced, at its index, on a quorum | `ReplicatedJournalBrokenAck.cfg` (`ack_before_durable`: a replica acknowledges what it received, not what it synced) |
+| `AckedSurvives` | Every primary of the acking term or a later one holds every acked record | `ReplicatedJournalBrokenOldStream.cfg` (`keeps_old_stream`: a promoted node still takes the old primary's records; REPL-2); `ReplicatedJournalBrokenOldTerm.cfg` (`commit_old_term`: a primary commits a record of an older term by counting the replicas that hold it, Raft §5.4.2's "Figure 8"; at `ReplicatedJournalTerms.cfg`'s bound) |
+| `DeposedCannotAck` | Nothing a primary writes after a newer term was elected is acked in its own term | `ReplicatedJournalBrokenFence.cfg` (`no_fencing`: a replica takes records whatever their term; REPL-1) |
+| `ResyncedPrefix` | The part of a replica's journal matched against the primary of its term is a prefix of that primary's journal | `ReplicatedJournalBrokenResync.cfg` (`add_only_resync`: no previous-record check, and a replica never cuts its own records, only adds what it lacks; REPL-4) |
+| `BookMatchesLog`, `BooksAgree`, `BookIsCommitted` | No book holds a record its own journal no longer has; replicas' books agree with each other and with every acked record | — |
+| `TypeOK` | Types and bounds | — |
+
+Each broken cfg checks only the property it targets, so its failure is that property's. With every property checked (two runs per variant at the same bound on 2026-12-22, the same result both times), `no_fencing` and `add_only_resync` break `ResyncedPrefix` first, `keeps_old_stream` breaks `BookMatchesLog` first, and `volatile_term` breaks `OnePrimaryPerTerm` first (two primaries in a term come before two acks in it); `ack_before_durable` breaks `AckedOnQuorum` either way.
+
+**Witnesses** (non-vacuity of the other kind: the correct spec, an invariant that must FAIL):
+
+| Cfg | Invariant that must fail | Shows that the checked behaviours include |
+|---|---|---|
+| `ReplicatedJournalWitnessFailover.cfg` | `NoAckAfterFailover` | a promotion followed by an ack in the new term (the deleted `Replication.tla`'s backup could never promote) |
+| `ReplicatedJournalWitnessDeposed.cfg` | `NoLateWrite` | a deposed primary that keeps writing after a newer term was elected, so `DeposedCannotAck` is not vacuous |
+| `ReplicatedJournalWitnessResync.cfg` | `NoDivergentSuffixCut` | a replica (here the deposed primary) whose divergent record is cut by a resync |
+
+### Last run
+
+One run on 2026-12-22 of the files in this tree, through `spec/check.sh` (pinned `v1.7.4` jar, TLC 2.19, deadlock check on, `-workers auto`) on the Apple Silicon dev box (M3 Pro, 11 cores). Every cfg uses `SYMMETRY Perms` (the three nodes are interchangeable and every property is symmetric).
+
+```
+ReplicatedJournal.cfg
+CONSTANTS Nodes = {n1, n2, n3}, MaxTerm = 2, MaxLen = 2, BUG = "none"
+Model checking completed. No error has been found.
+1790598 states generated, 265440 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 26.
+Finished in 04s   (exit 0)
+
+ReplicatedJournalTerms.cfg
+CONSTANTS Nodes = {n1, n2, n3}, MaxTerm = 4, MaxLen = 1, BUG = "none"
+Model checking completed. No error has been found.
+3530922 states generated, 579685 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 31.
+Finished in 06s   (exit 0)
+
+ReplicatedJournalDeep.cfg
+CONSTANTS Nodes = {n1, n2, n3}, MaxTerm = 3, MaxLen = 2, BUG = "none"
+Model checking completed. No error has been found.
+93088499 states generated, 13469529 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 35.
+Finished in 02min 51s   (exit 0)
+```
+
+| Cfg | Bound | TLC result | Distinct states | Exit |
+|---|---|---|---:|---:|
+| `ReplicatedJournal.cfg` | terms 1–2, 2 records | No error; complete, depth 26 | 265,440 | 0 |
+| `ReplicatedJournalTerms.cfg` | terms 1–4, 1 record | No error; complete, depth 31 | 579,685 | 0 |
+| `ReplicatedJournalDeep.cfg` | terms 1–3, 2 records | No error; complete, depth 35 | 13,469,529 | 0 |
+| `ReplicatedJournalBrokenFence.cfg` | terms 1–2, 2 records | `DeposedCannotAck` violated, 8-state trace | 15,188 (at stop) | 12 |
+| `ReplicatedJournalBrokenOldStream.cfg` | terms 1–2, 2 records | `AckedSurvives` violated, 11-state trace | 10,855 (at stop) | 12 |
+| `ReplicatedJournalBrokenAck.cfg` | terms 1–2, 2 records | `AckedOnQuorum` violated, 6-state trace | 203 (at stop) | 12 |
+| `ReplicatedJournalBrokenResync.cfg` | terms 1–2, 2 records | `ResyncedPrefix` violated, 7-state trace | 365 (at stop) | 12 |
+| `ReplicatedJournalBrokenEpoch.cfg` | terms 1–2, 2 records | `OneAckerPerTerm` violated, 12-state trace | 75,415 (at stop) | 12 |
+| `ReplicatedJournalBrokenOldTerm.cfg` | terms 1–4, 1 record | `AckedSurvives` violated, 10-state trace | 26,097 (at stop) | 12 |
+| `ReplicatedJournalWitnessFailover.cfg` | terms 1–2, 2 records | `NoAckAfterFailover` violated, 7-state trace | 805 (at stop) | 12 |
+| `ReplicatedJournalWitnessDeposed.cfg` | terms 1–2, 2 records | `NoLateWrite` violated, 4-state trace | 128 (at stop) | 12 |
+| `ReplicatedJournalWitnessResync.cfg` | terms 1–2, 2 records | `NoDivergentSuffixCut` violated, 6-state trace | 309 (at stop) | 12 |
+
+The broken and witness cfgs use `ReplicatedJournal.cfg`'s bound, except `ReplicatedJournalBrokenOldTerm.cfg`, which uses `ReplicatedJournalTerms.cfg`'s; their distinct-state count is where TLC stopped, which varies with worker scheduling.
+
+### What each bound can reach
+
+At `ReplicatedJournal.cfg` (terms 1–2, two records) one promotion can happen, while the first primary is alive, partitioned or crashed, and any of the three nodes can be promoted; both records can be written in either term, so a deposed primary can write after the election, and a replica can hold a record of term 1 that the term-2 primary cuts. `ReplicatedJournalTerms.cfg` (terms 1–4, one record) adds up to three promotions: a node deposed and re-elected, a term skipped, a record of term 1 carried by a later primary. `ReplicatedJournalDeep.cfg` (terms 1–3, two records) has two promotions and two records, and takes about three minutes on the 11-core dev box, too long for a required check.
+
+**Why `ReplicatedJournalTerms.cfg` has four terms.** Committing a record of an older term by counting the replicas that hold it (Raft §5.4.2, "Figure 8") loses an acked record only with four terms: the record is written in term 1, another node writes in term 2, the first is re-elected in term 3 and commits the term-1 record by count, and the term-2 node is elected in term 4 and cuts it. With `BUG = "commit_old_term"` the spec passes `ReplicatedJournal.cfg` (two terms; 528,019 distinct), passes terms 1–3 with one record (143,605), and fails at four terms with one record (`ReplicatedJournalBrokenOldTerm.cfg`, that trace, in about a second). It was not run at terms 1–3 with two records (`ReplicatedJournalDeep.cfg`'s bound): an earlier attempt was stopped unfinished, so whether two records let it fail in three terms is not known. So the second CI bound is four terms with one record, which is cheap.
+
+### What it does NOT show
+
+- Anything about the C++: no code implements the design. Phase 2 of the plan adds trace validation of the implementation against this spec.
+- Liveness: that a promotion eventually succeeds, or that a replica catches up.
+- Anything at scale: three nodes; two terms with two records, four terms with one, and three terms with two by hand.
+- The report store, market data, checkpoints and snapshot transfer, membership change, and client behaviour, which the design covers in prose ([HighAvailability.md](HighAvailability.md) §5.5–§7).
+
 ## Spec Files
 
 | File | Purpose |
@@ -347,6 +446,11 @@ from (or the session ends), `NoReopenAfterClose` is in `Auction.cfg`, and
 | `spec/Oco.cfg` / `spec/OcoBroken.cfg` | Config + broken variant |
 | `spec/Risk.tla` | Risk limit enforcement, two tiers: one Firm over Traders T1, T2. Library only |
 | `spec/Risk.cfg` / `spec/RiskBroken.cfg` | Config + broken variant |
+| `spec/ReplicatedJournal.tla` | The replicated journal of HighAvailability.md: a design, no engine code (section above) |
+| `spec/ReplicatedJournal.cfg`, `spec/ReplicatedJournalTerms.cfg` | The two bounds CI checks |
+| `spec/ReplicatedJournalDeep.cfg` | The deeper bound, run by hand |
+| `spec/ReplicatedJournalBroken*.cfg` | Six non-vacuity variants, one per audit finding and one for the own-term commit rule; CI requires each to fail on its property |
+| `spec/ReplicatedJournalWitness*.cfg` | Three witnesses; CI requires each invariant to fail |
 
 ## Library-only specs: Oco and Risk
 

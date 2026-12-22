@@ -261,9 +261,9 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 
 | Where | Numbers | Source | Raw artifact |
 |---|---|---|---|
-| Project_Overview.md:104,307 | 1 MiB | CODE | `TcpGateway::kMaxWriteBufBytes` |
+| Project_Overview.md:104,308 | 1 MiB | CODE | `TcpGateway::kMaxWriteBufBytes` |
 | Project_Overview.md:126 | 4 bytes | CODE | `ReportStore` index: one `uint32_t` record number per report |
-| Project_Overview.md:262 | 100 ms · 400k/s | PARAM | n/a: `SustainedLoadTest --max-backlog-ms` default and the offered rate |
+| Project_Overview.md:263 | 100 ms · 400k/s | PARAM | n/a: `SustainedLoadTest --max-backlog-ms` default and the offered rate |
 | Project_Overview.md:156 | ~41 ns | ARM-M3 | none: a property of the M3 clock |
 | Project_Overview.md:171 | 95% · 86% | NOT-PERF | line and branch coverage of `OrderBook.cpp`, measured by the adversarial review on `main` (its §8) |
 | Project_Overview.md:136 | 143 ns · 596 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path A, median of five |

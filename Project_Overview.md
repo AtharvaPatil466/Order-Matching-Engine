@@ -59,7 +59,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 | Headers in `include/` | 76 |
 | Sources in `src/` | 11 (`OrderBook.cpp` and `MatchingEngine.cpp` are each over 3,000 lines) |
 | Binaries | `OrderEngine`, plus `MdSubscriber` (a feed reader) and the research library `OrderMatcherResearch` |
-| TLA+ specifications | 7, plus one trace-validation module; all 7 in `tla.yml` |
+| TLA+ specifications | 8, plus one trace-validation module; all 8 in `tla.yml` (one, `ReplicatedJournal`, models a design no code implements yet) |
 | Tests | `ctest -N` lists them; 715 on macOS at `a48cc27` (§11) |
 
 ---
@@ -110,7 +110,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 
 ## 4. Durability and recovery
 
-> **Single node.** Recovery is from the journal on local disk. There is no replica.
+> **Single node.** Recovery is from the journal on local disk. There is no replica. A replicated journal (three nodes, an ack once a record is durable on two, operator-triggered promotion fenced by a durable term) is designed in `docs/HighAvailability.md`, with a phased plan, and its protocol is model-checked (`spec/ReplicatedJournal.tla`, §6); no code implements it.
 
 - **Journal.** A CRC-32-checked log of requests with a 24-byte header (magic, version, record size, epoch). `OrderEngine` syncs it in groups by default (`--journal-sync immediate`: one sync per entry): either way each entry is synced before the order port answers. <!-- claim:gw-durable-ack --> A torn final write is cut and kept in `<journal>.torn`; anything else that does not decode refuses boot. <!-- claim:journal-torn-tail --> A new journal file's directory is synced before its first record.
 - **Write-ahead.** Every change to a book is recorded before it is applied:
@@ -170,10 +170,11 @@ What that leaves:
 
 **Coverage** of the match path was measured once, by the review on `main`: about 95% of `OrderBook.cpp` lines and 86% of its branches. It has not been measured on this branch.
 
-**TLA+.** Seven specifications, checked by TLC at small bounds; `docs/Verification.md` gives each one's properties, bounds and the code it models. `spec/check.sh` now checks for deadlock (it used to disable that for every spec) and pins the TLC jar by hash.
+**TLA+.** Eight specifications, checked by TLC at small bounds; `docs/Verification.md` gives each one's properties, bounds and the code it models. `spec/check.sh` now checks for deadlock (it used to disable that for every spec) and pins the TLC jar by hash.
 - `MatchingEngine.tla`: price-time matching with STP, modify and replace; 2,732,033 distinct states at `MatchingEngine.cfg` (three orders) and 10,637,301 at `MatchingEngineDeep.cfg` (four orders at one price, so a fill reaches a level three deep). Eight broken configurations must fail. <!-- claim:tla-matching-engine -->
 - `Auction.tla` (199,348 distinct), `MpscQueue` (3,672), `EngineConsumer` (323), `SnapshotLocked` (221,140). <!-- claim:tla-concurrency-specs --> The queue property is "nothing invented or duplicated, per-producer FIFO, everything consumed" under sequentially consistent interleavings, not linearizability; the C++ uses weaker atomics.
 - `Oco` (198) and `Risk` (800) model library code the binary never calls. <!-- claim:tla-small-specs -->
+- `ReplicatedJournal` models the replicated journal of `docs/HighAvailability.md`, which no code implements yet: one primary per term, one acker per term, every acked record durable on a quorum and held by every later primary, nothing a deposed primary writes acked in its term, resynced replicas a prefix of the primary. A broken configuration per finding of the deleted replication's audit, and one that commits an older term's record by counting replicas, must fail on its property, and three witnesses must fail too, so promotion, acks after it, a deposed primary's writes and a resync that cuts a suffix are all reached; the deleted `Replication.tla` passed only because its backup could never promote. <!-- claim:tla-replicated-journal -->
 - **Trace validation, first cut.** `TraceValidationTest` runs 300 seeded `OrderBook` flows (limit orders, cancel, modify, replace) and has TLC check each trace against `MatchingEngine.tla`; a reordered sweep is rejected. It covers only what the spec models, drives `OrderBook` directly, and skips without Java.
 - What TLA+ does not give: a refinement proof. The specs model the design at small bounds; the trace check is sampled, not exhaustive.
 - `tla.yml` passed on the pull request at `88b8e32`, trace validation included, with the pinned `v1.7.4` TLC jar. Its first two runs failed for reasons in the workflow, not the specs: the hash first pinned was of a `v1.8.0` pre-release jar that is rebuilt in place, and one check expected a newer TLC's wording. The figures above are from one local run on 2026-11-14 and were reproduced with the pinned jar.
@@ -322,6 +323,18 @@ Each lane of this round chose a rule where the review did not settle one. They a
 7. A run of a day or more schedules the close for 23:58 UTC and the next day's open inside the run, so the market is closed for the rest of that night; the long run is best started just after midnight UTC on a weekday.
 8. Not changed in the engine, documented in Runbook §12 instead: the order port closes a session that sends nothing for a minute and has no heartbeat message, so a listen-only drop copy is cut and must reconnect and resume; and a session hears live reports between its login and its resume's Ack that the replay then repeats. A heartbeat message, an idle exemption for drop copies, or holding a resuming session's live reports until the replay reaches them would each remove a client rule.
 
+**Lane ha** (high availability; a design and a model, no code: `docs/HighAvailability.md` §13)
+1. Replication is to be hand-written and held to `spec/ReplicatedJournal.tla`, not taken from NuRaft or braft: the journal is already the engine's total order with its own durability rules.
+2. Three nodes, the third a journal-only witness that votes and stores the journal but never leads.
+3. The operator triggers a promotion (`POST /promote`, which runs a vote); automatic elections are an optional last phase. Safety does not depend on the trigger: the model promotes any node at any moment.
+4. An ack waits until the record is durable on the primary and on one of two replicas; a primary without a quorum stops acking and never falls back to asynchronous replication by itself.
+5. A primary that hears of a newer term halts its order port and restarts as a replica, rather than rolling its book back.
+6. Execution reports are to be numbered in journal order so every node derives the same streams and a client resumes against the new primary; this also lets a restart regenerate a report that was released but not stored.
+7. Market data starts a new MoldUDP64 session per term, from 1, with the snapshot service; subscribers may miss the old primary's last trade messages.
+8. Clients find the new primary through one floating address, so existing clients need no change.
+9. Phase 1, a warm standby with an asynchronous stream, ships with a stated loss window and requires killing the old primary before promoting; skipping it for the quorum phase is the alternative.
+10. Cross-site disaster recovery stays outside the quorum (a later, asynchronous node with a stated loss window).
+
 ---
 
 ## 10. Known gaps
@@ -393,6 +406,10 @@ Open on this commit.
 - The two-price, four-order `MatchingEngine` bound has not been run; `MpscQueue` has no broken configuration.
 - Trace validation is sampled, limited to limit orders and their amendments, and drives `OrderBook` only.
 
+**High availability (lane ha)**
+- A single node: losing its host or disk stops trading until the journal is recovered on another machine by hand. The replicated journal that would remove this is designed in `docs/HighAvailability.md` (phases 0 to 5, each sized for one lane) and only its protocol is model-checked, at three nodes and journals of one or two records; no phase is implemented.
+- Today's single-node gap the design's phase 0 closes first: a report released but not yet stored when the process dies is lost (§3).
+
 **Research**
 - The BCS paper's Exp 4 does not reproduce on the current engine, and its headline is gross of fees (§8).
 
@@ -441,7 +458,7 @@ tests/          test sources, shell tests of the real binary, CTest registration
 benchmarks/     HonestBenchmark, RealisticFlow, CoordinatedOmission, ColdCache,
                 SustainedLoadTest and others
 fuzz/           fuzz_gateway_engine (libFuzzer) and a standalone driver
-spec/           7 TLA+ specifications, their broken configurations, trace module
+spec/           8 TLA+ specifications, their broken configurations, trace module
 tools/          journal replay CLI, journal mutation fuzzer, ITCH replay, time machine
 config/         engine.conf.example
 docs/           Runbook, MatchingRules, Compliance, Verification, CLAIMS,

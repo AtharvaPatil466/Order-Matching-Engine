@@ -24,7 +24,16 @@ void assertSameLog(const std::vector<JournalEntry>& primary, const std::vector<J
 }
 
 // Appends of every size of commit, checkpoints in between, both ends restarted.
-void randomFlow(uint32_t seed) {
+// With `faults` (the fault-injection build), either journal's commits are cut
+// short and their syncs skipped at random: written is then often not durable.
+void randomFlow(uint32_t seed, bool faults = false) {
+    auto& fi = FaultInjector::instance();
+    fi.reset();
+    fi.seed(seed);
+    const auto arm = [&](bool on) {
+        fi.arm("journal.commit.short_write", on && faults ? 0.1 : 0.0);
+        fi.arm("journal.commit.fsync_fail", on && faults ? 0.3 : 0.0);
+    };
     const std::string pPath = freshPath("flow_p"), sPath = freshPath("flow_s");
     std::mt19937 rng(seed);
     std::vector<JournalEntry> history;   // every record, those a checkpoint dropped too
@@ -39,10 +48,13 @@ void randomFlow(uint32_t seed) {
         assert(receiver.start(err));
         until([&] { return shipper.status().connected; });
         const auto remember = [&] {
+            arm(false);
+            primary.flush();   // all of it, for a checkpoint to drop
             for (const auto& e : primary.readAll(true, true)) {
                 if (e.logIndex > history.size()) history.push_back(e);
             }
         };
+        arm(true);
         for (int step = 0; step < 400; ++step) {
             const int n = static_cast<int>(rng() % 20);
             for (int i = 0; i < n; ++i) {
@@ -53,9 +65,12 @@ void randomFlow(uint32_t seed) {
             if (rng() % 4 == 0) primary.commitPending();
             if (rng() % 60 == 0) {
                 remember();
-                assert(primary.rewriteAtomically(image));   // waits for the standby
+                until([&] { return primary.rewriteAtomically(image); });   // waits for the standby
+                arm(true);
             }
         }
+        remember();
+        addOrder(primary, ++id);   // its sync covers whatever a fault left unsynced
         remember();
         until([&] { return shipper.status().ackedIndex == primary.lastIndex(); });
         const ReplicationStatus p = shipper.status(), s = receiver.status();
@@ -322,10 +337,51 @@ void keepsWhatADeadPrimarySent() {
     removeJournal(sPath);
 }
 
+// The primary is killed while the standby is writing: its answer cannot be
+// sent, and the record that arrived meanwhile is still read and kept.
+void keepsWhatArrivedBeforeAReset() {
+    const std::string pPath = freshPath("reset_p"), sPath = freshPath("reset_s");
+    {
+        Journal j(pPath, Journal::SyncPolicy::Immediate);
+        for (uint64_t i = 1; i <= 3; ++i) addOrder(j, i);
+    }
+    const auto records = logOf(pPath);
+    uint16_t port = 0;
+    const int listener = listenOn(port);
+    JournalSink sink(sPath);
+    ReplicationReceiver receiver(sink, node("b"), to(port));
+    std::string err;
+    assert(receiver.start(err));
+    {
+        RawPeer primary(::accept(listener, nullptr, nullptr));
+        ::close(listener);
+        assert(primary.receive()->type == repl::FrameType::Hello);
+        primary.send(repl::encode(repl::FrameType::Welcome, hello(node("a"))));
+        sink.hold();
+        primary.send(repl::encode(repl::Batch{1, {0, 0}, 3, {records[0]}}));
+        sink.awaitHeld();
+        primary.send(repl::encode(repl::Batch{1, {1, 1}, 3, {records[1]}}));
+        primary.send(repl::encode(repl::Batch{1, {2, 1}, 3, {records[2]}}));
+        primary.resetOnClose();
+    }
+    sink.release();
+    until([&] { return !receiver.status().connected; });
+    receiver.stop();
+    assert(sink.lastIndex() == 3 && "records that had arrived were dropped");
+    removeJournal(pPath);
+    removeJournal(sPath);
+}
+
 }  // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);   // a test that hangs says after what
+    keepsWhatArrivedBeforeAReset();
     for (uint32_t seed : {1u, 2u, 3u}) randomFlow(seed);
+#ifdef OB_ENABLE_FAULT_INJECTION
+    for (uint32_t seed : {4u, 5u, 6u}) randomFlow(seed, /*faults=*/true);
+    assert(FaultInjector::instance().activations("journal.commit.fsync_fail") > 0);
+#endif
     std::puts("random flow ok");
     engineFlowWithCheckpoints();
     std::puts("engine flow ok");

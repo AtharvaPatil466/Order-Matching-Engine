@@ -152,7 +152,7 @@ the assertion a row depends on, so editing it out of the test fails the check.
 | `itch-tier2-binary` | `converge(`, `OrderEngineItchTier2.ALateJoinerFromASnapshotHoldsWhatTheAdminViewHolds=joinFromSnapshot(`, `OrderEngineItchTier2.TheStoreServesWhatWasSentBeforeARestart=fetchRange(`, `OrderEngineItchTier2.DroppedDatagramsAreRecoveredOverUdpAlone=setRequestPort(`, `OrderEngineItchTier2.ABurstSharesDatagramsAnIdleFeedHeartbeatsAndAStopEndsTheSession=lastEventAtEndOfSession()` |
 | `journal-log-index` | `lastIndex`, `JournalIndexAcrossCheckpointTest=SIGKILL`, `JournalFormatV4Test=OB_JOURNAL_V3_FIXTURE` |
 | `node-term` | `TermStore`, `TermStoreTest=bootJournal`, `TermStoreTest=SIGKILL` |
-| `repl-same-records` | `appendReplicated`, `ReplicationShipTest=cutEverywhere` |
+| `repl-same-records` | `sameRecord`, `ReplicationShipTest=cutEverywhere` |
 | `repl-durable-first` | `durableIndex`, `ReplicationShipTest=JournalSink` |
 | `repl-handshake` | `lastRefusal`, `digest` |
 | `repl-lower-term` | `raiseTerm`, `higherTermSeen` |

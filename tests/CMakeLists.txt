@@ -216,6 +216,14 @@ set_tests_properties(EngineRefusesReplicationRoleTest PROPERTIES
     TIMEOUT 180
     LABELS "project;security")
 
+# Lane ops: an unsafe or half-given set of replication flags refuses to boot;
+# a good one starts a primary that says so on /replication.
+add_test(NAME EngineReplicationFlagsTest
+         COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/engine_replication_flags.sh
+                 $<TARGET_FILE:OrderEngine>)
+set_tests_properties(EngineReplicationFlagsTest PROPERTIES TIMEOUT 300
+                     LABELS "project;security")
+
 # The admin port listens on loopback unless --admin-bind / OB_ADMIN_BIND widens
 # it; it used to bind INADDR_ANY. Probed from one of the host's non-loopback
 # addresses, the way another machine would reach it; skips (77) on a host

@@ -6,8 +6,8 @@
 # procedure it follows.
 #
 # Usage: scripts/standby_failover.sh [all|failover|self-test] [FailoverHarness flags...]
-#   failover   twice: the standby keeping up, then stopped for 3 s before the
-#              kill, so that acknowledged orders are unshipped when it comes
+#   failover   twice: the standby keeping up, then down for the 3 s before
+#              the kill, so that acknowledged orders are unshipped when it comes
 #   self-test  the same with one record taken out of the standby's journal:
 #              passes only if the harness then fails, and for that reason
 #   all        both (the default; about two minutes)
@@ -38,12 +38,12 @@ harness() {   # NAME FLAGS...
 }
 
 if [ "$MODE" != self-test ]; then
-    harness keeping-up --stall-sec 0 "$@"
-    harness lagging --stall-sec 3 "$@"
+    harness keeping-up --behind-sec 0 "$@"
+    harness lagging --behind-sec 3 "$@"
 fi
 if [ "$MODE" != failover ]; then
     rc=0
-    harness skipped-record --stall-sec 3 --inject-skip 1 "$@" || rc=$?
+    harness skipped-record --behind-sec 3 --inject-skip 1 "$@" || rc=$?
     summary="$OUT/skipped-record/summary.txt"
     if [ "$rc" -ne 1 ] || ! grep -q '^reason: standby_record_differs ' "$summary" ||
        ! grep -q '^reason: acked_order_missing ' "$summary"; then

@@ -336,13 +336,13 @@ Each lane of this round chose a rule where the review did not settle one. They a
 7. A run of a day or more schedules the close for 23:58 UTC and the next day's open inside the run, so the market is closed for the rest of that night; the long run is best started just after midnight UTC on a weekday.
 8. The soak found the order port closing a listen-only drop copy every minute; a drop copy is now exempt from the idle timeout, and TCP keepalive finds one whose peer has gone. Two client rules stay, in `include/TcpGateway.h` and Runbook §12: a participant's session that sends nothing for a minute is closed (it can send a heartbeat since lane edge), and a client drops the live reports it hears between its login and its resume's Ack, which the replay repeats.
 
-**Lane ha** (high availability; a design and a model, no code: `docs/HighAvailability.md` §13)
-1. Replication is to be hand-written and held to `spec/ReplicatedJournal.tla`, not taken from NuRaft or braft: the journal is already the engine's total order with its own durability rules.
+**Lane ha** (high availability; the design and its model: `docs/HighAvailability.md` §13)
+1. Replication is to be hand-written and held to `spec/ReplicatedJournal.tla`, not taken from NuRaft or braft: the journal is already the engine's total order with its own durability rules. **Confirmed by the author, 2026-12-22.**
 2. Three nodes, the third a journal-only witness that votes and stores the journal but never leads.
 3. The operator triggers a promotion (`POST /promote`, which runs a vote); automatic elections are an optional last phase. Safety does not depend on the trigger: the model promotes any node at any moment.
 4. An ack waits until the record is durable on the primary and on one of two replicas; a primary without a quorum stops acking and never falls back to asynchronous replication by itself.
 5. A primary that hears of a newer term halts its order port and restarts as a replica, rather than rolling its book back.
-6. Execution reports are numbered in journal order (built, lane reports below) so every node derives the same streams and a client resumes against the new primary; this also lets a restart make again a report that was released but not stored.
+6. Execution reports are numbered in journal order (built, lane reports below) so every node derives the same streams and a client resumes against the new primary; this also lets a restart make again a report that was released but not stored. **Confirmed by the author, 2026-12-22.**
 7. Market data starts a new MoldUDP64 session per term, from 1, with the snapshot service; subscribers may miss the old primary's last trade messages.
 8. Clients find the new primary through one floating address, so existing clients need no change.
 9. Phase 1, a warm standby with an asynchronous stream, ships with a stated loss window and requires killing the old primary before promoting; skipping it for the quorum phase is the alternative.

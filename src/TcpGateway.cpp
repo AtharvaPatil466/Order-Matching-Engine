@@ -374,6 +374,9 @@ void TcpGateway::checkIdleTimeouts() {
     auto now = std::chrono::steady_clock::now();
     std::vector<int> toRemove;
     for (auto& [fd, state] : clients_) {
+        // A drop copy only listens, so its silence says nothing; TCP keepalive
+        // (handleAccept) finds one whose peer has gone.
+        if (state.identity.valid() && state.identity.dropCopy()) continue;
         if (now - state.lastActivity > idleTimeout_) {
             toRemove.push_back(fd);
         }
@@ -474,6 +477,13 @@ void TcpGateway::handleAccept() {
         // Configure client socket
         int flag = 1;
         setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
+        setsockopt(clientFd, SOL_SOCKET, SO_KEEPALIVE, &flag, sizeof(flag));
+        const int keepIdleSeconds = 60;   // the system default is two hours
+#if defined(TCP_KEEPIDLE)
+        setsockopt(clientFd, IPPROTO_TCP, TCP_KEEPIDLE, &keepIdleSeconds, sizeof(keepIdleSeconds));
+#elif defined(TCP_KEEPALIVE)
+        setsockopt(clientFd, IPPROTO_TCP, TCP_KEEPALIVE, &keepIdleSeconds, sizeof(keepIdleSeconds));
+#endif
 #ifdef SO_NOSIGPIPE
         setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &flag, sizeof(flag));
 #endif

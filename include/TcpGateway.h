@@ -199,6 +199,9 @@ struct GatewayResponseV2 {
 // gateway without participant auth or without a store, and for an afterSeq
 // beyond the stream's end (the message names the end: after a store reset
 // streams restart at 1, and the client resumes from 0).
+// A client drops a participant's reports that reach it between its login and
+// that resume's Ack: they are live, sent before the gateway knew of the
+// resume, and the replay repeats every one of them past afterSeq.
 //
 // Tagged reports. A session that has had a resume acknowledged, and every
 // drop-copy session, receives each report as a V2 frame with
@@ -209,7 +212,9 @@ struct GatewayResponseV2 {
 //
 // Drop copy. A drop-copy credential (ParticipantAuth) logs in like any
 // other; its session hears every report of the participants it covers, tagged,
-// can resume each, and each order it sends is refused with an Error.
+// can resume each, and each order it sends is refused with an Error. It is
+// never closed for being idle; any other session is, after 60 s in which it
+// sends nothing.
 constexpr uint32_t GATEWAY_RESPONSE_FLAG_STREAM = 1u << 0;
 
 #pragma pack(push, 1)

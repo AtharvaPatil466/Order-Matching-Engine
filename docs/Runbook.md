@@ -1314,10 +1314,10 @@ missing" is UDP on loopback, which may drop under load, and is not judged.
 ### What the soak's clients do that yours must too
 
 1. **Send something within every 60 seconds.** The order port closes a
-   session that has sent nothing for 60 s, and the protocol has no heartbeat
-   message, so a drop copy that only listens is cut every minute. The soak's
-   drop copy reconnects and resumes; "drop copy disconnects while the engine
-   was up" counts it.
+   participant's session that has sent nothing for 60 s, and the protocol has
+   no heartbeat message: a quiet client reconnects and resumes. A drop copy
+   only listens and is never closed for it, so "drop copy disconnects while
+   the engine was up" should be 0.
 2. **Drop reports that arrive before a resume's Ack.** A session hears its
    participant's live reports from its login on, and a drop copy every
    participant's. The replay that follows the Ack starts at the resume point

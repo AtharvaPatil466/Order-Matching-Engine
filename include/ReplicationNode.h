@@ -94,9 +94,12 @@ public:
         const uint64_t before = hash_;
         // Before looking for a standby: one that attaches from here on is held
         // to the new hash.
-        if (shipper_) shipper_->setConfigHash(applied.hash());
-        if (isStandby || (shipper_ && shipper_->status().connected)) {
-            if (shipper_) shipper_->setConfigHash(before);
+        // Not on a standby, where a promotion may be creating the shipper on the
+        // admin server's thread.
+        ReplicationShipper* const shipper = isStandby ? nullptr : shipper_.get();
+        if (shipper) shipper->setConfigHash(applied.hash());
+        if (isStandby || (shipper && shipper->status().connected)) {
+            if (shipper) shipper->setConfigHash(before);
             err = "configuration hash " + hex64(before) + " would become " + hex64(asked.hash()) +
                   " while " + (isStandby ? "this node is a standby" : "a standby is attached") +
                   ":\n" + differences(matching_.text(), asked.text()) +

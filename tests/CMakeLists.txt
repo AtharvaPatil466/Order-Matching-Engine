@@ -1867,6 +1867,22 @@ enable_assertions(GatewayReportReplayTest)
 add_test(NAME GatewayReportReplayTest COMMAND GatewayReportReplayTest)
 set_tests_properties(GatewayReportReplayTest PROPERTIES TIMEOUT 180 LABELS "project;integration;recovery")
 
+# Lane reports: every event and every numbered report is a function of the
+# journal: a replay with events on tells what the live engine told.
+add_executable(ReportDeterminismTest ReportDeterminismTest.cpp)
+target_link_libraries(ReportDeterminismTest PRIVATE OrderMatcher)
+enable_assertions(ReportDeterminismTest)
+add_test(NAME ReportDeterminismTest COMMAND ReportDeterminismTest)
+set_tests_properties(ReportDeterminismTest PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")
+
+# Lane reports: a report a crash kept from the store is made again, once, with
+# its number (a venue killed with its store sync held; the store cut anywhere).
+add_executable(ReportRegenerationTest ReportRegenerationTest.cpp)
+target_link_libraries(ReportRegenerationTest PRIVATE OrderMatcher)
+enable_assertions(ReportRegenerationTest)
+add_test(NAME ReportRegenerationTest COMMAND ReportRegenerationTest)
+set_tests_properties(ReportRegenerationTest PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")
+
 # The report store's file: numbering across reopen, torn tail cut, damage refused.
 add_executable(ReportStoreTest ReportStoreTest.cpp)
 target_link_libraries(ReportStoreTest PRIVATE OrderMatcher)

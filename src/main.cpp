@@ -11,6 +11,7 @@
 #include "Metrics.h"
 #include "MultiplexListener.h"
 #include "ParticipantAuth.h"
+#include "ReportRebuild.h"
 #include "SessionScheduler.h"
 #include "TcpGateway.h"
 
@@ -478,7 +479,25 @@ int main(int argc, char* argv[]) {
     const Journal::SyncPolicy syncPolicy = journalSync == JournalSyncSetting::Immediate
                                                ? Journal::SyncPolicy::Immediate
                                                : Journal::SyncPolicy::GroupCommit;
+    // The report store is brought up to the journal by the same replay: a report
+    // the last run released or journaled and did not store is made again, with
+    // its number, before the order port opens (ReportRebuild.h).
+    auto store = std::make_unique<ReportStore>();
+    ReportRebuild rebuild(*store);
+    if (!reportStore.empty()) {
+        std::string err;
+        if (!store->open(reportStore, err)) {
+            std::cerr << "[Gateway] FATAL: " << err << " — refusing to start.\n";
+            return 1;
+        }
+        engine.setReplayListener(&rebuild);
+    }
     if (const int rc = bootJournal(engine, argc, argv, syncPolicy); rc != 0) return rc;
+    engine.setReplayListener(nullptr);
+    if (std::string err; !reportStore.empty() && !rebuild.finish(err)) {
+        std::cerr << "[Gateway] FATAL: " << err << " — refusing to start.\n";
+        return 1;
+    }
     if (engine.getJournal())
         std::cout << "[Engine] Journal sync: "
                   << (journalSync == JournalSyncSetting::Immediate ? "immediate" : "group") << "\n";
@@ -663,12 +682,15 @@ int main(int argc, char* argv[]) {
     gateway.enableExecutionReports();
     if (!reportStore.empty()) {
         std::string err;
-        if (!gateway.openReportStore(reportStore, err)) {
+        if (!gateway.adoptReportStore(std::move(store), err)) {
             std::cerr << "[Gateway] FATAL: " << err << " — refusing to start.\n";
             return 1;
         }
         std::cout << "[Gateway] Report store " << reportStore << ": " << gateway.reportsStored()
-                  << " reports held; a session resumes from it"
+                  << " reports held";
+        if (rebuild.added() != 0)
+            std::cout << ", " << rebuild.added() << " of them made again from the journal";
+        std::cout << "; a session resumes from it"
                   << (participantAuth.enabled()
                           ? ""
                           : " (not with --no-participant-auth: resume needs credentials)")

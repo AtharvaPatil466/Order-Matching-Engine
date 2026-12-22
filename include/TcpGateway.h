@@ -189,6 +189,15 @@ struct GatewayResponseV2 {
 // restarts: a report is written and synced to the store before it leaves for
 // any socket, so a client never holds a number a restart cannot replay.
 //
+// What decides the numbers. On an engine with a journal a stream is a function
+// of that journal: the participant's reports in the order of the records that
+// caused them, and within one record in the order the book told them. An update
+// no record causes (a post-only or FOK refusal, a cancel of an unknown id) is
+// given one, an Outcome record, before anyone hears of it. So a restart makes
+// again whatever was journaled and not yet stored (ReportRebuild.h), with the
+// same numbers, and any node replaying the journal numbers every stream alike.
+// The times in a stored report are its record's.
+//
 // Resume. After its login a session sends one GATEWAY_FLAG_RESUME frame per
 // participant whose missed reports it wants: "after afterSeq". The answer is
 // an Ack whose sequenceId is the stream's last number at that moment; then the
@@ -251,6 +260,25 @@ constexpr OrderId clientOrderId(OrderId gatewayId) { return gatewayId & kMaxClie
 constexpr ParticipantId gatewayOrderOwner(OrderId gatewayId) {
     return gatewayId >> kClientOrderIdBits;
 }
+
+// Turns what a book tells into the execution reports its owners get, keeping
+// each live order's cumulative and leaves on the way. The order port's event
+// thread runs one over live events, a restart one over the replayed journal's
+// (ReportRebuild.h), so both make the same report of the same event.
+class ExecutionReports {
+public:
+    struct Report { ParticipantId participant{0}; GatewayResponse resp{}; };
+    // An order already resting: its fills are counted from here.
+    void rest(OrderId id, Quantity cum, Quantity leaves) { legs_[id] = Leg{cum, leaves}; }
+    // `own`'s side of `t`. `recordTime`, if not 0, replaces the event's time.
+    Report fill(const Trade& t, OrderId own, Side side, uint64_t recordTime = 0);
+    Report update(const OrderUpdate& u, uint64_t recordTime = 0);
+
+private:
+    // An order's cumulative and leaves, as its events have told them.
+    struct Leg { Quantity cum{0}; Quantity leaves{0}; };
+    std::unordered_map<OrderId, Leg> legs_;
+};
 
 class ReportStore;
 
@@ -337,9 +365,17 @@ public:
 
     // Report streams ("Report streams" above). Back them with the store at
     // `path`, created if absent; call after enableExecutionReports() and before
-    // start(). False, with `error` saying why, when the file cannot be used.
-    // Without one, reports to an absent session are lost and resume is refused.
+    // engine.startAsync(). False, with `error` saying why, when the file cannot
+    // be used. Without one, reports to an absent session are lost and resume is
+    // refused. It takes the store as it is: a caller that replays a journal
+    // opens the store itself, brings it up to the journal (ReportRebuild.h) and
+    // hands it to adoptReportStore.
+    //
+    // On an engine with a journal, reports are then released in journal order
+    // ("Report streams"), a full report queue spills instead of dropping, and a
+    // checkpoint waits until the reports of the records it drops are stored.
     bool openReportStore(const std::string& path, std::string& error);
+    bool adoptReportStore(std::unique_ptr<ReportStore> store, std::string& error);
     // Reports in the store (this run's and earlier runs'), its size in bytes,
     // and whether it has failed: from then on reports are withheld and every
     // request is refused until a restart.
@@ -420,6 +456,13 @@ private:
         bool durable{false};
         uint32_t worker{0};
         uint64_t taken{0};             // StepEnd: requestsTaken(worker) there
+        // In journal order (ordered_): the record that caused the event and its
+        // time; for a StepEnd, `index` is the step's last record and `first`
+        // its first. `control`: of a request no client awaits.
+        uint64_t index{0};
+        uint64_t first{0};
+        uint64_t time{0};
+        bool control{false};
         EventListener* downstream{nullptr};
         // ponytail: a snapshot rides the ring by value; its orders stay
         // allocated in the slot until the ring laps it. Rare, so no pool.
@@ -455,8 +498,36 @@ private:
         }
     };
 
-    // An order's cumulative and leaves, as this thread has seen them.
-    struct Leg { Quantity cum{0}; Quantity leaves{0}; };
+    // One worker's reports on their way to journal order (ordered_).
+    struct Mark { uint64_t first, last, taken; bool synced, durable; };   // an ended step
+    struct alignas(64) Lane {
+        // The worker's: how many events and step ends it has handed over, and,
+        // when the queue was full, those since (in order, under mu).
+        std::atomic<uint64_t> pushed{0};
+        uint64_t lastIndex{0};
+        std::atomic<bool> spilling{false};
+        std::mutex mu;
+        std::vector<Report> spill;     // under mu
+        uint64_t spillFrom{0};         // under mu: `pushed` when it began
+        // The event thread's: what it took and has not released.
+        uint64_t popped{0};
+        uint64_t seenIndex{0};         // of the last item taken
+        uint64_t endedIndex{0};        // of the last step end taken
+        bool inControl{false};         // the last item taken is of a control step
+        std::deque<Report> events;
+        std::deque<Mark> steps;
+    };
+    Lane& lane(size_t worker);
+    // Worker: hand one over, never dropping it.
+    void enqueueOrdered(Report& r);
+    // Event thread: take what the workers handed over, then answer, number and
+    // deliver everything the watermark has passed.
+    void takeOrdered();
+    void take(Lane& l, Report& r);
+    void releaseInJournalOrder();
+    // Any thread: true once every report of the records through `index` is
+    // stored; false when that cannot be (a failed store, a halted journal).
+    bool storeReportsThrough(uint64_t index);
 
     template <typename E>
     void capture(BookTap& tap, Report::Kind kind, const E& e);
@@ -476,8 +547,6 @@ private:
     void resumePausedReads();
     void setReadInterest(int fd, ClientState& state, bool on);
     void deliver(const Report& r);
-    void deliverTrade(const Trade& t, OrderId own, Side side);
-    void deliverUpdate(const OrderUpdate& u);
     void sendToParticipant(ParticipantId p, const GatewayResponse& resp);
     // Event thread, each pass: send the reports of a store sync that has
     // finished, then hand what was released since to the next sync.
@@ -615,7 +684,7 @@ private:
     // Under a batching journal a step end defers its sync while its worker's
     // next request is already queued, at most this many in a row.
     static constexpr uint32_t kMaxDeferredSyncs = 64;
-    std::unordered_map<OrderId, Leg> legs_;
+    ExecutionReports builder_;
     std::atomic<uint64_t> reportsDropped_{0};
     std::atomic<uint64_t> reportsWithheld_{0};
     std::atomic<uint64_t> reportsUndelivered_{0};
@@ -628,6 +697,23 @@ private:
     // flush is synced (on storeSync_) and ended, and goes out in release order.
     // One flush in flight; one sync covers whatever was released while the
     // previous one ran.
+    //
+    // Journal order (ordered_: a store and a journal). The event thread releases
+    // the workers' events merged by record index, up to a watermark no event
+    // still to come can be under (releaseInJournalOrder). storedThrough_ is the
+    // index through which every report is on disk.
+    bool ordered_{false};               // set before the workers start
+    std::once_flag lanesOnce_;
+    std::unique_ptr<Lane[]> lanes_;
+    size_t laneCount_{0};
+    uint64_t haltedAt_{MatchingEngine::kNeverDurable};   // nothing from here on is released
+    uint64_t releasedThrough_{0};
+    uint64_t syncingThrough_{0};
+    std::atomic<uint64_t> storedThrough_{0};
+    // Held by whoever stands in for the event thread: start() and stop(), and a
+    // checkpoint after stop() (storeReportsThrough).
+    std::mutex standInMu_;
+    bool stopped_{false};               // under standInMu_, or the event thread's
     struct Released { ParticipantId participant; uint64_t seq; GatewayResponse resp; };
     std::unique_ptr<ReportStore> store_;
     std::vector<Released> released_;     // released, not yet taken by a flush

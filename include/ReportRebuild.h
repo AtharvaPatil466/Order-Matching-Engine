@@ -1,0 +1,148 @@
+#pragma once
+
+// ReportRebuild — brings a report store up to its journal at boot (lane
+// reports; "Report streams" in TcpGateway.h says why it can).
+//
+// A report is stored after the record behind it, so a crash can leave records
+// whose reports nobody stored: the gateway had released them, or was about to,
+// and no client had heard them. Replay makes every report again
+// (MatchingEngine::ReplayListener), in the order the gateway releases them, and
+// this appends the ones the store does not have, with the numbers they would
+// have had. Exactly those: the store's last mark names the record through which
+// it has every report, and the reports after the mark (a flush cut short) are
+// the first ones of the records after it.
+//
+// Use, before the order port opens and the engine's workers start:
+//   ReportStore store;  store.open(path, err);
+//   ReportRebuild rebuild(store);
+//   engine.setReplayListener(&rebuild);  bootJournal(...);
+//   engine.setReplayListener(nullptr);   rebuild.finish(err);
+//   gateway.enableExecutionReports();    gateway.adoptReportStore(...);
+//
+// Where a store and a journal do not belong together, nothing is guessed: the
+// store is marked at the journal's end and goes on from there, logged.
+//   - A store from before marks (or one only journal-less runs wrote): which
+//     records it has cannot be told. What a crash just before the upgrade lost
+//     stays lost, as it was then.
+//   - A mark beyond the journal's end: the journal was replaced.
+//   - Reports after the mark that are not this journal's.
+//   - A new store beside a journal a checkpoint has shortened: its streams
+//     would be numbered from the middle. Beside a whole journal it gets every
+//     report there ever was, numbered as they always would have been.
+// Not detected: a replaced journal that has grown past the old mark. Keep a
+// store with its journal, or archive both.
+//
+// Nothing is written before finish(), so a replay that bootJournal refuses
+// leaves the store as it was.
+// ponytail: the reports to add wait in memory (~200 B each); normally a few, and
+// for a new store the whole journal's. Flush by record if that grows too large.
+
+#include "MatchingEngine.h"
+#include "ReportStore.h"
+#include "StructuredLog.h"
+#include "TcpGateway.h"
+
+#include <cstdint>
+#include <string>
+
+namespace OrderMatcher {
+
+class ReportRebuild : public MatchingEngine::ReplayListener {
+public:
+    explicit ReportRebuild(ReportStore& store) : store_(store) {}
+
+    void onReplayBegin(uint64_t last, bool whole) override {
+        last_ = last;
+        began_ = true;
+        if (!store_.marked()) {
+            const bool fresh = store_.reportsStored() == 0;
+            if (fresh && whole) return;   // every report, from the first record
+            if (!fresh) return startAtEnd("the store has no mark");
+            return startAtEnd("a new store beside a checkpointed journal");
+        }
+        if (store_.markedThrough() > last) return startAtEnd("the journal ends before the store");
+        after_ = store_.markedThrough();
+        skip_ = store_.reportsAfterMark();
+    }
+
+    void onReplayRecord(uint64_t index, const JournalEntry& e) override {
+        index_ = index;
+        time_ = e.timestamp;
+        // An order a checkpoint put back is told to nobody; its fills are
+        // counted from where it stood.
+        if (e.entryType == JournalEntry::Type::Snapshot &&
+            (e.newQty & (SNAPSHOT_PEG_QUEUE | SNAPSHOT_LOC_QUEUE)) == 0)
+            reports_.rest(e.orderId, snapshotCumQty(e), e.quantity);
+    }
+
+    void onTrade(const Trade& t) override {
+        add(reports_.fill(t, t.buyOrderId, Side::Buy, time_));
+        add(reports_.fill(t, t.sellOrderId, Side::Sell, time_));
+    }
+    void onOrderUpdate(const OrderUpdate& u) override { add(reports_.update(u, time_)); }
+
+    // Store what is missing and mark the store at the journal's end. False,
+    // with `error`, when it cannot be written. A no-op if nothing was replayed.
+    bool finish(std::string& error) {
+        if (!began_) return true;
+        if (skip_ != 0) startAtEnd("reports after the store's last mark are not in the journal");
+        if ((added_ != 0 || !store_.marked() || store_.markedThrough() != last_ ||
+             store_.reportsAfterMark() != 0) &&
+            !store_.mark(last_)) {
+            error = "report store: cannot write the reports a restart made again";
+            return false;
+        }
+        return true;
+    }
+
+    uint64_t added() const { return added_; }
+
+private:
+    void startAtEnd(const char* why) {
+        obSink().log(obEvent("report_store_marked_at_journal_end", LogSeverity::Warn)
+                         .kv("why", why)
+                         .kv("stored", (unsigned long long)store_.reportsStored())
+                         .kv("marked_through", (unsigned long long)store_.markedThrough())
+                         .kv("journal_last", (unsigned long long)last_));
+        store_.discardBuffered();
+        after_ = last_;
+        skip_ = added_ = 0;
+    }
+
+    void add(const ExecutionReports::Report& r) {
+        if (index_ <= after_) return;
+        if (skip_ == 0) {
+            if (store_.append(r.participant, r.resp) != 0) ++added_;
+            return;
+        }
+        ParticipantId p = 0;
+        GatewayResponse stored{};
+        if (!store_.readAfterMark(store_.reportsAfterMark() - skip_, p, stored) ||
+            p != r.participant || !same(stored, r.resp))
+            return startAtEnd("reports after the store's last mark are not this journal's");
+        --skip_;
+    }
+
+    // What a client reads of a report, field by field: padding is not compared.
+    static bool same(const GatewayResponse& a, const GatewayResponse& b) {
+        return a.type == b.type && a.orderId == b.orderId && a.rejectReason == b.rejectReason &&
+               a.sequenceId == b.sequenceId && a.trade.tradeId == b.trade.tradeId &&
+               a.trade.quantity == b.trade.quantity && a.trade.price == b.trade.price &&
+               a.orderUpdate.status == b.orderUpdate.status &&
+               a.orderUpdate.filledQty == b.orderUpdate.filledQty &&
+               a.orderUpdate.remainingQty == b.orderUpdate.remainingQty &&
+               a.orderUpdate.timestamp == b.orderUpdate.timestamp;
+    }
+
+    ReportStore& store_;
+    ExecutionReports reports_;
+    uint64_t last_{0};      // the journal's last index
+    uint64_t after_{0};     // reports of records past this one are looked at
+    uint64_t skip_{0};      // of those, how many the store still has
+    uint64_t added_{0};
+    uint64_t index_{0};     // the record being replayed, and its time
+    uint64_t time_{0};
+    bool began_{false};
+};
+
+}  // namespace OrderMatcher

@@ -336,7 +336,10 @@ private:
                 sh_.fail.add("store_lost_reports", "participant " + std::to_string(id_) + " held " +
                                                        std::to_string(stream().last) +
                                                        ", store had " + std::to_string(stored));
-            if (!readUntil(stored)) return false;
+            // Every report of a journaled record, those the crash kept from the
+            // store included, before the model is held against the book.
+            const auto whole = durable->streamEnd.find(id_);
+            if (!readUntil(whole == durable->streamEnd.end() ? 0 : whole->second)) return false;
             reconcile(*durable);
             reconciled_[e] = true;
         }
@@ -358,8 +361,10 @@ private:
     }
 
     // The model after a kill -9 is the replayed journal's book, nothing else.
+    // Its reports have said so already: a difference is one that was lost.
     void reconcile(const Durable& d) {
         std::lock_guard<std::mutex> l(m_);
+        const uint64_t before = c.orphanResting + c.endedUnreported + c.leavesCorrected;
         for (auto it = orders_.begin(); it != orders_.end();) {
             ModelOrder& o = it->second;
             const OrderId bookId = gatewayOrderId(id_, it->first);
@@ -397,6 +402,10 @@ private:
                              std::to_string(clientOrderId(bookId)) +
                              " rests after the restart; its owner was told it ended");
         }
+        if (const uint64_t lost = c.orphanResting + c.endedUnreported + c.leavesCorrected - before)
+            sh_.fail.add("crash_lost_reports", "participant " + std::to_string(id_) + ": " +
+                                                   std::to_string(lost) +
+                                                   " orders whose reports do not match the book");
     }
 
     // Read whatever arrives within `sec`; false when the connection is gone.

@@ -1009,6 +1009,17 @@ set_tests_properties(GatewayTlsSidecarTest PROPERTIES TIMEOUT 180
                      SKIP_RETURN_CODE 77  # skip-ok: exits 77 only without stunnel/openssl or an address off loopback
                      LABELS "project;security;integration")
 
+# Lane ops: the replication link through deploy/tls's mutual-TLS sidecars; a
+# peer without the cluster's certificate for the right node gets nothing.
+add_executable(ReplicationSidecarMtlsTest ReplicationSidecarMtlsTest.cpp)
+target_link_libraries(ReplicationSidecarMtlsTest PRIVATE OrderMatcher)
+enable_assertions(ReplicationSidecarMtlsTest)
+add_test(NAME ReplicationSidecarMtlsTest
+         COMMAND ReplicationSidecarMtlsTest ${CMAKE_SOURCE_DIR}/deploy/tls)
+set_tests_properties(ReplicationSidecarMtlsTest PROPERTIES TIMEOUT 180
+                     SKIP_RETURN_CODE 77  # skip-ok: exits 77 only without stunnel/openssl
+                     LABELS "project;security;integration")
+
 # Lane dropcopy: OrderEngine with --report-store and a drop-copy credential; a
 # fill missed before kill -9 is resumed after the restart. Ports 31800-31809
 # (order entry) and 31850-31859 (admin), below the ephemeral range.

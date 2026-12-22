@@ -801,7 +801,9 @@ private:
     void beginReplay(OrderBook& book);
     void endReplay();
     std::vector<std::pair<OrderBook*, EventListener*>> replayed_;
-    uint64_t replayBase_{0};   // index of the record before the first replayed
+    // Index of the record before the first replayed; below 0 when a checkpoint's
+    // image has more records than the journal has numbered.
+    int64_t replayBase_{0};
     // Atomic because Journal's io_uring path fires onDurable_ from its reaper
     // thread. The callback now only publishes here; draining the gate is the
     // order-processing thread's job. See enableDurableClientAcks.

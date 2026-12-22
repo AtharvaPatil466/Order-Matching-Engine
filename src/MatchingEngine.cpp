@@ -3093,7 +3093,7 @@ size_t MatchingEngine::replayJournal() {
     // Counted back from the end: a checkpoint's own records, at the front, may
     // have no index, and cause no report.
     const uint64_t last = journal_->lastIndex();
-    replayBase_ = last - std::min<uint64_t>(last, entries.size());
+    replayBase_ = static_cast<int64_t>(last) - static_cast<int64_t>(entries.size());
     if (replayListener_) {
         const bool image = std::any_of(entries.begin(), entries.end(), [](const JournalEntry& e) {
             return e.entryType == JournalEntry::Type::Snapshot ||
@@ -3149,7 +3149,8 @@ size_t MatchingEngine::replayEntries(const std::vector<JournalEntry>& entries) {
         applied = true;
         if (replayListener_)
             replayListener_->onReplayRecord(
-                replayBase_ + static_cast<uint64_t>(&entry - entries.data()) + 1, entry);
+                static_cast<uint64_t>(std::max<int64_t>(
+                    0, replayBase_ + (&entry - entries.data()) + 1)), entry);
 
         switch (entry.entryType) {
         case JournalEntry::Type::AddOrder: {

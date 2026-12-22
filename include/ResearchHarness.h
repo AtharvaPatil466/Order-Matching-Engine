@@ -235,6 +235,7 @@ private:
                 break;
             case JournalEntry::Type::Counters:
             case JournalEntry::Type::Position:
+            case JournalEntry::Type::Outcome:
                 break;   // ids and positions: the harness's engine makes its own
         }
     }

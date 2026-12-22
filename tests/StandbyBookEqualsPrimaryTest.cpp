@@ -160,13 +160,13 @@ void follows(const char* name, uint32_t seed, bool restarts, size_t checkpointAt
         if (logOf(standby.journal).size() < at) ++checkpoints;
         CutPrimary cut(primary.journal, at);
         sameState(stateOf(cut.engine), stateNow(*node), "at record " + std::to_string(at));
-        sameStreams(cut.store, node->store, 0);
+        sameStreams(cut.store, *node->store, 0);
         samePrefix(log, standby.journal);
     }
     sameState(live, stateNow(*node), "the live venue's end");
     ReportStore liveStore;
     CHECK(liveStore.open(primary.store, node->err), node->err.c_str());
-    sameStreams(liveStore, node->store, 20);
+    sameStreams(liveStore, *node->store, 20);
     CHECK((checkpoints > 0) == (checkpointAt < log.size()), "the checkpoints that were asked for");
     std::printf("PASS %s, seed %u: %zu records, %zu cuts, %zu of them behind a checkpoint\n", name,
                 seed, log.size(), cuts, checkpoints);
@@ -184,15 +184,15 @@ void aCopyOfARunningVenueFollows(uint32_t seed) {
 
     StandbyNode node(standby.journal, standby.store);
     CHECK(node.ok(), node.err.c_str());
-    const uint64_t had = node.store.reportsStored();
+    const uint64_t had = node.store->reportsStored();
     for (size_t at = 0; at < log.size(); at += 50)
         CHECK(node.standby->append({log.data() + at, std::min<size_t>(50, log.size() - at)}, node.err),
               node.err.c_str());
     sameState(live, stateNow(node), "a standby made from a copy");
-    CHECK(node.store.reportsStored() == had, "a report it had was stored again");
+    CHECK(node.store->reportsStored() == had, "a report it had was stored again");
     ReportStore liveStore;
     CHECK(liveStore.open(primary.store, node.err), node.err.c_str());
-    sameStreams(liveStore, node.store, 1);
+    sameStreams(liveStore, *node.store, 1);
     std::puts("PASS copy: a checkpointed primary's journal, and its store copied later");
 }
 
@@ -324,7 +324,7 @@ void aPartOfABatchIsApplied() {
     CHECK(n.standby->append({log.data() + durable, log.size() - durable}, err), err.c_str());
     CutPrimary cut(primary.journal, log.size());
     sameState(stateOf(cut.engine), stateNow(n), "once the rest came");
-    sameStreams(cut.store, n.store, 0);
+    sameStreams(cut.store, *n.store, 0);
     std::puts("PASS a batch the disk took a part of");
 }
 #endif

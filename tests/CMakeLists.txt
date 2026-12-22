@@ -1087,6 +1087,14 @@ enable_assertions(JournalFormatV4Test)
 add_test(NAME JournalFormatV4Test COMMAND JournalFormatV4Test)
 set_tests_properties(JournalFormatV4Test PROPERTIES TIMEOUT 120 LABELS "project;recovery")
 
+# The node's durable term: never lower after a crash, and a damaged file stops
+# the boot.
+add_executable(TermStoreTest TermStoreTest.cpp)
+target_link_libraries(TermStoreTest PRIVATE OrderMatcher)
+enable_assertions(TermStoreTest)
+add_test(NAME TermStoreTest COMMAND TermStoreTest)
+set_tests_properties(TermStoreTest PROPERTIES TIMEOUT 120 LABELS "project;recovery")
+
 # Journal replay determinism property test
 add_executable(JournalReplayPropertyTest JournalReplayPropertyTest.cpp)
 target_link_libraries(JournalReplayPropertyTest PRIVATE OrderMatcher)

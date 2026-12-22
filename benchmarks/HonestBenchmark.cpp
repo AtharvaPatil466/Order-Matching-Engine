@@ -66,6 +66,7 @@
 //                   [--no-journal] [--no-immediate] [--only a|l|b|c|d]
 
 #include "MatchingEngine.h"
+#include "BenchStandby.h"
 #include "BenchLatencyRecorder.h"  // vendored recorder — full P50..P99.99 tail (P2-21)
 #include <algorithm>
 #include <cerrno>
@@ -75,6 +76,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -252,7 +254,7 @@ static PathResult runBookPath(const std::vector<TestOrder>& orders, size_t warmu
 
 static PathResult runEnginePath(const char* name, const std::vector<TestOrder>& orders,
                                 size_t warmup, const std::string* journalPath,
-                                Journal::SyncPolicy policy) {
+                                Journal::SyncPolicy policy, bool withStandby = false) {
     PathResult result;
     result.name = name;
 
@@ -268,6 +270,9 @@ static PathResult runEnginePath(const char* name, const std::vector<TestOrder>& 
                     filesystemType(*journalPath).c_str());
     }
     engine->start();
+    std::optional<BenchStandby> standby;
+    if (withStandby)
+        standby.emplace(*engine->getJournal(), [e = engine.get()] { e->syncDurableIndex(); });
     const OrderBook* book = engine->getOrderBook(0);
     runOrders(result, orders, warmup,
               [&](const TestOrder& o) {
@@ -276,6 +281,8 @@ static PathResult runEnginePath(const char* name, const std::vector<TestOrder>& 
                       .isAccepted();
               },
               [&] { return book->getTradeCount(); });
+    if (standby) engine->syncDurableIndex();
+    standby.reset();
     engine->stop();
     if (journalPath) std::remove(journalPath->c_str());
     return result;
@@ -289,6 +296,7 @@ int main(int argc, char* argv[]) {
     uint64_t seed = 42;
     bool runJournal = true;
     bool runImmediate = true;
+    bool withStandby = false;   // Paths C and D only: B has no journal to ship
     std::string journalPath = "honest_benchmark.journal";
 
     // --only <a|b|c|d>: run exactly one path.
@@ -315,6 +323,8 @@ int main(int argc, char* argv[]) {
             runJournal = false;
         else if (std::strcmp(argv[i], "--no-immediate") == 0)
             runImmediate = false;
+        else if (std::strcmp(argv[i], "--standby") == 0)
+            withStandby = true;
         else if (std::strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
             const char* v = argv[++i];
             if (v[0] == '\0' || v[1] != '\0' || std::strchr("albcd", v[0]) == nullptr) {
@@ -326,13 +336,15 @@ int main(int argc, char* argv[]) {
         else if (std::strcmp(argv[i], "--help") == 0) {
             std::printf("Usage: HonestBenchmark [--orders N] [--warmup N] [--seed S]\n"
                         "                       [--journal PATH] [--no-journal]\n"
-                        "                       [--no-immediate] [--only a|l|b|c|d]\n\n"
+                        "                       [--no-immediate] [--standby] [--only a|l|b|c|d]\n\n"
                         "  --journal PATH  journal file for Paths C and D (default\n"
                         "                  ./honest_benchmark.journal); its filesystem\n"
                         "                  type is printed. Put it on the storage you\n"
                         "                  would deploy on.\n"
                         "  --no-journal    skip Paths C and D\n"
                         "  --no-immediate  skip Path D (one fsync per order)\n"
+                        "  --standby       ship the journal of Paths C and D to a standby in\n"
+                        "                  this process, writing beside it (BenchStandby.h)\n"
                         "  --only a|b|c|d  Run exactly ONE path. Use this when wrapping the\n"
                         "                  run in `perf stat`: counters taken over several\n"
                         "                  paths cannot afterwards be attributed to one.\n");
@@ -386,12 +398,12 @@ int main(int argc, char* argv[]) {
     }
     if (runJournal && wanted('c')) {
         c = runEnginePath("Path C: + Journal GroupCommit/64 [ack BEFORE durability]",
-                          orders, warmup, &journalPath, Journal::SyncPolicy::GroupCommit);
+                          orders, warmup, &journalPath, Journal::SyncPolicy::GroupCommit, withStandby);
         printResult(c);
     }
     if (runJournal && runImmediate && wanted('d')) {
         d = runEnginePath("Path D: + Journal Immediate [submit to DURABLE ack]",
-                          orders, warmup, &journalPath, Journal::SyncPolicy::Immediate);
+                          orders, warmup, &journalPath, Journal::SyncPolicy::Immediate, withStandby);
         printResult(d);
     }
 

@@ -144,7 +144,12 @@ void itPromotes() {
         CHECK(n.engine.submitOrder(2, gatewayOrderId(1, 500), 1, Side::Buy, 1000, 5, OrderType::Limit).isAccepted(),
               "it trades");
         n.clock = kExpiry + 1;   // its clock, its timer: the GTD order goes
-        while (n.engine.getOrderBook(1)->getOrder(kGtd)) std::this_thread::yield();
+        const auto rests = [&] {   // locked: a worker runs this book now
+            bool found = false;
+            n.engine.getOrderBook(1)->forEachOrderLocked([&](const Order& o) { found |= o.id == kGtd; });
+            return found;
+        };
+        while (rests()) std::this_thread::yield();
         n.engine.waitForDrain();
         n.gateway.stop();
         n.engine.stopAsync();

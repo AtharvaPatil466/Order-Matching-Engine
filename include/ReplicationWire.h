@@ -247,13 +247,15 @@ public:
     }
 
     Next next(Frame& out, std::string& err) {
-        if (bad_) return Next::Bad;
+        if (!bad_.empty()) {
+            err = bad_;
+            return Next::Bad;
+        }
         const size_t have = buf_.size() - at_;
         if (have < kFrameHeaderBytes) return Next::NeedMore;
         const uint8_t* h = buf_.data() + at_;
         const auto bad = [&](std::string why) {
-            bad_ = true;
-            err = std::move(why);
+            err = bad_ = std::move(why);
             return Next::Bad;
         };
         if (readU32BE(h) != kMagic) return bad("the peer does not speak the replication protocol");
@@ -284,7 +286,7 @@ public:
 private:
     std::vector<uint8_t> buf_;
     size_t               at_{0};
-    bool                 bad_{false};
+    std::string          bad_;   // why the stream cannot be framed any more
 };
 
 }  // namespace OrderMatcher::repl

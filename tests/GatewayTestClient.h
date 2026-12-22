@@ -6,6 +6,7 @@
 
 #include "TcpGateway.h"
 
+#include <cerrno>
 #include <cstring>
 #include <string_view>
 
@@ -131,6 +132,7 @@ private:
         auto* ptr = static_cast<const char*>(buf);
         while (len > 0) {
             ssize_t n = send(fd_, ptr, len, MSG_NOSIGNAL);
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return false;
             ptr += n; len -= static_cast<size_t>(n);
         }
@@ -141,6 +143,12 @@ private:
         auto* ptr = static_cast<char*>(buf);
         while (len > 0) {
             ssize_t n = recv(fd_, ptr, len, 0);
+            // EINTR is not the gateway: on Linux an io_uring ring this
+            // thread submitted to (a journal it flushed or destroyed) posts
+            // task work that interrupts a recv with SO_RCVTIMEO, with no
+            // signal caught. Seen in GatewayPipelineTest, which builds venues
+            // one after another in one process.
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return false;
             ptr += n; len -= static_cast<size_t>(n);
         }

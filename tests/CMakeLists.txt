@@ -2118,3 +2118,11 @@ gtest_discover_tests(OrderEngineItchTier2Test
     DISCOVERY_TIMEOUT 60
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
     PROPERTIES LABELS "project\;integration\;protocol\;recovery" TIMEOUT 120)
+
+# Lane standby: a standby holds what a primary cut at the same record holds:
+# books, positions, kill switches and report streams; and stops when it cannot.
+add_executable(StandbyBookEqualsPrimaryTest StandbyBookEqualsPrimaryTest.cpp)
+target_link_libraries(StandbyBookEqualsPrimaryTest PRIVATE OrderMatcher)
+enable_assertions(StandbyBookEqualsPrimaryTest)
+add_test(NAME StandbyBookEqualsPrimaryTest COMMAND StandbyBookEqualsPrimaryTest)
+set_tests_properties(StandbyBookEqualsPrimaryTest PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")

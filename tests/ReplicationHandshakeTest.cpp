@@ -262,7 +262,9 @@ void decoder() {
     Frame f;
     std::string err;
     in.feed(huge.data(), kFrameHeaderBytes);
-    assert(in.next(f, err) == FrameReader::Next::Bad);
+    assert(in.next(f, err) == FrameReader::Next::Bad && !err.empty());
+    err.clear();
+    assert(in.next(f, err) == FrameReader::Next::Bad && !err.empty() && "bad is final, and says why");
     // Well-framed payloads that lie about themselves.
     Batch out;
     std::vector<uint8_t> lie(kBatchFixedBytes + sizeof(JournalEntry));

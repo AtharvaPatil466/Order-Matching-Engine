@@ -220,9 +220,14 @@ void checkpointWaitsUpToTheCap() {
     addOrder(primary, 1);
     until([&] { return shipper.status().ackedIndex == 1; });
 
+    // One record, held in the standby's hands: sent, not yet durable there. An
+    // acknowledgement of it would let the checkpoint through.
     sink.hold();
-    for (uint64_t i = 2; i <= 10; ++i) addOrder(primary, i);
+    addOrder(primary, 2);
     sink.awaitHeld();
+    assert(!primary.rewriteAtomically(image) && "acknowledged before it was durable there");
+    assert(shipper.status().shippedIndex == 2 && shipper.status().ackedIndex == 1);
+    for (uint64_t i = 3; i <= 10; ++i) addOrder(primary, i);
     assert(!primary.rewriteAtomically(image) && "a checkpoint dropped what the standby lacks");
     assert(primary.readAll(true, true).size() == 10);
     sink.release();

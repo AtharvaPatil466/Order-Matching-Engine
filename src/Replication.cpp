@@ -720,7 +720,9 @@ struct ReplicationReceiver::Impl {
         return ok ? fd : -1;
     }
 
-    // True when the handshake was passed.
+    // True when something was taken from the primary (its heartbeats count).
+    // A handshake alone is not enough to reconnect at once: a sink that takes
+    // nothing would have the two ends shaking hands as fast as they can.
     bool follow(Conn& conn) {
         const uint64_t term = sink.term();
         const LogPosition last = sink.last();
@@ -752,12 +754,13 @@ struct ReplicationReceiver::Impl {
             link.s_.term = term;
         }
         link.connected(primary.nodeId, last.index, std::max(primary.last.index, last.index));
-        take(conn, term, last, why);
+        bool tookAny = false;
+        take(conn, term, last, tookAny, why);
         link.disconnected(why);
-        return true;
+        return tookAny;
     }
 
-    void take(Conn& conn, const uint64_t term, LogPosition at, std::string& why) {
+    void take(Conn& conn, const uint64_t term, LogPosition at, bool& tookAny, std::string& why) {
         std::vector<JournalEntry> records;
         repl::Frame frame;
         bool canAnswer = true;
@@ -802,6 +805,7 @@ struct ReplicationReceiver::Impl {
                                               num(now) + ": a newer primary was promoted, stop this one");
                 if (!records.empty() && !sink.append(records, why))
                     return refuse(conn, why = "the standby did not take the records: " + why);
+                tookAny = true;
                 link.shipped(std::max(durableThere, at.index));
                 link.acked(at.index);
                 if (canAnswer) conn.queue(repl::encode(repl::Ack{term, at.index}));

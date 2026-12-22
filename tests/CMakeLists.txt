@@ -1117,13 +1117,21 @@ set_tests_properties(JournalReplicatedAppendTest PROPERTIES TIMEOUT 120 LABELS "
 # The replication link (ReplicationLink.h): the standby's journal is the
 # primary's, record for record, wherever the connection breaks; both ends
 # refuse a peer that differs; and a stream of a lower term is refused.
-foreach(t ReplicationShipTest ReplicationHandshakeTest StandbyRefusesLowerTermTest)
-    add_executable(${t} ${t}.cpp)
-    target_link_libraries(${t} PRIVATE OrderMatcher)
-    enable_assertions(${t})
-    add_test(NAME ${t} COMMAND ${t})
-    set_tests_properties(${t} PROPERTIES TIMEOUT 300 LABELS "project;recovery;concurrency")
-endforeach()
+add_executable(ReplicationShipTest ReplicationShipTest.cpp)
+target_link_libraries(ReplicationShipTest PRIVATE OrderMatcher)
+enable_assertions(ReplicationShipTest)
+add_test(NAME ReplicationShipTest COMMAND ReplicationShipTest)
+set_tests_properties(ReplicationShipTest PROPERTIES TIMEOUT 300 LABELS "project;recovery;concurrency")
+add_executable(ReplicationHandshakeTest ReplicationHandshakeTest.cpp)
+target_link_libraries(ReplicationHandshakeTest PRIVATE OrderMatcher)
+enable_assertions(ReplicationHandshakeTest)
+add_test(NAME ReplicationHandshakeTest COMMAND ReplicationHandshakeTest)
+set_tests_properties(ReplicationHandshakeTest PROPERTIES TIMEOUT 300 LABELS "project;recovery;concurrency")
+add_executable(StandbyRefusesLowerTermTest StandbyRefusesLowerTermTest.cpp)
+target_link_libraries(StandbyRefusesLowerTermTest PRIVATE OrderMatcher)
+enable_assertions(StandbyRefusesLowerTermTest)
+add_test(NAME StandbyRefusesLowerTermTest COMMAND StandbyRefusesLowerTermTest)
+set_tests_properties(StandbyRefusesLowerTermTest PROPERTIES TIMEOUT 300 LABELS "project;recovery;concurrency")
 
 # The node's durable term: never lower after a crash, and a damaged file stops
 # the boot.

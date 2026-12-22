@@ -164,6 +164,8 @@ struct Venue {
     explicit Venue(bool withStore,
                    Journal::SyncPolicy policy = Journal::SyncPolicy::Immediate,
                    size_t queueSlots = 0, EventListener* feed0 = nullptr) {
+        std::filesystem::remove(journal);   // a dead process's pid comes back
+        std::filesystem::remove(store);
         engine.addSymbol(0);
         engine.addSymbol(1);
         CHECK(engine.enableJournal(journal, policy), "journal");

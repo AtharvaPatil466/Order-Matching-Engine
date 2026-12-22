@@ -1053,8 +1053,8 @@ market orders until the close (AUCT-4, MATCH-12, TLA-3). `SessionScheduler` now 
 flip alone. Entering `Halted` does not cross. Pinned by `tests/AuctionOpenAtomicTest.cpp`.
 
 Every trading-state change and every explicit uncross is journaled (`TradingStateChange`,
-`Uncross`, added in journal format v2; the current format, v3, still reads v1 and v2 and marks an
-older file current before appending), and
+`Uncross`, added in journal format v2; v1 and v2 files are still read, and marked v3 before
+anything is appended; format v4 is Runbook §2), and
 replay applies them in journal order, so recovery re-runs each auction exactly. Through
 `MatchingEngine` they are applied and journaled by the book's owning worker, in order with that
 book's orders; a checkpoint writes each book's session state (Rule 7.7) before its orders. Before

@@ -105,6 +105,26 @@ Once replayed, synthetic and real orders cannot be told apart, and the journal
 stays epoch 0 through every checkpoint, so that node needs the flag on every
 boot from then on.
 
+### Upgrading across journal format v4
+
+Format v4 gives every record a term and a log index that keep their value
+across checkpoints and restarts. Its records are longer, so an older file is
+not changed in place:
+
+| Moment | The file | Going back to a build that writes v3 |
+|---|---|---|
+| Before the upgrade | v3 | |
+| First boot of the new build | Read, replayed and appended to as v3. Boot prints `[Engine] NOTE: this journal is in format v3` | Possible: the older build reads everything in it. Leave `<journal>.term` where it is |
+| First checkpoint: **every clean stop makes one**, and so does reaching 250,000 entries or 64 MiB, or `--journal-max-mb` | Rewritten whole as v4 | **Not possible.** The older build refuses the file (`was written in journal format v4`) and leaves it as it was |
+
+There is no converter from v4 back to v3. To keep a way back, stop the old build
+and copy its journal before the first boot of the new one; a node that then goes
+back to the copy **loses every order acknowledged since**. A rehearsal that must
+stay reversible has to end the new build with `kill -9`, not SIGTERM, before any
+checkpoint.
+
+The new build also creates `<journal>.term` (§7, "The term file").
+
 ### Upgrading across a change in the order rules
 
 Replay re-runs each journaled order through this build's book rules, not the
@@ -496,6 +516,22 @@ Checkpoints run:
 
 There is no other way to trigger one.
 
+### The term file
+
+`<journal>.term` is one line, `ob-term v1 term=1 crc=...`: the term this node
+writes its records under. A node on its own is at term 1 for good; the file is
+there for failover (`docs/HighAvailability.md` §5.3), where a node that forgot
+its term could write beside a newer primary. Boot creates it when there is none
+and the journal holds nothing above term 1. **Back it up and move it with the
+journal.** Boot refuses to start, and changes neither file, when:
+
+- the term file is damaged (`term file <path>: is damaged or is not a term
+  file`). Restore it from a copy. On a node that has only ever run alone,
+  removing it is safe: the next boot writes term 1.
+- the journal holds records of a higher term than the file says, or than no file
+  (`holds records of term N, but this node's term file ...`). The file was lost
+  or is another node's: restore the one that was beside this journal.
+
 ### Inspecting a journal
 
 `JournalReplayCLI` reads a journal without starting the engine. Point it at
@@ -509,8 +545,9 @@ JournalReplayCLI --journal /var/lib/orderengine/journal.inspect --dump-orders
 rm /var/lib/orderengine/journal.inspect
 ```
 
-`--stats` counts entries by type, `--tail N` prints the last N with symbol,
-order id, participant, side, price and quantity, and `--dump-orders` replays the
+`--stats` prints the format, the last log index and term, and counts entries by
+type; `--tail N` prints the last N with index, term (both 0 on a checkpoint's
+own records), symbol, order id, participant, side, price and quantity, and `--dump-orders` replays the
 copy in memory and prints the resulting book.
 
 ### What boot does with it
@@ -529,7 +566,8 @@ Boot runs `include/JournalBoot.h` and prints the result: `[Engine] Replayed X of
   last replayable record. That discards whatever was behind the damage, so
   reconcile the orders after it by hand.
 - **Unreadable journals** (another format version or record size, no valid
-  record at all, or a log that does not start at sequence 1) are refused the
+  record at all, a damaged v4 header, or a log whose sequence numbers or log
+  indexes have a gap or a repeat, or whose term falls) are refused the
   same way. Replay them with the build that wrote them or move them aside.
 - **Legacy epoch**: §2.
 - **Replayed nothing.** If the journal holds recoverable entries and replay

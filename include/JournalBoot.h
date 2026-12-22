@@ -152,7 +152,7 @@ inline int bootJournal(MatchingEngine& engine, int argc, char** argv,
         std::cout << "[Engine] NOTE: this journal is in format v3. It stays so until the next\n"
                      "         checkpoint, which every clean stop makes; that rewrites it as\n"
                      "         v" << JOURNAL_FORMAT_CURRENT
-                  << ", and a build that writes v3 can not read it again. To keep the\n"
+                  << ", and a build that writes v3 cannot read it again. To keep the\n"
                      "         way back, copy the file now (docs/Runbook.md, upgrades).\n";
     }
 

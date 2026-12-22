@@ -283,7 +283,7 @@ for your replay time.
 |---|---|---|
 | `GET /health` | none | `{"status":"ok"}` |
 | `GET /readyz` | none | 200 `{"status":"ready"}`, or 503 before the engine is ready |
-| `GET /metrics` | token | JSON: `submitted`, `processed`, `rateLimited`, `backpressureRejected`, `queueDropped`, `pendingOrders`, the order port's `gatewayReportsDropped`, `gatewaySnapshotsQueued`, `gatewayBooksAwaitingResync`, the report streams' counters (§8, "Report streams"), with `--itch-dest` the ITCH feed's counters (§8), and `e2eLatency` percentiles in ns |
+| `GET /metrics` | token | JSON: `submitted`, `processed`, `rateLimited`, `backpressureRejected`, `queueDropped`, `pendingOrders`, the order port's `gatewayReportsDropped`, `gatewayReportsWithheld`, `gatewayReportsUndelivered`, `gatewaySnapshotsQueued`, `gatewayBooksAwaitingResync`, the report streams' counters (§8, "Report streams"), with `--itch-dest` the ITCH feed's counters (§8), and `e2eLatency` percentiles in ns |
 | `GET /prometheus` | token | Text exposition of the metrics registry, then every counter `/metrics` lists by name (the order port's and the ITCH feed's), untyped, under the same name |
 | `GET /book?symbolId=N` | token | 10 levels per side and the last trade; 503 `journal_halted` while the journal is halted (§7) |
 | `GET /auction?symbolId=N` | token | Trading state and indicative auction price, paired and imbalance quantity; 503 while halted |
@@ -1092,7 +1092,10 @@ port is refused with "report store failed; restart required", as a halted
 journal refuses them. Free space, stop the engine and start it: the store
 reopens, a torn tail from a crash is cut (`report_store_torn_tail`) and
 numbering carries on from the last stored report. The reports withheld in
-between are lost; the book and the journal are not affected.
+between are lost, and counted by `gatewayReportsWithheld`; the book and the
+journal are not affected. The same counter rises when the journal refuses a
+write. `gatewayReportsUndelivered` counts reports whose participant had no
+session: with the store on they wait for its resume, without it they are lost.
 
 **What it does not hold.** A report the order port's queue dropped under load
 (`gatewayReportsDropped`) never reaches the store: its participant gets
@@ -1303,7 +1306,7 @@ reports on `/version`.
 |---|---|---|
 | Stream numbers | Every report, on every session | A participant's session or the drop copy sees any number but the last plus one (a gap or a duplicate), or a resume is refused |
 | Drop copy | Every 1024th report of a participant | The drop copy's digest of that participant's reports differs from the participant's own |
-| Loss counters | Each interval (`/metrics`, `/prometheus`) | `gatewayReportsDropped`, `gatewayReportStoreFailed`, `queueDropped`, `itchHalted`, `itchStoreFailed`, `journal_write_failures_total` or `gatewayBooksAwaitingResync` above 0. `rateLimited` and `backpressureRejected` are recorded, not judged: the client is told |
+| Loss counters | Each interval (`/metrics`, `/prometheus`) | `gatewayReportsDropped`, `gatewayReportsWithheld`, `gatewayReportStoreFailed`, `queueDropped`, `itchHalted`, `itchStoreFailed`, `journal_write_failures_total` or `gatewayBooksAwaitingResync` above 0. `rateLimited` and `backpressureRejected` are recorded, not judged: the client is told |
 | After a kill -9 | Once every client has caught up | An acked order with no report is not in the journal; the replayed journal holds an order its owner was told had ended; the store holds fewer reports than a client did; the reports differ from `/book` |
 | RSS | Each interval, per engine life, after `--warmup-min` | RSS less 4 bytes per stored report (the store's index, by design) grows faster than 64 MiB a day or a quarter of the life's first sample, whichever is larger. Judged only on a life that ran 10 min past its warm-up |
 | Open fds, threads | The same | fds more than 4 above the life's first sample, or the thread count moving by more than 2 |

@@ -1269,6 +1269,7 @@ void TcpGateway::takeOrdered() {
         }
         for (Report& s : spilled) take(l, s);
     }
+    if (takenWindow_) [[unlikely]] takenWindow_();
     releaseInJournalOrder();
 }
 

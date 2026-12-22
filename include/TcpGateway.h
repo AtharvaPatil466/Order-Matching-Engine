@@ -736,6 +736,9 @@ private:
     // Test seam, set only through TcpGatewayTestAccess before start(): runs on
     // the thread that syncs the report store, before each of its syncs.
     std::function<void()> storeSyncWindow_;
+    // Test seam, as above: runs on the event thread between taking what the
+    // workers handed over and releasing it in journal order.
+    std::function<void()> takenWindow_;
 
 public:
     void setIdleTimeout(std::chrono::seconds timeout) { idleTimeout_ = timeout; }

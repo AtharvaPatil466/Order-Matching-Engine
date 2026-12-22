@@ -19,6 +19,9 @@
 //               end, and number on from what they hold.
 //   checkpoint: a checkpoint waits for the reports of the records it drops; one
 //               whose store has failed is refused and the records stay.
+//   short/long: the same after a checkpoint of a few records, and of many.
+//   handover:   a report handed over after the event thread's take goes out
+//               before a later record's that it has taken.
 //   leg:        a refused duplicate of a resting order's id leaves the order's
 //               cumulative quantity alone.
 
@@ -27,6 +30,7 @@
 #include "ParticipantAuth.h"
 #include "ReportRebuild.h"
 #include "ReportStore.h"
+#include "StructuredLog.h"
 #include "TempPath.h"
 
 #include <atomic>
@@ -48,6 +52,9 @@ namespace OrderMatcher {
 struct TcpGatewayTestAccess {
     static void setStoreSyncWindow(TcpGateway& g, std::function<void()> fn) {
         g.storeSyncWindow_ = std::move(fn);
+    }
+    static void setTakenWindow(TcpGateway& g, std::function<void()> fn) {
+        g.takenWindow_ = std::move(fn);
     }
 };
 }  // namespace OrderMatcher
@@ -443,6 +450,45 @@ void aCheckpointWaitsForTheStore() {
     std::puts("aCheckpointWaitsForTheStore passed");
 }
 
+// A checkpoint of few records can hold more of its own (counters, positions,
+// orders), one of many (`rounds`) far fewer. What follows it must be placed
+// after the store's mark either way.
+void aCrashAfterACheckpoint(int rounds) {
+    const std::string journal = fresh("regen_short.wal"), store = fresh("regen_short.reports");
+    const std::string cut = fresh("regen_short.cut");
+    uint64_t atCheckpoint = 0;
+    {
+        Venue v(journal, store);
+        v.start();
+        if (rounds != 0) someTrading(v, 100, rounds);
+        Session maker(v.gateway.port(), "maker", "m"), taker(v.gateway.port(), "taker", "t");
+        CHECK(maker.request(order(kMaker, 1, Side::Sell, 99, 10)).r.type == kAck, "resting");
+        CHECK(taker.request(order(kTaker, 1, Side::Buy, 99, 4)).r.type == kAck, "take");
+        const uint64_t before = v.engine.getJournal()->lastIndex();
+        v.engine.checkpoint();
+        if (v.engine.getJournal()->lastIndex() < before) {
+            // Journal format v3: the index starts again at a checkpoint, and the
+            // boot marks the store at the journal's end. v4 keeps it.
+            std::puts("aCrashAfterACheckpoint SKIPPED: this journal's index does not outlive one");
+            return;
+        }
+        atCheckpoint = fs::file_size(store);
+        CHECK(taker.request(order(kTaker, 2, Side::Buy, 99, 3)).r.type == kAck, "take again");
+        CHECK(maker.request(order(kMaker, 2, Side::Buy, 90, 5, 1)).r.type == kAck, "another");
+    }
+    CHECK(snapshots(journal) >= 1, "the checkpoint was taken");
+    const Streams whole = streamsOf(store);
+    copyTo(store, cut, atCheckpoint);
+    const uint64_t missing = whole.size() - streamsOf(cut).size();
+    CHECK(missing >= 4, "reports after the checkpoint");
+    CHECK(rebuildInto(journal, cut) == missing, "each report after the checkpoint, once");
+    CHECK(streamsOf(cut) == whole, "other streams after a checkpoint");
+    CHECK(rebuildInto(journal, cut) == 0, "a second restart added reports");
+    CHECK(rebuildInto(journal, store) == 0, "a whole store got more reports");
+    for (const auto& f : {journal, store, cut}) fs::remove(f);
+    std::puts("aCrashAfterACheckpoint passed");
+}
+
 enum FailedChild : int { kOk = 0, kSetup = 10, kNotFailed, kDropped };
 
 int failedStoreChild(const std::string& journal, const std::string& store) {
@@ -483,6 +529,72 @@ void aFailedStoreRefusesTheCheckpoint() {
     std::puts("aFailedStoreRefusesTheCheckpoint passed");
 }
 
+// ── handover ───────────────────────────────────────────────────────────────
+
+// Holds the worker that accepts `watched`, once: its Accepted is handed over,
+// its trade is not matched yet.
+struct HoldAccepted : StructuredSink {
+    OrderId watched{0};
+    std::atomic<bool> armed{false};
+    Hold hold;
+    void log(const LogEvent& e) override {
+        if (!armed || e.name != events::kOrderAccepted) return;
+        for (const auto& [key, value] : e.fields)
+            if (key == "order_id" && value == std::to_string(watched) && armed.exchange(false))
+                hold.arrive();
+    }
+};
+
+// Symbol 0's worker is held inside its record, after its first report; symbol
+// 1's, a later record, is done. The event thread has taken all of that and is
+// held; the first worker hands over its trade and closes its step. The event
+// thread must still not release the later record: what it has not taken comes
+// first.
+void whatWasHandedOverAfterTheTakeStillComesFirst() {
+    const std::string journal = fresh("regen_hand.wal"), store = fresh("regen_hand.reports");
+    HoldAccepted sink;
+    sink.watched = gatewayOrderId(kTaker, 1);
+    setObSink(&sink);
+    {
+        Venue v(journal, store);
+        Hold taken;
+        std::atomic<bool> takenArmed{false};
+        TcpGatewayTestAccess::setTakenWindow(v.gateway, [&] {
+            if (takenArmed.exchange(false)) taken.arrive();
+        });
+        v.start();
+        const size_t first = v.engine.workerOf(0);
+        CHECK(first != v.engine.workerOf(1), "the two symbols share a worker");
+        Session maker(v.gateway.port(), "maker", "m"), taker(v.gateway.port(), "taker", "t");
+        CHECK(maker.resume(kMaker, 0).r.type == kAck, "resume");
+        CHECK(maker.request(order(kMaker, 1, Side::Sell, 100, 10)).r.type == kAck, "resting");
+        sink.armed = true;
+        CHECK(taker.c.sendOrderV2(order(kTaker, 1, Side::Buy, 100, 4), taker.nextRequestId++), "send");
+        sink.hold.awaitArrival();
+        // Answered while the other worker is held: its record is durable, and
+        // the event thread has taken its reports.
+        CHECK(maker.request(order(kMaker, 2, Side::Buy, 90, 5, 1)).r.type == kAck, "a later record");
+        takenArmed = true;
+        CHECK(maker.c.sendOrderV2(order(kMaker, 3, Side::Buy, 90, 5, 1), maker.nextRequestId++),
+              "send, for a pass");
+        taken.awaitArrival();
+        sink.hold.release();
+        while (v.engine.openRecord(first) != 0) std::this_thread::yield();
+        taken.release();
+        CHECK(maker.answer().r.type == kAck, "the third order");
+        CHECK(taker.answer().r.type == kAck, "the held order");
+        CHECK(maker.await([](const Frame& f) { return f.r.orderId == 3; }), "the last report");
+        std::vector<OrderId> ids;
+        for (const Frame& f : maker.reports) ids.push_back(f.r.orderId);
+        CHECK((ids == std::vector<OrderId>{1, 1, 2, 3}),
+              "a later record's report was numbered before one still being handed over");
+    }
+    setObSink(nullptr);
+    fs::remove(journal);
+    fs::remove(store);
+    std::puts("whatWasHandedOverAfterTheTakeStillComesFirst passed");
+}
+
 // ── leg ────────────────────────────────────────────────────────────────────
 
 void aRefusedDuplicateKeepsTheCumulative() {
@@ -515,7 +627,10 @@ int main(int argc, char** argv) {
     if (only.empty() || only == "everycut") everyCutOfTheStoreComesBack();
     if (only.empty() || only == "strangers") aStoreAndAJournalThatDoNotBelongTogether();
     if (only.empty() || only == "checkpoint") aCheckpointWaitsForTheStore();
+    if (only.empty() || only == "short") aCrashAfterACheckpoint(0);
+    if (only.empty() || only == "long") aCrashAfterACheckpoint(30);
     if (only.empty() || only == "failedstore") aFailedStoreRefusesTheCheckpoint();
+    if (only.empty() || only == "handover") whatWasHandedOverAfterTheTakeStillComesFirst();
     if (only.empty() || only == "leg") aRefusedDuplicateKeepsTheCumulative();
     std::puts("ReportRegenerationTest passed");
     return 0;

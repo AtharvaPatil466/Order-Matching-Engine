@@ -1445,6 +1445,12 @@ bool OrderBook::stpDecreaseBoth(Order* incoming, Order* resting) {
     releaseWorking(*incoming, dec);
     incoming->remainingQty -= dec;
     incoming->initialQty   -= dec;
+    // Its owner hears of it, as the resting order's does below: no fill or
+    // cancel may ever say so, and it rests at the new size.
+    if (incoming->remainingQty > 0)
+        notifyOrderUpdate(incoming->id,
+                          incoming->cumQty > 0 ? OrderStatus::PartiallyFilled : incoming->status,
+                          incoming->cumQty, incoming->remainingQty);
     if (dec == resting->remainingQty) return true;  // its cancel releases the rest
     releaseWorking(*resting, dec);
     const Quantity displayBefore = displayQuantity(*resting);

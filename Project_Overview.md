@@ -312,6 +312,16 @@ Each lane of this round chose a rule where the review did not settle one. They a
 8. `stop()` waits for the workers to run what the port read, syncs once and answers it (Error if that sync fails), then stores and sends its reports; `OrderEngine` stops the gateway before the engine. A request still unread in the kernel gets no answer, as before.
 9. The report store's sync runs on a thread of its own, one sync in flight: the event thread hands it what a pass released and goes on, and sends it once synced, in release order. A store that fails withholds everything, as before. A resume during a sync is answered at the stored end; the report being synced reaches that session live after it.
 
+**Lane soak**
+1. The soak harness (`tools/SoakHarness`, Runbook §12) is C++ linked against the engine library, so that after a kill -9 it reads a copy of the journal and the report store the way the engine does; it drives `OrderEngine` only through its flags, its order port and its admin port. `scripts/soak_test.sh short|long` runs it.
+2. The short mode is the ctest `SoakShort`, labelled `soak` and not `project`, so CI does not run it: it takes minutes of clock time and four fixed ports. No scheduled workflow was added. `SoakHarnessSelfTest` (label `project`) checks the judging rules.
+3. Its thresholds (Runbook §12) are set to catch a leak or a loss on a shared host, not to measure: RSS growth projected over a day, a few fds or threads, a fourfold drift of the median round trip, bytes per request outside two thirds to one and a half times the start. The p99 drift is a warning only.
+4. Rate-limit and backpressure refusals are recorded, not failures (the client is told); ITCH gaps on loopback UDP are not judged; reports to an absent session are not failures with the report store on (it replays them).
+5. Reports a kill -9 loses between their release and the store's sync (§10) are counted and reported, not failed. What fails is an acked order missing from the journal, an order the journal holds that its owner was told had ended, a stream gap or duplicate, a drop copy that differs, or a book that differs from the reports.
+6. `benchmarks/RealisticWorkload.h` is not reused: it pre-generates a fixed stream on one symbol with cancels only. The harness draws a similar mix online, with replaces, IOC, market, DAY and GTD orders, on several symbols.
+7. A run of a day or more schedules the close for 23:58 UTC and the next day's open inside the run, so the market is closed for the rest of that night; the long run is best started just after midnight UTC on a weekday.
+8. Not changed in the engine, documented in Runbook §12 instead: the order port closes a session that sends nothing for a minute and has no heartbeat message, so a listen-only drop copy is cut and must reconnect and resume; and a session hears live reports between its login and its resume's Ack that the replay then repeats. A heartbeat message, an idle exemption for drop copies, or holding a resuming session's live reports until the replay reaches them would each remove a client rule.
+
 ---
 
 ## 10. Known gaps

@@ -4,6 +4,8 @@
 // shares this machine's CPUs and disk, which a deployed standby does not, so
 // what it costs here is an upper bound on what attaching one costs a primary.
 // The books are not applied: that work is the standby's, on its own host.
+// With OB_BENCH_STANDBY_NO_DISK set it takes the records and writes nothing,
+// which leaves the shipper's own cost and takes away the shared disk's.
 
 #include "Journal.h"
 #include "ReplicationLink.h"
@@ -49,11 +51,15 @@ public:
 private:
     struct Sink : OrderMatcher::ReplicationSink {
         explicit Sink(const std::string& path) : journal((std::remove(path.c_str()), path)) {}
-        OrderMatcher::LogPosition last() override { return journal.lastPosition(); }
+        OrderMatcher::LogPosition last() override { return noDisk ? taken : journal.lastPosition(); }
         uint64_t term() override { return journal.term(); }
         bool append(std::span<const OrderMatcher::JournalEntry> e, std::string& err) override {
-            return journal.appendReplicated(e, err);
+            if (!noDisk) return journal.appendReplicated(e, err);
+            taken = {e.back().logIndex, e.back().term};
+            return true;
         }
+        const bool noDisk = std::getenv("OB_BENCH_STANDBY_NO_DISK") != nullptr;
+        OrderMatcher::LogPosition taken{};
         OrderMatcher::Journal journal;
     };
     static OrderMatcher::ReplicationShipperOptions options(std::function<void()> sync) {

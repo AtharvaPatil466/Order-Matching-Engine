@@ -111,17 +111,21 @@ void engineFlowWithCheckpoints() {
         ReplicationReceiver receiver(sink, node("b"), to(shipper.boundPort()));
         assert(receiver.start(err));
         until([&] { return shipper.status().connected; });
-        std::atomic<bool> done{false};
+        std::atomic<uint64_t> submitted{0};
         std::thread flow([&] {
             std::mt19937 rng(7);
-            for (uint64_t i = 1; i <= 20000; ++i)
+            for (uint64_t i = 1; i <= 20000; ++i) {
                 submit(engine, static_cast<SymbolId>(i % 3), i, static_cast<ParticipantId>(1 + i % 5),
                        i % 2 ? Side::Buy : Side::Sell, 10000 + static_cast<Price>(rng() % 20),
                        1 + rng() % 50);
-            done = true;
+                submitted = i;
+            }
         });
+        // At set points of the flow: one after another without a pause, they stop
+        // the flow they wait for, for minutes on a slow build.
         int checkpoints = 0;
-        while (!done || checkpoints < 3) {
+        for (const uint64_t at : {4000u, 9000u, 14000u}) {
+            until([&] { return submitted >= at; });
             engine.checkpoint();
             ++checkpoints;
         }

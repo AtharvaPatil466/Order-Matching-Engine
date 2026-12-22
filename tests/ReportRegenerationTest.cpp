@@ -556,9 +556,9 @@ void whatWasHandedOverAfterTheTakeStillComesFirst() {
     sink.watched = gatewayOrderId(kTaker, 1);
     setObSink(&sink);
     {
-        Venue v(journal, store);
-        Hold taken;
+        Hold taken;   // both outlive v, whose stop still takes reports
         std::atomic<bool> takenArmed{false};
+        Venue v(journal, store);
         TcpGatewayTestAccess::setTakenWindow(v.gateway, [&] {
             if (takenArmed.exchange(false)) taken.arrive();
         });

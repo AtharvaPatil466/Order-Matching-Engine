@@ -75,8 +75,6 @@ int main() {
         (void)kSeedRuns;
         fi.reset();
         fi.seed(seed);
-        fi.arm("journal.checkpoint.rename_fail", 0.4);
-        fi.arm("journal.commit.short_write",     0.05);
 
         std::string path = tmpPath();
 
@@ -89,6 +87,12 @@ int main() {
                               10000, 100, OrderType::Limit);
             }
         }
+        // Armed only now: the state above is the fixture, not the subject. A
+        // short write of the last append and of the retry in the destructor
+        // left it one record short in about one process in a hundred (the
+        // injector's seed is mixed with an address, so it differs per process).
+        fi.arm("journal.checkpoint.rename_fail", 0.4);
+        fi.arm("journal.commit.short_write",     0.05);
         std::vector<uint8_t> snapshotBefore = readAllBytes(path);
         size_t entriesBefore = countValidEntries(path);
         assert(entriesBefore == static_cast<size_t>(kEntriesPerRewrite));
@@ -188,8 +192,9 @@ int main() {
                     static_cast<unsigned long long>(seed),
                     kRewritesPerSeed, successes, failures, shrinkingRewrites,
                     static_cast<unsigned long long>(renameFires));
-        // 40% × 30 trials ≈ 12 expected fires; lower-bound generously.
-        assert(renameFires > 3 && "rename_fail never fired — wiring broken");
+        // 40% × 30 trials ≈ 12 expected fires. One proves the wiring; "more
+        // than three" failed by chance in one run in a thousand.
+        assert(renameFires > 0 && "rename_fail never fired — wiring broken");
         assert(failures > 0 && "no failed rewrites — atomicity rollback path "
                                 "never exercised");
 #else

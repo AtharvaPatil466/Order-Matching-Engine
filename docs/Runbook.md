@@ -1356,6 +1356,17 @@ Alert on the primary's gauges. A standby that is cut off cannot know how far
 behind it is. A disconnected standby reconnects by itself and catches up from
 its last record.
 
+### A standby that has stopped
+
+`[Standby] STOPPED after record N: ...` in its log, and the same text in
+`lastRefusal`: it takes nothing more and refuses to be promoted. You have **no
+standby** until it is made again.
+
+| Reason | Do |
+|---|---|
+| The books refuse a record, or the reports are not the stored ones | The two nodes differ. Keep its files, check that both run the same build (`GET /version`), and set it up again from a copy |
+| The journal or the report store cannot be written | Free the disk and restart it: it goes on from its last record |
+
 ### Failover
 
 **1. Kill the old primary, and make sure it stays dead.** Power off its host, or

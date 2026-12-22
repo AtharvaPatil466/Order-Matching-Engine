@@ -261,10 +261,10 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 
 | Where | Numbers | Source | Raw artifact |
 |---|---|---|---|
-| Project_Overview.md:106,312 | 1 MiB | CODE | `TcpGateway::kMaxWriteBufBytes` |
+| Project_Overview.md:106,315 | 1 MiB | CODE | `TcpGateway::kMaxWriteBufBytes` |
 | Project_Overview.md:129 | 4 bytes | CODE | `ReportStore` index: one `uint32_t` record number per report |
-| Project_Overview.md:344 | 16 bytes | CODE | `JournalEntry::term` and `logIndex`, two `uint64_t` |
-| Project_Overview.md:267 | 100 ms · 400k/s | PARAM | n/a: `SustainedLoadTest --max-backlog-ms` default and the offered rate |
+| Project_Overview.md:347 | 16 bytes | CODE | `JournalEntry::term` and `logIndex`, two `uint64_t` |
+| Project_Overview.md:270 | 100 ms · 400k/s | PARAM | n/a: `SustainedLoadTest --max-backlog-ms` default and the offered rate |
 | Project_Overview.md:159 | ~41 ns | ARM-M3 | none: a property of the M3 clock |
 | Project_Overview.md:174 | 95% · 86% | NOT-PERF | line and branch coverage of `OrderBook.cpp`, measured by the adversarial review on `main` (its §8) |
 | Project_Overview.md:139 | 143 ns · 596 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path A, median of five |
@@ -281,7 +281,7 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 | Project_Overview.md:154 | 119 ns · 152 ns · 28.9k orders/s | X86-71B332F-VM | `results/71b332f…/honest-pgo-*.txt` and `honest-native-*.txt` Path A, median of five; `honest-native-3.txt` Path C |
 | Project_Overview.md:155 | 100 ms · 400k/s · 107k/s | PARAM, X86-ADC7B5B-VM | `SustainedLoadTest --max-backlog-ms` default and the offered rate; the decayed rate is from the review copy `benchx86/bench-x86-adc7b5b…/sustained-400k.txt`, outside the repository |
 | Project_Overview.md:103 | 60 s · 60 s | CODE | `TcpGateway::idleTimeout_` |
-| Project_Overview.md:361 | 60 s | CODE | `TcpGateway::idleTimeout_` |
+| Project_Overview.md:364 | 60 s | CODE | `TcpGateway::idleTimeout_` |
 
 ### docs/CapacityPlanning.md
 

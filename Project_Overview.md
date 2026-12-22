@@ -193,6 +193,9 @@ What that leaves:
 - **Admin HTTP** (`--port`, default 8080): binds 127.0.0.1 unless `--admin-bind` <!-- claim:admin-loopback -->; every endpoint except `/health` and `/readyz` needs the bearer token <!-- claim:admin-auth -->; the port opens after replay. Endpoints: `/health`, `/readyz`, `/metrics`, `/prometheus`, `/book`, `/auction`, `/audit`, `/otr` (symbol 0 only), `/journal/head`, `/version`, and the test-only `/chaos/order` (off unless armed). `/fees`, `/risk` and `/cat` were deleted.
 - **SIGHUP** re-reads the config; only the rate limit takes effect.
 - **A warm standby** (phase 1 of `docs/HighAvailability.md`; Runbook §10). `--replicate-listen` makes a primary, `--standby-of` its standby, `--cluster-id` and `--node-id` name them; a set that is unsafe or half given refuses to boot. <!-- claim:repl-flags-refused --> The nodes compare one hash of what decides admission and matching, <!-- claim:repl-config-hash --> and a reload that would change it under an attached standby is refused. The link crosses hosts only through two mutual-TLS sidecars that take the other node's certificate from the cluster's CA and no other. <!-- claim:repl-sidecar-mtls --> `POST /promote`, `GET /replication` and six gauges are the operator's side. `scripts/standby_failover.sh` kills a primary under load, promotes its standby and checks what was lost, and runs in CI.
+  - A standby at record N holds the books, positions, kill switches, trade ids and report streams that its primary would hold if it stopped at N and restarted, across its own checkpoints and restarts; where it cannot, it stops taking records, says why and refuses promotion. <!-- claim:standby-equals-primary -->
+  - While it follows it opens no order port or feed, runs no worker, expiry timer, DAY sweep or session schedule, and journals nothing of its own but checkpoints; a promotion starts all of them. <!-- claim:standby-own-nothing -->
+  - A promotion makes the new term durable before anything uses it. Killed at any step, the node restarts as a standby or as a primary of the new term, never of the old one, and takes no more of the old primary's records. <!-- claim:standby-promotes-durably -->
 - **Docker.** The image loads `config/engine.conf.example` and journals to a volume; compose publishes TLS only: order entry on 9443 and, on the host's loopback, the admin port on 8443, both through its `tls-sidecar` service, which runs as uid 10001 in the engine's network namespace; the engine's own 9001 and 8080 stay on loopback there. CI's compose job (`scripts/compose_smoke.sh`) starts the shipped file, trades over TLS, finds 9001 and 8080 closed from the host and from another container, and rotates the certificate.
 - **Runbook.** `docs/Runbook.md`. A CI job, `runbook-smoke`, runs its bash blocks; it passed on the pull request at `88b8e32`.
 
@@ -375,6 +378,16 @@ Each lane of this round chose a rule where the review did not settle one. They a
 8. A primary that hears of a higher term says `DEPOSED` and sets a gauge; it does not stop itself. Phase 3 fences it.
 9. The sidecars check the other node's name as well as the CA, and take TLS 1.3 only. A new CA for the cluster is one more thing to keep; reusing the participants' would let any of them read the journal.
 10. The standby compose profile puts both nodes on one host: a rehearsal, not protection against losing the host.
+
+**Lane standby** (phase 1: following, and the promotion itself)
+1. A standby takes its own checkpoints at a primary's thresholds, between two batches, and none when it stops. The alternative, none until it is promoted, is simpler and lets its journal and its restart time grow without bound.
+2. A journal that has followed a primary is marked (`<journal>.standby`) and refuses to start without `--standby-of` until it is promoted. A lost flag is then an outage, not a second primary in the old term.
+3. A standby that differs from its primary stops, stays up to be looked at and cannot be promoted; it is made again from a copy. There is no override, so a primary lost in that time means restoring its journal.
+4. A report store that cannot be written stops the standby too. Following without it would keep the books and lose the streams.
+5. A promotion that fails after it let go of the link does not go back to following. Asked again, it goes on where it stopped, in the same term.
+6. A store copied after its journal may hold reports of records the standby never gets. A promoted node keeps their numbers and goes on after them, so no number is used twice and a client can hold a report of a lost order.
+7. A promoted node whose replication port cannot be opened is not promoted until it can. Trading without a standby instead is the alternative.
+8. An incoming order that self-trade prevention shrank and that rests now tells its owner its new size, as the resting order's owner was already told. It is one more message to a client in that case.
 
 ---
 

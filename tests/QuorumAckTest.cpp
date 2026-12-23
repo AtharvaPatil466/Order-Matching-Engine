@@ -166,7 +166,8 @@ void flow() {
     size_t checked = 0;
     for (const JournalEntry& e : reportflow::logOf(v.files.journal)) {
         if (e.entryType != JournalEntry::Type::AddOrder) continue;
-        const auto it = acked.find(e.orderId);
+        const OrderId id = e.orderId;   // a copy: the record is packed
+        const auto it = acked.find(id);
         CHECK(it != acked.end() && it->second >= e.logIndex, "an Ack was read with its record on no replica");
         ++checked;
     }

@@ -586,6 +586,19 @@ void aCommittedRecordIsNeverCut() {
     }
 }
 
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define OB_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define OB_SANITIZED 1
+#endif
+#endif
+#ifdef OB_SANITIZED
+constexpr uint32_t kSeeds = 15;   // ten minutes for all of them in a Debug build
+#else
+constexpr uint32_t kSeeds = 60;
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -595,7 +608,7 @@ int main(int argc, char** argv) {
     answersOfAnOldTermDoNotCount();
     aCommittedRecordIsNeverCut();
     Seen seen;
-    for (uint32_t seed = one ? one : 1; seed <= (one ? one : 60u); ++seed) Cluster(seed, seen).run(steps);
+    for (uint32_t seed = one ? one : 1; seed <= (one ? one : kSeeds); ++seed) Cluster(seed, seen).run(steps);
     std::printf("elections %llu, commits %llu, cuts %llu, deposed %llu, crashes %llu (%llu lost records), "
                 "checkpoints %llu, dropped %llu\n",
                 (unsigned long long)seen.elections, (unsigned long long)seen.commits,
@@ -603,8 +616,9 @@ int main(int argc, char** argv) {
                 (unsigned long long)seen.crashes, (unsigned long long)seen.lost,
                 (unsigned long long)seen.checkpoints, (unsigned long long)seen.dropped);
     if (!one) {   // what the properties are about happened
-        assert(seen.elections > 50 && seen.commits > 500 && seen.cuts > 20 && seen.deposed > 20);
-        assert(seen.late > 0 && seen.lost > 10 && seen.checkpoints > 20 && seen.dropped > 1000);
+        assert(seen.elections > 5 * kSeeds && seen.commits > 10 * kSeeds && seen.cuts > kSeeds &&
+               seen.deposed > 2 * kSeeds && seen.late > 0 && seen.lost > kSeeds &&
+               seen.checkpoints > 2 * kSeeds && seen.dropped > 30 * kSeeds);
     }
     std::puts("QuorumModelTest passed");
     return 0;

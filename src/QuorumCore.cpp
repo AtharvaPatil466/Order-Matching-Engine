@@ -103,6 +103,7 @@ bool QuorumCore::moveTo(uint64_t term, const std::string& vote, std::string& err
         role_.store(Role::Follower, std::memory_order_release);
     }
     term_.store(term, std::memory_order_release);
+    unvoted_ = vote.empty();
     matched_ = 0;
     votes_.clear();
     return true;
@@ -242,8 +243,9 @@ bool QuorumCore::vote(const std::string& candidate, uint64_t term, LogPosition l
         return answer(false);
     }
     // At most one vote a term. A vote not known to be this candidate's may be
-    // another's, or this node may be the term's own primary.
-    if (term == this->term() && terms_.votedFor() != candidate) {
+    // another's, or this node may be the term's own primary. Only the process
+    // that learned of the term, and gave no vote since, knows that there is none.
+    if (term == this->term() && terms_.votedFor() != candidate && !unvoted_) {
         why = "this node's vote in term " + num(term) +
               (terms_.votedFor().empty() ? " is not known" : " went to " + terms_.votedFor());
         return answer(false);
@@ -257,7 +259,12 @@ bool QuorumCore::vote(const std::string& candidate, uint64_t term, LogPosition l
               ": what it lacks may be committed";
         return answer(false);
     }
-    if (term > this->term() && !moveTo(term, candidate, why)) return answer(false);
+    if (term > this->term()) {
+        if (!moveTo(term, candidate, why)) return answer(false);
+    } else if (unvoted_) {
+        if (!terms_.recordVote(candidate, why)) return answer(false);
+        unvoted_ = false;
+    }
     return answer(true);
 }
 

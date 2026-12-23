@@ -98,6 +98,17 @@ public:
         return true;
     }
 
+    // The vote in the term held, which has none on record. The caller must know
+    // that none was given: a file without a vote does not say so.
+    bool recordVote(const std::string& vote, std::string& error) {
+        if (term_ == 0 || vote.empty() || !votedFor_.empty())
+            return fail(error, "takes one vote in the term it holds", 0);
+        if (const char* what = replaceFileDurably(path_, line(term_, vote)))
+            return fail(error, what, errno);
+        votedFor_ = vote;
+        return true;
+    }
+
     const std::string& path() const { return path_; }
 
 private:

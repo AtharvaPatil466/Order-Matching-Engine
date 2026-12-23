@@ -73,6 +73,28 @@ void killedAt(Kill where, bool voteIsThere) {
     removeJournal(path);
 }
 
+// A candidate's term may reach a voter before its request does, in a refusal or
+// a handshake. That is not a vote, and must not cost the candidate one; but only
+// the process that heard of the term knows that it gave none.
+void aTermHeardIsNotAVote() {
+    const std::string path = freshPath("vote_heard");
+    {
+        Voter v(path);
+        assert(v.core.hear(5, v.err) && v.core.term() == 5);
+        assert(v.core.vote("b", 5, {}, v.err));
+        TermStore disk(path + ".term");
+        assert(disk.load(v.err) && disk.term() == 5 && disk.votedFor() == "b");
+        assert(!v.core.vote("c", 5, {}, v.err) && v.core.vote("b", 5, {}, v.err));
+        assert(v.core.hear(6, v.err));
+    }
+    {
+        Voter v(path);
+        assert(!v.core.vote("c", 6, {}, v.err) && v.err.find("not known") != std::string::npos);
+        assert(v.core.vote("c", 7, {}, v.err));
+    }
+    removeJournal(path);
+}
+
 void answeredOverASocket() {
     Trio t("vote");
     t.alone(0, Link::State::Cut);
@@ -104,6 +126,8 @@ int main() {
     killedAt(Kill::AfterRename, true);
     killedAt(Kill::BeforeAnswer, true);
     std::puts("killed at each step of a vote: ok");
+    aTermHeardIsNotAVote();
+    std::puts("a term heard is not a vote: ok");
     answeredOverASocket();
     std::puts("VoteDurabilityTest passed");
     return 0;

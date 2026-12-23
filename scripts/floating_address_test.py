@@ -35,6 +35,9 @@ ACK = 1   # GatewayResponse::Type
 
 # A supervisor: an old primary that stepped down (exit 75) comes back a replica.
 RUN = """
+# A container that is started again keeps /run, which a host that boots does not:
+# the dead keepalived's pid may be another process's by now.
+rm -f /run/*.pid
 [ -z "$KEEPALIVED" ] || {{ sleep 1; keepalived --dont-fork --log-console >/tmp/keepalived.log 2>&1 & }}
 while :; do
     /app/OrderEngine {flags} && exit 0 || rc=$?
@@ -199,7 +202,10 @@ def main(engine_image):
         until("the frozen primary follows", lambda: (v := view("node-b")) and v["role"] == "replica" and v["connected"])
         trades_on("node-a", "4. a frozen primary's host woke up and gave way (counted from there)", next_id)
     except BaseException:
+        print(f"── the address is on {holders()}, and the client finds it at:\n" +
+              docker("exec", NAME + "-client", "ip", "neigh", check=False), file=sys.stderr)
         for node in ENGINES:
+            print(node + ": " + docker("exec", f"{NAME}-{node}", "ip", "link", "show", "eth0", check=False), file=sys.stderr)
             print(f"── {node}\n" + docker("logs", "--tail", "15", f"{NAME}-{node}", check=False), file=sys.stderr)
             print(docker("exec", f"{NAME}-{node}", "tail", "-25", "/tmp/keepalived.log", check=False), file=sys.stderr)
         raise

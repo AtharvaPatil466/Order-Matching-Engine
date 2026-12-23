@@ -908,7 +908,12 @@ void MatchingEngine::workerLoop(size_t threadIndex) {
         // D3: about to park, so nothing more joins the journal's batch until
         // the next order arrives — which on a quiet book may be never. Commit
         // it now rather than leave acked orders in memory for kill -9.
-        if (journal_) commitJournal();
+        // Not all of it, and the journal has not halted: a cut-short write (a
+        // fault point) is tried again, and asleep nobody would.
+        if (journal_ && !commitJournal()) {
+            idleSpins = 128;
+            continue;
+        }
 
         queueWakeups_[threadIndex].wait(observedWake, std::memory_order_relaxed);
         observedWake = queueWakeups_[threadIndex].load(std::memory_order_relaxed);
@@ -1146,8 +1151,13 @@ void MatchingEngine::syncDurableIndex() {
     std::lock_guard<std::mutex> lock(journalMutex_);
     if (!journal_) return;
     journal_->flush();
-    // The journal's own word: a record written whose sync has not happened (the
-    // journal.commit.fsync_fail fault) is not pending, and not durable either.
+    noteDurableLocked();
+}
+
+// After any commit, the idle ones too: an answer waits for this number. It is the
+// journal's own word: a record written whose sync has not happened (the
+// journal.commit.fsync_fail fault) is not pending, and not durable either.
+void MatchingEngine::noteDurableLocked() {
     if (!journal_->halted())
         durableIndex_.store(journal_->durableIndex(), std::memory_order_release);
 }
@@ -3012,9 +3022,12 @@ void MatchingEngine::expireOrders(uint64_t currentTime) {
     }
 }
 
-void MatchingEngine::commitJournal() {
+bool MatchingEngine::commitJournal() {
     std::lock_guard<std::mutex> lock(journalMutex_);
-    if (journal_) journal_->commitPending();
+    if (!journal_) return true;
+    journal_->commitPending();
+    noteDurableLocked();
+    return journal_->pendingEntries() == 0 || journal_->halted();
 }
 
 bool MatchingEngine::syncJournalForReports() {
@@ -3027,7 +3040,9 @@ bool MatchingEngine::syncJournalForReports() {
 
 void MatchingEngine::commitJournalIfDue() {
     std::lock_guard<std::mutex> lock(journalMutex_);
-    if (journal_) journal_->commitIfDue();
+    if (!journal_) return;
+    journal_->commitIfDue();
+    noteDurableLocked();
 }
 
 bool MatchingEngine::enableJournal(const std::string& path, Journal::SyncPolicy policy) {
@@ -3329,8 +3344,7 @@ bool MatchingEngine::appendReplicated(std::span<const JournalEntry> entries, std
         return false;
     }
     const bool taken = journal_->appendReplicated(entries, err);
-    if (!journal_->halted())
-        durableIndex_.store(journal_->durableIndex(), std::memory_order_release);
+    noteDurableLocked();
     return taken;
 }
 

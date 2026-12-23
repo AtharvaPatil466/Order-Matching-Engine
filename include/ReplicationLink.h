@@ -48,6 +48,26 @@ struct ReplicationSink {
     // Journal::lastDigest(): the content of the record at last(), so that two
     // journals written apart in one term are told apart. 0: not known, not checked.
     virtual uint32_t lastDigest() { return 0; }
+
+    // With a quorum only (ReplicationQuorum.h). There append() writes and syncs
+    // and applies nothing: a record may still be cut until it is committed.
+    // Never two calls at once, on whichever thread.
+    //
+    // Drop every record after `index`, durably (Journal::truncateTo). Never one
+    // that commit() has covered.
+    virtual bool truncateTo(uint64_t, std::string& err) { return notHere(err); }
+    // Every record through `index`, which is durable here, is committed: apply.
+    // It only rises. False, `err` saying why, when this node cannot go on.
+    virtual bool commit(uint64_t, std::string& err) { return notHere(err); }
+    // This node was elected: put the term on the journal (Journal::setTerm) and
+    // make a TermStart record durable. No call follows a true return.
+    virtual bool beginTerm(uint64_t, std::string& err) { return notHere(err); }
+
+private:
+    static bool notHere(std::string& err) {
+        err = "this node keeps no journal for a quorum";
+        return false;
+    }
 };
 
 struct ReplicationStatus {

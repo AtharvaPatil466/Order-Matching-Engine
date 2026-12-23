@@ -14,7 +14,7 @@
 namespace OrderMatcher {
 
 Standby::Standby(MatchingEngine& engine, ReportRebuild* reports)
-    : engine_(engine), reports_(reports), commit_(engine.commitPoint()),
+    : engine_(engine), reports_(reports), commitPoint_(engine.commitPoint()),
       tail_(engine.getJournal()->path()), terms_(engine.getJournal()->path() + ".term") {}
 
 Standby::~Standby() {   // not close(): the link is gone before its sink is
@@ -23,6 +23,10 @@ Standby::~Standby() {   // not close(): the link is gone before its sink is
 
 bool Standby::start(Owner owner, std::string& err) {
     owner_ = std::move(owner);
+    if (commitPoint_ && !owner_.vote) {
+        err = "a replica of a quorum needs its vote";
+        return false;
+    }
     if (!terms_.load(err)) return false;
     if (reports_ && reports_->mismatch()) {
         err = std::string("the report store is not the primary's: ") + reports_->mismatch() +
@@ -30,7 +34,7 @@ bool Standby::start(Owner owner, std::string& err) {
         return false;
     }
     uint64_t last = engine_.getJournal()->lastIndex();
-    if (commit_) {   // the boot applied the checkpoint alone (replayJournal)
+    if (commitPoint_) {   // the boot applied the checkpoint alone (replayJournal)
         uint32_t digest = 0;
         std::string why;
         // An empty journal says so and covers nothing.
@@ -58,18 +62,23 @@ bool Standby::start(Owner owner, std::string& err) {
 LogPosition Standby::last() { return engine_.getJournal()->lastPosition(); }
 uint32_t Standby::lastDigest() { return engine_.getJournal()->lastDigest(); }
 
-bool Standby::append(std::span<const JournalEntry> entries, std::string& err) {
+bool Standby::following(std::string& err) const {
     if (leaving_.load(std::memory_order_acquire)) {
         err = "this node has stopped following";
         return false;
     }
-    if (err = fault(); !err.empty()) return false;
+    err = fault();
+    return err.empty();
+}
+
+bool Standby::append(std::span<const JournalEntry> entries, std::string& err) {
+    if (!following(err)) return false;
 
     const bool taken = engine_.appendReplicated(entries, err);
     if (engine_.getJournal()->halted()) return stop("the journal cannot be written: " + err, err);
     // What is durable is applied, also when the disk took only a part: the
     // primary sends the rest from last(), never this again.
-    if (commit_) return taken;   // applyCommitted() applies them
+    if (commitPoint_) return taken;   // commit() applies them
     const uint64_t durable = last().index;
     for (const JournalEntry& e : entries) {
         if (e.logIndex <= applied_.load(std::memory_order_relaxed) || e.logIndex > durable) continue;
@@ -111,14 +120,10 @@ bool Standby::applyThrough(uint64_t index, std::string& err) {
     return true;
 }
 
-bool Standby::applyCommitted(std::string& err) {
-    if (leaving_.load(std::memory_order_acquire)) {
-        err = "this node has stopped following";
-        return false;
-    }
-    if (err = fault(); !err.empty()) return false;
+bool Standby::commit(uint64_t index, std::string& err) {
+    if (!following(err)) return false;
     const uint64_t durable = last().index;
-    const uint64_t through = std::min(commit_->committed(), durable);
+    const uint64_t through = std::min({index, commitPoint_->committed(), durable});
     if (through <= applied()) return true;
     if (!applyThrough(through, err)) return false;
     std::string why;
@@ -134,9 +139,25 @@ bool Standby::applyCommitted(std::string& err) {
     return true;
 }
 
-bool Standby::raiseTerm(uint64_t term) {
-    if (term < term_.load(std::memory_order_acquire) || !engine_.getJournal()->setTerm(term))
+bool Standby::truncateTo(uint64_t index, std::string& err) {
+    if (!following(err)) return false;
+    // A committed record is on a quorum, and every later primary has it (5.3).
+    // One that would cut it, or what these books hold, is not to be followed.
+    if (index < applied() || index < std::min(commitPoint_->committed(), last().index))
+        return stop("a cut after record " + std::to_string(index) +
+                    " would drop a committed one (applied through " + std::to_string(applied()) +
+                    ", committed through " + std::to_string(commitPoint_->committed()) + ")", err);
+    if (engine_.truncateReplicated(index, err)) return true;
+    if (engine_.getJournal()->halted()) return stop("the journal cannot be cut: " + err, err);
+    return false;
+}
+
+bool Standby::beginTerm(uint64_t term, std::string& err) {
+    if (!following(err)) return false;
+    if (!engine_.beginTerm(term, err)) {
+        if (engine_.getJournal()->halted()) return stop("the journal cannot be written: " + err, err);
         return false;
+    }
     term_.store(term, std::memory_order_release);
     return true;
 }
@@ -163,7 +184,7 @@ std::string Standby::fault() const {
 ReplicationStatus Standby::status() const {
     ReplicationStatus s = owner_.linkStatus ? owner_.linkStatus() : ReplicationStatus{};
     s.role = promoted() ? ReplicationStatus::Role::Primary : ReplicationStatus::Role::Standby;
-    s.term = term_.load(std::memory_order_acquire);
+    if (!commitPoint_) s.term = term_.load(std::memory_order_acquire);   // else QuorumNode's
     if (std::string why = fault(); !why.empty()) s.lastRefusal = std::move(why);
     return s;
 }
@@ -193,39 +214,29 @@ bool Standby::promote(uint64_t& newTerm, std::string& err) {
 bool Standby::advanceByVote(std::string& err) {
     if (step_ == Step::Follow) {
         if (err = fault(); !err.empty()) return false;
-        uint64_t won = 0;
-        if (!owner_.vote(won, err)) return false;   // still a replica, and following
-        newTerm_ = won;
+        if (!owner_.vote(newTerm_, err)) return false;   // still a replica, and following
         leaving_.store(true, std::memory_order_release);
-        if (owner_.stopLink) owner_.stopLink();     // no append or apply is running after it
         reached(Step::TermDurable, "term_durable");
     }
     if (err = fault(); !err.empty()) return false;
-    if (!raiseTerm(newTerm_)) {
-        err = "the journal holds a record of a term above " + std::to_string(newTerm_);
-        return false;
-    }
-    // It is the primary now: it keeps its whole journal and cuts nothing (5.4).
-    if (!applyThrough(last().index, err) || !owner_.lead(newTerm_, err) ||
-        !applyThrough(last().index, err))
-        return false;
-    const uint64_t first = last().index;
-    if (!engine_.awaitCommitted(first)) {
-        err = commit_->deposed()
+    const uint64_t end = last().index;   // the term's first record
+    if (!engine_.awaitCommitted(end)) {
+        err = commitPoint_->deposed()
                   ? "a newer primary was elected meanwhile"
                   : "elected in term " + std::to_string(newTerm_) + ", but no quorum has record " +
-                        std::to_string(first) + " yet (committed: " +
-                        std::to_string(commit_->committed()) + "); ask again";
+                        std::to_string(end) + " yet (committed: " +
+                        std::to_string(commitPoint_->committed()) + "); ask again";
         return false;
     }
-    engine_.setAppliedThrough(std::nullopt);
+    if (!applyThrough(end, err)) return false;
+    engine_.setAppliedThrough(std::nullopt);   // from here every record is applied as it is written
     reached(Step::MarkGone, "term_committed");
     return true;
 }
 
 bool Standby::advance(std::string& err) {
     Journal& journal = *engine_.getJournal();
-    if (commit_ && step_ < Step::MarkGone && !advanceByVote(err)) return false;
+    if (commitPoint_ && step_ < Step::MarkGone && !advanceByVote(err)) return false;
     if (step_ == Step::Follow) {
         if (err = fault(); !err.empty()) return false;   // and keeps what it shows
         leaving_.store(true, std::memory_order_release);

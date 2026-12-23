@@ -44,20 +44,23 @@ struct StandbyNode {
     ReportRebuild rebuild{*store, true};
     std::unique_ptr<Standby> standby;
     bool linkStopped{false};
+    std::function<bool(uint64_t&, std::string&)> vote;   // set before promote()
     int rc{0};
     std::string err;
 
     // Boots; ok() says whether it follows.
     StandbyNode(const std::string& journal, const std::string& storePath,
                 std::function<bool(std::string&)> open = nullptr,
-                size_t checkpointAt = 250000) {
+                size_t checkpointAt = 250000, CommitPoint* commit = nullptr) {
         configureNode(engine);
+        if (commit) engine.setCommitPoint(commit);
         engine.setCheckpointThresholds(checkpointAt, size_t{1} << 40);
         if (!store->open(storePath, err)) return;
         engine.setReplayListener(&rebuild);
         if ((rc = boot(engine, journal, true)) != 0) return;
         standby = std::make_unique<Standby>(engine, &rebuild);
-        if (!standby->start({[this] { linkStopped = true; }, nullptr, std::move(open)}, err))
+        if (!standby->start({[this] { linkStopped = true; }, nullptr, std::move(open),
+                             [this](uint64_t& t, std::string& e) { return vote(t, e); }}, err))
             standby.reset();
     }
     bool ok() const { return standby != nullptr; }
@@ -209,6 +212,8 @@ struct CutPrimary {
     ReportStore store;
     CutPrimary(const std::string& journal, uint64_t through) : f("cut") {
         std::filesystem::copy_file(journal, f.journal);
+        if (std::filesystem::exists(journal + ".term"))
+            std::filesystem::copy_file(journal + ".term", f.journal + ".term");
         std::filesystem::resize_file(f.journal, sizeof(JournalFileHeader) + through * sizeof(JournalEntry));
         configureNode(engine);
         std::string err;

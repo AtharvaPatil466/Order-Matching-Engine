@@ -3333,6 +3333,37 @@ bool MatchingEngine::appendReplicated(std::span<const JournalEntry> entries, std
     return taken;
 }
 
+bool MatchingEngine::truncateReplicated(uint64_t index, std::string& err) {
+    std::lock_guard<std::mutex> lock(journalMutex_);
+    if (async_ || !journal_) {
+        err = "this engine cuts no records";
+        return false;
+    }
+    const bool cut = journal_->truncateTo(index, err);
+    durableIndex_.store(journal_->durableIndex(), std::memory_order_release);
+    return cut;
+}
+
+bool MatchingEngine::beginTerm(uint64_t term, std::string& err) {
+    std::lock_guard<std::mutex> lock(journalMutex_);
+    if (async_ || !journal_) {
+        err = "this engine is no replica's";
+        return false;
+    }
+    if (!journal_->setTerm(term)) {
+        err = "the journal holds a record of a term above " + std::to_string(term);
+        return false;
+    }
+    journal_->logTermStart();
+    journal_->flush();
+    if (journal_->halted() || journal_->durableIndex() < journal_->lastIndex()) {
+        err = "the first record of term " + std::to_string(term) + " could not be made durable";
+        return false;
+    }
+    durableIndex_.store(journal_->durableIndex(), std::memory_order_release);
+    return true;
+}
+
 void MatchingEngine::beginReplay(OrderBook& book) {
     replayed_.emplace_back(&book, book.eventListener());
     book.setEventListener(replayListener_);

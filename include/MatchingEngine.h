@@ -492,6 +492,10 @@ public:
     // Journal::appendReplicated under the append lock, moving durableIndex().
     // Not while the workers run: they append records of their own.
     bool appendReplicated(std::span<const JournalEntry> entries, std::string& err);
+    // The same for Journal::truncateTo, and for the first record of a primary a
+    // quorum elected: `term` on the journal, then a durable TermStart record.
+    bool truncateReplicated(uint64_t index, std::string& err);
+    bool beginTerm(uint64_t term, std::string& err);
     // Checkpoint now if the journal is past the thresholds below. For the
     // thread that applies records; the workers' appends ask by themselves.
     void checkpointIfDue() { maybeTriggerAutoCheckpoint(); }

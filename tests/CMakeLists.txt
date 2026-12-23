@@ -1165,6 +1165,12 @@ enable_assertions(QuorumCommitTest)
 add_test(NAME QuorumCommitTest COMMAND QuorumCommitTest)
 set_tests_properties(QuorumCommitTest PROPERTIES TIMEOUT 300 LABELS "project;recovery")
 
+add_executable(QuorumCopyTest QuorumCopyTest.cpp)
+target_link_libraries(QuorumCopyTest PRIVATE OrderMatcher)
+enable_assertions(QuorumCopyTest)
+add_test(NAME QuorumCopyTest COMMAND QuorumCopyTest)
+set_tests_properties(QuorumCopyTest PROPERTIES TIMEOUT 60 LABELS "project;recovery")
+
 add_executable(RejoinAfterCheckpointTest RejoinAfterCheckpointTest.cpp)
 target_link_libraries(RejoinAfterCheckpointTest PRIVATE OrderMatcher)
 enable_assertions(RejoinAfterCheckpointTest)

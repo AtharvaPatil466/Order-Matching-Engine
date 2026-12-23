@@ -91,6 +91,9 @@ void aReplicaBehindACheckpointGetsTheFiles() {
     t[0].write(600, 1);
     until([&] { return t[0].committed() == end + 1; });   // b has it
     assert(t[2].journal->lastIndex() == before);
+    uint64_t term = 0;
+    std::string err;
+    assert(!t[2].quorum->requestPromotion(term, err) && err.find("has to restart") != std::string::npos);
 
     t.halt(2);
     assert(coveredBy(t[2].path) == covered);
@@ -142,18 +145,22 @@ void aCopyThatBreaksLeavesTheFilesAlone() {
     t[0].write(1, 5);
     t.settle(0);
     t.halt(2);
-    put(t[0].path + ".store", std::string(64u << 20, 'x'));
+    put(t[0].path + ".store", std::string(4u << 20, 'x'));
     t[0].write(100, 50);
     checkpoint(t, 0);
     const std::string mine = get(t[2].path);
+    for (const int64_t bytes : {10'000, 1'000'000, 3'000'000}) {   // in the journal, in the store
+        t.link(2, 0).cutAfter(bytes);
+        bootCopying(t, 2);
+        until([&] { return t.link(2, 0).isCut(); });
+        t.halt(2);
+        assert(restarts[2] == 0 && get(t[2].path) == mine && get(t[2].path + ".store") == "reports of c");
+        assert(get(t[2].path + ".copy") == "(none)" && get(t[2].path + ".store.copy") == "(none)");
+        t.link(2, 0).set(Link::State::Up);
+    }
     bootCopying(t, 2);
-    until([&] { return get(t[2].path + ".store.copy").size() > 1000; });
-    t.set(0, 2, Link::State::Cut);
-    until([&] { return !t[2].quorum->status().connected; });
-    assert(restarts[2] == 0 && get(t[2].path) == mine && get(t[2].path + ".store") == "reports of c");
-    t.set(0, 2, Link::State::Up);
     until([] { return restarts[2] == 1; });
-    assert(get(t[2].path + ".store").size() == (64u << 20));
+    assert(get(t[2].path + ".store").size() == (4u << 20));
     cleanUp(t);
     std::puts("aCopyThatBreaksLeavesTheFilesAlone passed");
 }
@@ -265,9 +272,83 @@ void anEmptyDiskGetsTheFilesToo() {
     std::puts("anEmptyDiskGetsTheFilesToo passed");
 }
 
+// The rules without a network: what a node says at each step of its way back.
+struct Alone {
+    std::string path;
+    std::unique_ptr<Journal> journal;
+    std::unique_ptr<QuorumSink> sink;
+    std::unique_ptr<QuorumCore> core;
+    std::string err;
+    explicit Alone(const char* name) : path(freshPath(name)) {
+        ::unlink((path + ".blank").c_str());
+        assert(markIfBlank(path, err));
+        journal = std::make_unique<Journal>(path);
+        sink = std::make_unique<QuorumSink>(*journal);
+        core = std::make_unique<QuorumCore>(*journal, *sink, "c", std::vector<std::string>{"a", "b"}, false,
+                                            [](const std::string&) {});
+        assert(core->start(err) && core->blank());
+    }
+    ~Alone() {
+        core.reset();
+        journal.reset();
+        removeJournal(path);
+        ::unlink((path + ".blank").c_str());
+    }
+    bool votes(uint64_t term, LogPosition last) {
+        std::string why;
+        return core->vote("b", term, last, why);
+    }
+};
+
+void votesOnlyWithWhatThePrimaryHad() {
+    Alone from("rejoin_a");   // only its journal is used
+    for (uint64_t i = 1; i <= 10; ++i) addOrder(*from.journal, i);
+    from.journal->flush();
+    const std::vector<JournalEntry> log = logOf(from.path);
+
+    Alone c("rejoin_c");
+    assert(c.core->told("a", 1, {10, 1}, false, c.err) && !c.core->heardAll());
+    assert(c.core->told("b", 1, {3, 1}, false, c.err) && c.core->heardAll() && c.core->blank());
+    repl::AppendReply reply;
+    const auto take = [&](size_t first, size_t last, uint64_t durable) {
+        repl::Append m;
+        m.term = 1;
+        m.previous = {first - 1, first > 1 ? 1u : 0u};
+        m.durableIndex = durable;
+        m.records.assign(log.begin() + static_cast<long>(first - 1), log.begin() + static_cast<long>(last));
+        return c.core->take("a", m, reply, c.err) == QuorumCore::Took::Answered;
+    };
+    assert(take(1, 4, 9) && reply.at.index == 4);
+    assert(c.core->blank() && !c.votes(2, {99, 1}));
+    assert(take(5, 8, 10) && c.core->blank() && !c.votes(2, {99, 1}));
+    // Nine is what the primary had when they met; that it has ten by now is new.
+    assert(take(9, 9, 10) && !c.core->blank() && ::access((c.path + ".blank").c_str(), F_OK) != 0);
+    assert(!c.votes(2, {8, 1}) && c.votes(3, {9, 1}));
+    std::puts("votesOnlyWithWhatThePrimaryHad passed");
+}
+
+// Between the copy and the restart nothing it says could be kept.
+void saysNothingOnceItLeavesForTheCopy() {
+    Alone c("rejoin_leave");
+    assert(c.core->told("a", 1, {0, 0}, false, c.err) && c.core->told("b", 1, {0, 0}, false, c.err));
+    const repl::CopyBegin b{1, {40, 1}, {70, 1}, 9000, 10};
+    assert(!c.core->blank() && c.core->mayCopy("a", b, c.err));
+    c.core->leaveForCopy("a", b);
+    repl::AppendReply reply;
+    repl::Append m;
+    m.term = 1;
+    uint64_t term = 0;
+    LogPosition last;
+    assert(!c.votes(5, {99, 1}) && c.core->take("a", m, reply, c.err) != QuorumCore::Took::Answered);
+    assert(!c.core->campaign(term, last, c.err) && !c.core->mayCopy("a", b, c.err));
+    std::puts("saysNothingOnceItLeavesForTheCopy passed");
+}
+
 }  // namespace
 
 int main() {
+    votesOnlyWithWhatThePrimaryHad();
+    saysNothingOnceItLeavesForTheCopy();
     aReplicaBehindACheckpointGetsTheFiles();
     aSuffixNobodyHasGoesWithTheCopy();
     aCopyThatBreaksLeavesTheFilesAlone();

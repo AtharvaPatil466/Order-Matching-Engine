@@ -1,6 +1,6 @@
 # High availability with a replicated journal: design
 
-**Status.** Phases 0, 1 and 2 are built (§11): a pair with one asynchronous standby, or a quorum of three that acknowledges an order once two disks have it. Both are promoted by hand. This document chooses how a second and third node would take over without losing an acknowledged order, says what each choice costs, and splits the work into phases a lane can each finish. The protocol it recommends is specified in `spec/ReplicatedJournal.tla` and checked by TLC in `.github/workflows/tla.yml` (§10). Written 2026-12-14 against `main` at `e9ac5e2` (PR #7 merged); the model was re-run on 2026-12-22, still against `e9ac5e2`.
+**Status.** Phases 0 to 4 are built (§11): a pair with one asynchronous standby, or a quorum of three that acknowledges an order once two disks have it, whose clients follow a failover and whose nodes catch up by themselves. Both are promoted by hand. This document chooses how a second and third node would take over without losing an acknowledged order, says what each choice costs, and splits the work into phases a lane can each finish. The protocol it recommends is specified in `spec/ReplicatedJournal.tla` and checked by TLC in `.github/workflows/tla.yml` (§10). Written 2026-12-14 against `main` at `e9ac5e2` (PR #7 merged); the model was re-run on 2026-12-22, still against `e9ac5e2`.
 
 Each section gives a recommendation and the alternatives. Where a choice is the author's, it is listed in §13 and in Project_Overview.md §9 ("Lane ha").
 
@@ -165,8 +165,8 @@ If no quorum grants, C stays a replica in term T; a later promotion uses a highe
 ### 5.5 Rejoin and resync
 
 - **A replica with a divergent suffix** (it took records the new primary never had, or it is the deposed primary) cuts them during the consistency check of §5.2: durably, before taking the primary's records. Because a replica applies only committed records (it learns the commit index from the primary, bounded by what it has matched), its book never holds a record that is cut. The deposed primary's book may (it applied its own records at write time), which is why it restarts.
-- **A replica that is behind the primary's oldest record** (the primary has checkpointed past it) receives the primary's latest checkpoint file, a committed prefix by construction, then the records after it. Each node checkpoints on its own schedule; the book at a committed index is the same everywhere.
-- Alternative: a full copy of the primary's journal (simplest, and what the phase-1 runbook does by hand), at the cost of time proportional to the journal. Recommended: snapshot plus suffix from phase 4, full copy before that.
+- **A replica that is behind the primary's oldest record** (the primary has checkpointed past it) receives the primary's journal file, from its checkpoint through a committed record, and its report store (whose older part nobody could make again without the dropped records), puts them in place of its own and restarts. Then it takes the records after them as any replica. Each node checkpoints on its own schedule; the book at a committed index is the same everywhere.
+- A phase 1 pair still needs that copy by hand.
 - The broken variant `add_only_resync` keeps the replica's own records and only appends what it lacks: TLC shows its journal no longer matches the primary's where it says it does (`ResyncedPrefix`).
 
 ---
@@ -348,6 +348,17 @@ Each phase is one lane. Every phase keeps existing clients working unchanged and
 
 ### Phase 4: resync and membership
 
+> **Built** (2026-12-23), for a quorum; a phase 1 pair is as it was. `include/QuorumCopy.h` (the files), `src/ReplicationQuorum.cpp` (the link), `src/QuorumCore.cpp` (the rules), `spec/ReplicatedJournalReplace.tla` (a lost disk). Where it differs from the text below, or adds to it:
+>
+> - **Files, then a restart.** A book cannot be exchanged under a running engine, so the replica writes the files beside its own, syncs and checks them, renames the store and then the journal, and ends with exit code 75, as a deposed primary does. Its supervisor starts it again. The term file stays: it says whom the node voted for. The files are sent whole each time, also after a connection that broke.
+> - **Retention** is as in phase 2: a checkpoint waits for a connected replica until the journal has 256 MiB, and not for one that is away. After a copy the primary waits 30 s for the replica to come back, so that a small journal does not pass it again meanwhile.
+> - **A dead node is replaced under its own id, on an empty disk, with no membership change.** The set of nodes stays the same, so no term has to carry it. The danger is what the lost disk had promised: records it acknowledged, votes it gave. A node that finds neither journal nor term file marks its disk (`<journal>.blank`) before it does anything else, and while the mark is there gives no vote, does not stand and acknowledges nothing until every other node has told it its term. Then it follows the primary, and once it has all that the primary had at that moment the mark goes. If no other node has a record either, none was lost, and the mark goes at once: that is how a new cluster starts.
+> - **So a new cluster's first promotion needs all three nodes up**, and an empty node makes up no quorum until the other two have both answered it. One disk of three may be lost at a time.
+> - Changing which nodes there are (another id, five instead of three) is still a restart of all of them with other `--peers`.
+>
+> `RejoinAfterCheckpointTest` holds all three tests below, on sockets; `QuorumCopyTest` the files (a full disk, a damaged journal, a primary that writes and checkpoints meanwhile); `scripts/quorum_rehearsal.py` and the chaos suite do it with real nodes, the suite losing a disk while the primary is down and holding every node's trace to the specification.
+
+
 - **What:** a replica behind the primary's checkpoint gets the checkpoint file and the suffix; a deposed primary rejoins as a replica automatically; journal retention on the primary bounded by the slowest replica (with a cap after which that replica is resynced by snapshot); replacing a dead node (a membership change, itself a term change).
 - **Tests:** `RejoinAfterCheckpointTest`, `DeposedPrimaryRejoinsTest`, `ReplaceNodeTest`; the chaos suite with long partitions.
 - **What the operator gets:** no hand-copying of journals.
@@ -382,3 +393,5 @@ Each phase is one lane. Every phase keeps existing clients working unchanged and
 8. One floating address rather than a client-side list, so existing clients need no change (§7). Built so in phase 3; not yet confirmed by the author.
 9. Phase 1 ships with a stated loss window (asynchronous) and a mandatory kill of the old primary; skip it and go to phase 2 if no loss window is acceptable even temporarily (§11).
 10. Cross-site disaster recovery is not in this design's quorum (§9).
+11. A new cluster's first promotion waits for all three nodes, so that an empty disk is told from a lost one without a flag that somebody could set wrongly (§11, phase 4). The alternative is a flag for the first start. Built so in phase 4; not yet confirmed by the author.
+12. A replica that a checkpoint has passed takes the primary's files by itself and restarts, rather than waiting for an operator (§5.5). Built so in phase 4; not yet confirmed by the author.

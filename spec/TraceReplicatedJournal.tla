@@ -58,7 +58,7 @@ Holds(P) == P /\ UNCHANGED <<vars, voteVars>>
 
 Step ==
     \* what a node did
-    \/ St[1] = "write"    /\ Plain(Write(St[2]))
+    \/ St[1] = "write"    /\ Plain(VWrite(St[2]))
     \/ St[1] = "sync"     /\ Plain(Sync(St[2]))
     \/ St[1] = "commit"   /\ Plain(CommitTo(St[2], St[3]))
     \/ St[1] = "apply"    /\ Plain(Apply(St[2]))

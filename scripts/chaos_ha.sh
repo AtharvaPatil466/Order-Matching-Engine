@@ -71,7 +71,9 @@ run() {   # NAME SEED FLAGS...
 traces() {   # NAME
     local rc=0
     echo "── $1: the nodes' traces against spec/ReplicatedJournalVote.tla"
-    python3 "$ROOT/spec/replication_trace.py" --keep "$OUT/$1/tlc" "$OUT/$1"/node-*/trace.jsonl || rc=$?
+    local who=()
+    ! grep -q '^nodes: two and a witness$' "$OUT/$1/summary.txt" || who=(--witness node-c)
+    python3 "$ROOT/spec/replication_trace.py" --keep "$OUT/$1/tlc" ${who[@]+"${who[@]}"} "$OUT/$1"/node-*/trace.jsonl || rc=$?
     if [ "$rc" -eq 2 ] && [ "${TRACE_CHECK:-}" != required ]; then
         echo "WARNING: the traces were NOT checked"
         return 0

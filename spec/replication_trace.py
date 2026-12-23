@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Three nodes' replication traces, checked by TLC against the spec.
 
-  replication_trace.py TRACE...        one JSON-lines file per node, or more
+  replication_trace.py [--keep DIR] [--witness NODE] TRACE...
+                                       one JSON-lines file per node, or more
   replication_trace.py --self-test     a hand-written run passes, and each of
                                        its falsified copies is refused
 Needs java and spec/tla2tools.jar (spec/check.sh fetches it). Exit 0: every line
@@ -82,9 +83,11 @@ def complete(events):
             role, length = "Primary", e["len"]
         elif a == "StepDown":
             role, step_down = "Deposed", len(out)
+        elif a in ("Receive", "Campaign"):   # a witness that led and gave way goes on without a restart
+            role = "Replica"
         elif a == "Write":
             length = e["i"]
-        elif a == "Receive":
+        if a == "Receive":
             length = e["dur"]
         out.append(e)
     return out
@@ -228,8 +231,8 @@ class Log:
 
 
 class State:
-    def __init__(self, nodes):
-        self.nodes = nodes
+    def __init__(self, nodes, witnesses=()):
+        self.nodes, self.witnesses = nodes, witnesses
         self.term = {n: 1 for n in nodes}
         self.role = {n: "Replica" for n in nodes}
         self.log = {n: Log() for n in nodes}
@@ -242,7 +245,7 @@ class State:
         self.writer = {}
 
     def copy(self):
-        s = State(self.nodes)
+        s = State(self.nodes, self.witnesses)
         for name, value in vars(self).items():
             setattr(s, name, value.copy() if hasattr(value, "copy") else value)
         return s
@@ -293,6 +296,9 @@ def steps(e, s):
     if a == "Write":
         if s.role[n] != "Primary" or e["i"] <= len(s.log[n]):
             raise Refused(f"{e['where']}: writes record {e['i']} as {s.role[n]} with {len(s.log[n])}")
+        # One entry may stand for many records below, so their number is held here.
+        if n in s.witnesses and (e["i"] > len(s.log[n]) + 1 or s.log[n].term(len(s.log[n])) == s.term[n]):
+            raise Refused(f"{e['where']}: a witness writes more than the start of its term")
         out.append(("write", n, len(s.log[n]), e["i"]))
         s.log[n] = s.log[n].plus(s.term[n], e["i"])
         s.applied[n] = e["i"]
@@ -451,7 +457,7 @@ def window(first, last, ops):
     return f"[first |-> {state(first)},\n  last |-> {state(last)},\n  steps |-> <<{body}>>]", len(marks)
 
 
-def build(traces):
+def build(traces, witnesses):
     nodes = {}
     for path in traces:
         for e in read(path):
@@ -459,7 +465,9 @@ def build(traces):
     if len(nodes) < 3 or len(nodes) % 2 == 0:
         raise Refused(f"traces of {len(nodes)} nodes: {sorted(nodes)}")
     lines = order({n: complete(es) for n, es in nodes.items()})
-    state = State(sorted(nodes))
+    if not set(witnesses) <= set(nodes):
+        raise Refused(f"no such witness: {sorted(witnesses)}")
+    state = State(sorted(nodes), witnesses)
     windows, ops, first, widest, where = [], [], state.copy(), 0, []
     for k, e in enumerate(lines):
         if not ops:
@@ -480,9 +488,10 @@ def write_module(out_dir, state, widest, windows):
     with open(os.path.join(out_dir, "TraceReplicatedJournal.cfg"), "w", encoding="utf-8") as f:
         f.write("SPECIFICATION TSpec\nCONSTANTS\n    Nodes = {" + ", ".join(f'"{n}"' for n in state.nodes) +
                 f"}}\n    MaxTerm = {max(state.term.values()) + 1}\n    MaxLen = {widest + 1}\n"
-                '    BUG = "none"\n    VBUG = "none"\nINVARIANTS\n    OnePrimaryPerTerm\n    OneAckerPerTerm\n'
+                '    BUG = "none"\n    VBUG = "none"\n    Witnesses = {'
+                + ", ".join(f'"{w}"' for w in sorted(state.witnesses)) + '}\nINVARIANTS\n    OnePrimaryPerTerm\n    OneAckerPerTerm\n'
                 "    AckedOnQuorum\n    AckedSurvives\n    DeposedCannotAck\n    ResyncedPrefix\n"
-                "    BookMatchesLog\n    BooksAgree\n    CommittedAgrees\n")
+                "    BookMatchesLog\n    BooksAgree\n    CommittedAgrees\n    WitnessNeverTrades\n")
 
 
 def run_tlc(jar, out_dir, where):
@@ -505,7 +514,7 @@ def run_tlc(jar, out_dir, where):
     return f"{reason} At step {i} of window {w}, which starts at {where[w - 1]}"
 
 
-def check(traces, keep=None):
+def check(traces, keep=None, witnesses=()):
     """'' when TLC takes every line; else why not."""
     jar = os.path.join(HERE, "tla2tools.jar")
     if not os.path.exists(jar) or not shutil.which("java"):
@@ -514,7 +523,7 @@ def check(traces, keep=None):
     out_dir = keep or tempfile.mkdtemp(prefix="ob_trace_")
     try:
         try:
-            state, widest, windows, lines, where = build(traces)
+            state, widest, windows, lines, where = build(traces, witnesses)
         except Refused as e:
             return str(e)
         for name in ("ReplicatedJournal", "ReplicatedJournalVote", "TraceReplicatedJournal"):
@@ -583,6 +592,16 @@ def story():
     say("a", "Campaign", 4, li=901, lt=3)
     say("c", "Hear", 4)                       # the term came before the request
     say("c", "Vote", 4, **{"for": "a"}, rq=4, granted=True, li=901, lt=3)
+    say("c", "Campaign", 5, li=901, lt=3)     # the witness, to hand on what it has
+    say("a", "Vote", 5, **{"for": "c"}, rq=5, granted=True, li=901, lt=3)
+    say("c", "Elect", 5, voters=["a", "c"], len=901)
+    say("c", "Write", 5, i=902, rt=5)
+    say("c", "Sync", 5, i=902)
+    take("a", "c", 5, 901, 3, 902, 902, 0)
+    say("c", "Commit", 5, i=902)
+    say("a", "Campaign", 6, li=902, lt=5)
+    say("c", "Vote", 6, **{"for": "a"}, rq=6, granted=True, li=902, lt=5)
+    say("a", "Elect", 6, voters=["a", "c"], len=902)
     return out
 
 
@@ -601,10 +620,16 @@ def self_test():
             return out
         return apply
 
+    def insert(before, line):     # with the clock of the line it is put before
+        def apply(lines):
+            k = next(k for k, e in enumerate(lines) if all(e.get(f) == v for f, v in before.items()))
+            return lines[:k] + [dict(line, ts=lines[k]["ts"] - 0.5)] + lines[k:]
+        return apply
+
     falsified = {
         "a commit nobody acknowledged": drop(a="Ack", n="b", i=900),
         "a commit past what a quorum has": change(dict(a="Commit", n="a", i=900), i=950),
-        "a commit by the deposed primary": lambda l: l[:-8] + [dict(l[-8], a="Commit", n="a", t=2, i=950)] + l[-8:],
+        "a commit by the deposed primary": insert(dict(a="Restart", n="a", t=3), dict(a="Commit", n="a", t=2, i=950)),
         "an acknowledgement of what is not on the disk": change(dict(a="Receive", n="b", i=900), i=890, dur=890),
         "a vote for a journal that lacks records": change(dict(a="Campaign", n="b"), li=1),
         "a voter that was not asked": change(dict(a="Elect", n="b"), voters=["a", "b"]),
@@ -614,8 +639,9 @@ def self_test():
         "a restart in an older term": change(dict(a="Restart", n="b", len=905), t=2),
         "a record applied before it was committed": change(dict(a="Apply", n="c"), i=900),
         "records in a term nobody asked for": change(dict(a="Hear", n="c", t=2), t=7),
-        "a vote in a term heard before a restart": lambda l: l[:-1] + [dict(ts=l[-1]["ts"], a="Restart", n="c", t=4, len=901),
-                                                                      dict(l[-1], ts=l[-1]["ts"] + 1)],
+        "a vote in a term heard before a restart": insert(dict(a="Vote", n="c", rq=4), dict(a="Restart", n="c", t=4, len=901)),
+        "a witness that writes an order": change(dict(a="Write", n="c"), i=903),
+        "a witness that writes a second record": insert(dict(a="Commit", n="c"), dict(a="Write", n="c", t=5, i=903, rt=5)),
         "a restart that lost synced records": change(dict(a="Restart", n="b", len=905), len=899),
     }
     failed = 0
@@ -624,7 +650,7 @@ def self_test():
             path = os.path.join(tmp, "trace.jsonl")
             with open(path, "w", encoding="utf-8") as f:
                 f.writelines(json.dumps(e) + "\n" for e in lines)
-            return check([path])
+            return check([path], witnesses=("c",))
         for windows in (1, 7, WINDOW_STEPS):
             globals()["WINDOW_STEPS"] = windows
             why = verdict(story())
@@ -647,10 +673,13 @@ def main(argv):
     if argv[:1] == ["--keep"] and len(argv) > 1:
         keep, argv = argv[1], argv[2:]
         os.makedirs(keep, exist_ok=True)
+    witnesses = ()
+    if argv[:1] == ["--witness"] and len(argv) > 1:
+        witnesses, argv = (argv[1],), argv[2:]
     if not argv or argv[0].startswith("-"):
         print(__doc__, file=sys.stderr)
         return 2
-    why = check(argv, keep)
+    why = check(argv, keep, witnesses)
     print(f"FAIL: not a behaviour of ReplicatedJournalVote.tla: {why}" if why else
           "PASS: every line is a step of ReplicatedJournalVote.tla")
     return 1 if why else 0

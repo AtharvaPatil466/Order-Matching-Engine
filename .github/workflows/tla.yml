@@ -108,6 +108,8 @@ jobs:
           ./check.sh ReplicatedJournal ReplicatedJournalTerms.cfg
           ./check.sh ReplicatedJournalVote
           ./check.sh ReplicatedJournalVote ReplicatedJournalVoteTerms.cfg
+          ./check.sh ReplicatedJournalVote ReplicatedJournalVoteHandover.cfg
+          ./check.sh ReplicatedJournalVote ReplicatedJournalVoteHandover2.cfg
 
       - name: Replication trace validation refuses what the spec does not allow
         working-directory: spec
@@ -148,6 +150,8 @@ jobs:
           ReplicatedJournalVoteBrokenAnyLog.cfg Invariant AckedSurvives is violated
           ReplicatedJournalVoteBrokenLate.cfg Invariant AckedSurvives is violated
           ReplicatedJournalVoteWitness.cfg Invariant NoAckAfterFailover is violated
+          ReplicatedJournalVoteBrokenWitnessTrades.cfg Invariant WitnessNeverTrades is violated
+          ReplicatedJournalVoteHandoverReached.cfg Invariant NoHandover is violated
           EOF
           exit "$fail"
 

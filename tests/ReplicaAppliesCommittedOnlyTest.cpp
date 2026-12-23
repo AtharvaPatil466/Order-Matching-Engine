@@ -63,7 +63,7 @@ void follows(const char* name, uint32_t seed, bool diverges, bool restarts, size
     start();
     std::mt19937 rng(seed);
     uint64_t committed = 0, at = 0;
-    size_t cuts = 0, compared = 0;
+    size_t cuts = 0, compared = 0, behind = 0;   // checkpoints with such records after them
     const uint64_t every = log.size() / 10;
     while (committed < log.size()) {
         const size_t n = std::min<size_t>(rng() % 60, log.size() - at);
@@ -91,7 +91,9 @@ void follows(const char* name, uint32_t seed, bool diverges, bool restarts, size
             CHECK(node->standby->append(other, node->err), node->err.c_str());
             committed += more;
             commit->advanceTo(committed);
+            const uint64_t was = covered(replica.journal);
             CHECK(node->standby->commit(committed, node->err), node->err.c_str());
+            behind += covered(replica.journal) > was;
             CHECK(node->standby->last().index == other.back().logIndex, "a checkpoint keeps what follows it");
             if (restarts && rng() % 2) {
                 start();
@@ -113,6 +115,7 @@ void follows(const char* name, uint32_t seed, bool diverges, bool restarts, size
     sameState(live, stateNow(*node), "the live venue's end");
     CHECK((covered(replica.journal) > 0) == (checkpointAt < log.size()), "the checkpoints asked for");
     CHECK(!diverges || cuts > 3, "suffixes were cut");
+    CHECK(!diverges || (behind > 0) == (checkpointAt < log.size()), "no checkpoint was taken with a suffix behind it");
     std::printf("PASS %s, seed %u: %zu records, %zu comparisons, %zu suffixes cut\n", name, seed,
                 log.size(), compared, cuts);
 }

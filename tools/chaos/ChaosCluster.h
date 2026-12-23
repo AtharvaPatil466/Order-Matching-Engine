@@ -162,6 +162,7 @@ public:
             ++promotions;
         }
         said = std::to_string(code) + " " + said;
+        noQuorumYet += said.find(", but no quorum") != std::string::npos;
         event("promote " + n.name + ": " + said);
         return code == 200;
     }
@@ -174,6 +175,7 @@ public:
     // the fault ends; with every node back it is a failure like any other.
     bool promote(int first, double limit, bool during = true) {
         std::string said;
+        failovers += during;
         int i = first;
         for (const double end = monoSec() + limit; monoSec() < end; sleepSec(0.3)) {
             tend();
@@ -290,6 +292,8 @@ public:
     }
 
     std::atomic<uint64_t> promotions{0}, stepDowns{0}, blockedByWitness{0};
+    std::atomic<uint64_t> failovers{0};     // promotions asked for during a fault
+    std::atomic<uint64_t> noQuorumYet{0};   // answers "won the vote, but no quorum has its first record"
 
 private:
     bool lacksWhatTheWitnessHas(int i) {

@@ -346,12 +346,16 @@ int Run::finish() {
     out << "VERDICT: " << (pass ? "PASS" : "FAIL") << "\n";
     for (const auto& [kind, all] : found) out << "reason: " << kind << " x" << all.size() << "\n";
     for (const auto& [kind, n] : harness) out << "reason: " << kind << " x" << n << "\n";
+    // Second line of every summary: not a failure of the checker, and an outage.
+    if (o_.cluster.witness && !o_.cluster.phase1)
+        out << "WITNESS AHEAD: " << cluster_.blockedByWitness << " of " << cluster_.failovers
+            << " failovers could elect nobody until the old primary was back\n";
     out << "seed: " << o_.cluster.seed << "\nseconds of faults: " << o_.seconds << "\nnodes: "
         << (o_.cluster.phase1 ? "phase 1 pair" : o_.cluster.witness ? "two and a witness" : "three books")
         << "\nacknowledged: " << h.acks.size() << "\nunanswered: " << unanswered
         << "\nreports heard: " << h.reports.size() << "\nfeed messages naming an order: " << h.md.size()
         << "\npromotions: " << cluster_.promotions << "\nstep-downs: " << cluster_.stepDowns
-        << "\nno other node electable without the old primary (witness ahead): " << cluster_.blockedByWitness
+        << "\nvotes won with no quorum yet (asked again): " << cluster_.noQuorumYet
         << "\nrecords an old primary had to cut: " << cutRecords_ << "\n";
     for (const NodeEnd& n : nodes)
         out << n.name << ": records " << (n.log.empty() ? 0 : n.log.front().index) << " to "

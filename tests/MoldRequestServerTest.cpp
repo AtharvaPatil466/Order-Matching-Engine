@@ -264,7 +264,8 @@ void test_AnswerIsCappedAndPackedToTheMtu() {
         // 32 bytes per message (2 + 30): 45 fill a 1472-byte datagram.
         CHECK(packets == (200 + 44) / 45);
         CHECK(server.messagesResent() == 200);
-        CHECK(server.packetsResent() == packets);
+        // Counted after the send, so the client can have the last packet first.
+        CHECK(waitFor([&] { return server.packetsResent() == packets; }));
     } END
 }
 

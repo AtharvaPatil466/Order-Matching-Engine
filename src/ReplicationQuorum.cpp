@@ -321,20 +321,27 @@ struct QuorumNode::Impl {
         if (frame->type == FrameType::VoteRequest) return vote(conn, hello);
 
         hear(hello.term);
-        if (core.role() != QuorumCore::Role::Primary) return conn.refuse(core.term(), kNotPrimary);
-        conn.queue(encode(FrameType::Welcome,
-                          helloOf(identity(), core.term(), {journal.durableIndex(), 0}, 0)));
+        uint64_t term;
+        bool leads;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            term = core.term();
+            leads = core.role() == QuorumCore::Role::Primary;
+        }
+        if (!leads) return conn.refuse(term, kNotPrimary);
+        conn.queue(encode(FrameType::Welcome, helloOf(identity(), term, {journal.durableIndex(), 0}, 0)));
         Peer& peer = *find(hello.nodeId);
         uint64_t mine;
         {
             std::lock_guard<std::mutex> lock(statusMu);
             mine = peer.connection = ++connections;
             peer.connected = true;
+            peer.acked = 0;   // not known in this term, on this connection
             lastRefusal.clear();
         }
         peer.wake.raise();   // an older connection's thread looks up and leaves
         linkLog("shipping to", hello.nodeId, "");
-        ship(conn, peer, mine, hello.last, why);
+        ship(conn, peer, mine, term, hello.last, why);
         {
             std::lock_guard<std::mutex> lock(statusMu);
             if (peer.connection == mine) peer.connected = false;
@@ -362,7 +369,9 @@ struct QuorumNode::Impl {
 
     // ── A primary's sender ──
 
-    void ship(Conn& conn, Peer& peer, uint64_t mine, LogPosition theirs, std::string& why) {
+    // Of the term `led`, and no other: a witness may lead again, and its journal
+    // may have been cut in between, which the feed would not know.
+    void ship(Conn& conn, Peer& peer, uint64_t mine, uint64_t led, LogPosition theirs, std::string& why) {
         const milliseconds heartbeat = std::min(milliseconds(1000), options.peerTimeout / 4);
         QuorumFeed feed(journal.path(), theirs);
         repl::Append message;
@@ -384,14 +393,15 @@ struct QuorumNode::Impl {
                 }
             }
             feed.dropIfReplaced();   // stalled or not
-            const uint64_t durable = journal.durableIndex();
-            uint64_t term, committed;
+            uint64_t durable, term, committed;
             {
                 std::lock_guard<std::mutex> lock(mu);
+                durable = core.shippable();
                 core.advance();
                 term = core.term();
                 committed = core.commitIndex();
-                if (core.role() != QuorumCore::Role::Primary) why = "this node was deposed";
+                if (core.role() != QuorumCore::Role::Primary || term != led)
+                    why = "this node leads no more in term " + num(led);
             }
             publish();
             if (!why.empty()) return conn.refuse(term, why);

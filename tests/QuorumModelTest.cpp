@@ -2,7 +2,8 @@
 // journals and term files, over a network this test drives one message at a
 // time: each link loses, delays, repeats and reorders what it carries, nodes
 // crash and lose what was not synced, checkpoint, and are promoted at any
-// moment, the old primary still running and still writing. After every step the
+// moment, the old primary still running and still writing. In every other run one
+// node is a witness, which leads too, and writes nothing then. After every step the
 // properties of spec/ReplicatedJournal.tla are checked, and each run ends with
 // the network healed and every journal the same.
 //
@@ -72,11 +73,12 @@ struct Message {
 };
 
 struct Seen { uint64_t elections{0}, commits{0}, cuts{0}, deposed{0}, late{0}, dropped{0}, crashes{0},
-              checkpoints{0}, lost{0}, reacked{0}; };
+              checkpoints{0}, lost{0}, reacked{0}, handovers{0}; };
 
 class Cluster {
 public:
-    Cluster(uint32_t seed, Seen& seen) : seed_(seed), rng_(seed), seen_(seen) {
+    Cluster(uint32_t seed, Seen& seen, int witness = -1)
+        : seed_(seed), witness_(witness), rng_(seed), seen_(seen) {
         for (int i = 0; i < 3; ++i) {
             nodes_[i].path = freshPath(std::string("model_") + id(i));
             boot(i);
@@ -107,6 +109,60 @@ public:
         heal();
     }
 
+    // Engine a and witness c acked what engine b lacks, and a is gone. The
+    // operator promotes whichever of b and c may be, until b leads, and `victim`
+    // loses its power at step `crashAt`. False when it was over before that.
+    bool handover(int victim, int crashAt) {
+        const auto lose = [&](int x, int y) { loss_[x][y] = loss_[y][x] = 100; };
+        campaign(0);
+        while (!net_.empty()) deliver();
+        lose(0, 1);
+        join(2, 0);
+        for (int k = 0; k < 3; ++k) addOrder(*nodes_[0].journal, nextId_++);
+        nodes_[0].journal->flush();
+        for (int k = 0; k < 20; ++k) {
+            reload(0);
+            ship(0);
+            noteCommits(0);
+            while (!net_.empty()) deliver();
+        }
+        Node &b = nodes_[1], &w = nodes_[2];
+        const uint64_t acked = released_.size();
+        HOLDS(acked == 4 && b.log.empty(), "the case is not set up");
+        lose(0, 2);
+        const auto leads = [](const Node& n) { return n.core->role() == QuorumCore::Role::Primary; };
+        const auto serve = [&](int p, int r) {
+            if (nodes_[p].feeds.count(r) == 0) join(r, p);
+            ship(p);
+            reload(p);
+            noteCommits(p);
+        };
+        for (step_ = 0; step_ < 2000; ++step_) {
+            if (step_ == crashAt) crash(victim);
+            check();
+            if (leads(b) && b.core->commitIndex() == b.log.size()) {
+                HOLDS(released_.size() > acked && b.log.size() == released_.size(), "it did not go on");
+                return step_ >= crashAt;
+            }
+            if (!net_.empty()) {
+                deliver();
+            } else if (leads(b)) {
+                serve(1, 2);
+            } else if (leads(w) && (w.core->commitIndex() < w.log.size() || b.log != w.log)) {
+                serve(2, 1);
+            } else {
+                b.core->giveUp();
+                w.core->giveUp();
+                const Rec end = b.log.empty() ? Rec{0, 0} : b.log.back();
+                const bool behind = end.term < w.log.back().term ||
+                                    (end.term == w.log.back().term && b.log.size() < w.log.size());
+                campaign(behind ? 2 : 1);
+            }
+        }
+        HOLDS(false, "the handover does not end");
+        return false;
+    }
+
 private:
     static std::string id(int i) { return std::string(1, static_cast<char>('a' + i)); }
     static int indexOf(const std::string& id) { return id[0] - 'a'; }
@@ -122,7 +178,7 @@ private:
         std::vector<std::string> others;
         for (int o = 0; o < 3; ++o)
             if (o != i) others.push_back(id(o));
-        n.core = std::make_unique<QuorumCore>(*n.journal, *n.sink, id(i), others, false,
+        n.core = std::make_unique<QuorumCore>(*n.journal, *n.sink, id(i), others, i == witness_,
                                               [this](const std::string& line) {
                                                   if (line.find("\"cut\":") != std::string::npos &&
                                                       line.find("\"cut\":0") == std::string::npos)
@@ -191,7 +247,8 @@ private:
         const int i = pick(3);
         Node& n = nodes_[i];
         const auto role = n.core->role();
-        const bool writes = role == QuorumCore::Role::Primary || role == QuorumCore::Role::Deposed;
+        const bool writes = i != witness_ &&
+                            (role == QuorumCore::Role::Primary || role == QuorumCore::Role::Deposed);
         switch (pick(24)) {
         case 0: case 1: case 2: {   // the engine takes orders, a deposed one's too
             if (!writes) return;
@@ -218,7 +275,7 @@ private:
                     return o.core->role() == QuorumCore::Role::Primary; }) ? 15 : 2)) campaign(i);
             break;
         case 7:
-            if (chance(6)) checkpoint(i);
+            if (chance(6) && i != witness_) checkpoint(i);   // it has no book to write one from
             break;
         case 8: case 9: case 10:
             ship(i);
@@ -357,6 +414,8 @@ private:
     void won(int p) {
         const uint64_t t = nodes_[p].core->term();
         ++seen_.elections;
+        seen_.handovers += lastLed_ == witness_ && p != witness_;
+        lastLed_ = p;
         led_[p] = true;
         HOLDS(primaryOf_.try_emplace(t, p).second, "OnePrimaryPerTerm");
         HOLDS(nodes_[p].log.back().term == t, "a term does not start with its own record");
@@ -395,6 +454,7 @@ private:
             const Rec& r = n.log[k];
             HOLDS(r.term != t || !std::binary_search(late_.begin(), late_.end(), r.id) || r.id == 0,
                   "DeposedCannotAck");
+            HOLDS(i != witness_ || r.term != t || r.id == 0, "WitnessNeverTrades");
             released_.push_back(r);
             releasedIn_.push_back(t);
         }
@@ -406,7 +466,7 @@ private:
             std::string err;
             TermStore disk(n.path + ".term");
             HOLDS(disk.load(err) && disk.term() == n.core->term(), "a term is used that is not durable");
-            HOLDS(!led_[i] || n.core->role() == QuorumCore::Role::Primary ||
+            HOLDS(!led_[i] || i == witness_ || n.core->role() == QuorumCore::Role::Primary ||
                       n.core->role() == QuorumCore::Role::Deposed,
                   "a deposed primary goes on without a restart");
             const uint64_t c = n.core->commitIndex();
@@ -415,7 +475,7 @@ private:
             const uint64_t common = std::min<uint64_t>(c, released_.size());
             HOLDS(std::equal(n.log.begin(), n.log.begin() + static_cast<std::ptrdiff_t>(common),
                              released_.begin()), "BookIsCommitted: another record was committed there");
-            HOLDS(n.sink->through <= c, "applied what is not committed");
+            HOLDS(n.sink->through <= c || i == witness_, "applied what is not committed");
             if (n.core->role() == QuorumCore::Role::Primary) {
                 for (uint64_t k = 0; k < released_.size(); ++k) {
                     if (releasedIn_[k] > n.core->term()) break;
@@ -479,6 +539,8 @@ private:
     }
 
     const uint32_t seed_;
+    const int witness_;
+    int lastLed_{-2};
     int step_{0};
     std::mt19937 rng_;
     Seen& seen_;
@@ -530,11 +592,23 @@ void answersOfAnOldTermDoNotCount() {
         m.term = 4;
         assert(core.take("b", m, reply, err) == QuorumCore::Took::Refused && "it follows without a restart");
 
-        // A witness is never elected, but votes.
+        // A witness leads by the same rule. What it wrote besides the start of
+        // its term does not count, for the vote either.
         QuorumCore witness(journal, sink, "a", {"b", "c"}, true);
-        assert(witness.start(err) && !witness.campaign(term, last, err) &&
-               err.find("journal only") != std::string::npos);
-        assert(witness.vote("b", 5, {1, 3}, err));
+        assert(witness.start(err) && witness.campaign(term, last, err) && term == 5);
+        assert(!witness.win(err) && witness.granted("b", 5) && witness.win(err));
+        addOrder(journal, 77);
+        assert(journal.durableIndex() == 3);
+        witness.acked("b", {5, true, {3, 0}});
+        assert(witness.commitIndex() == 2 && "a witness committed a client's record");
+        assert(!witness.vote("b", 6, {1, 3}, err) && witness.role() == QuorumCore::Role::Follower);
+        // It gave way to the term, not to that engine, and needs no restart.
+        assert(witness.campaign(term, last, err) && term == 7 && witness.granted("c", 7) && witness.win(err));
+        assert(witness.vote("b", 8, {4, 7}, err) && witness.role() == QuorumCore::Role::Follower);
+        // Leading again, with a shorter journal, it counts no answer of before.
+        assert(sink.truncateTo(0, err));
+        assert(witness.campaign(term, last, err) && witness.granted("c", 9) && witness.win(err));
+        assert(journal.lastIndex() == 1 && witness.commitIndex() == 0 && "an old term's answer counted");
     }
     removeJournal(path);
 }
@@ -608,17 +682,23 @@ int main(int argc, char** argv) {
     answersOfAnOldTermDoNotCount();
     aCommittedRecordIsNeverCut();
     Seen seen;
-    for (uint32_t seed = one ? one : 1; seed <= (one ? one : kSeeds); ++seed) Cluster(seed, seen).run(steps);
+    for (uint32_t seed = one ? one : 1; seed <= (one ? one : kSeeds); ++seed) 
+        Cluster(seed, seen, seed % 2 ? 2 : -1).run(steps);
+    if (!one)
+        for (const int victim : {1, 2})
+            for (int at = 0; Cluster(1000 + static_cast<uint32_t>(at), seen, 2).handover(victim, at); ++at) {}
     std::printf("elections %llu, commits %llu, cuts %llu, deposed %llu, crashes %llu (%llu lost records), "
-                "checkpoints %llu, dropped %llu\n",
+                "checkpoints %llu, dropped %llu, handovers %llu\n",
                 (unsigned long long)seen.elections, (unsigned long long)seen.commits,
                 (unsigned long long)seen.cuts, (unsigned long long)seen.deposed,
                 (unsigned long long)seen.crashes, (unsigned long long)seen.lost,
-                (unsigned long long)seen.checkpoints, (unsigned long long)seen.dropped);
+                (unsigned long long)seen.checkpoints, (unsigned long long)seen.dropped,
+                (unsigned long long)seen.handovers);
     if (!one) {   // what the properties are about happened
         assert(seen.elections > 5 * kSeeds && seen.commits > 10 * kSeeds && seen.cuts > kSeeds &&
                seen.deposed > 2 * kSeeds && seen.late > 0 && seen.lost > kSeeds &&
-               seen.checkpoints > 2 * kSeeds && seen.dropped > 30 * kSeeds);
+               seen.checkpoints > 2 * kSeeds && seen.dropped > 30 * kSeeds &&
+               seen.handovers > kSeeds);
     }
     std::puts("QuorumModelTest passed");
     return 0;

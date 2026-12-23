@@ -85,7 +85,17 @@ bool QuorumCore::fail(std::string why, std::string& err) {
 // Term and vote are durable before either is used. A primary is deposed first,
 // whether or not its disk then takes the term: it starts as a follower anyway.
 bool QuorumCore::moveTo(uint64_t term, const std::string& vote, std::string& err) {
-    if (role() == Role::Primary) {
+    if (role() == Role::Primary && journalOnly_) {
+        role_.store(Role::Follower, std::memory_order_release);
+        commit_.store(0, std::memory_order_release);
+        trace("StepDown", ",\"saw\":" + num(term));
+        std::fprintf(stderr, "[Quorum] the witness %s gives way in term %llu to term %llu.\n", self_.c_str(),
+                     static_cast<unsigned long long>(term_.load()), static_cast<unsigned long long>(term));
+        obSink().log(obEvent("quorum.witness_gave_way", LogSeverity::Warn)
+                         .kv("node", self_)
+                         .kv("term", static_cast<unsigned long long>(term_.load()))
+                         .kv("newer_term", static_cast<unsigned long long>(term)));
+    } else if (role() == Role::Primary) {
         role_.store(Role::Deposed, std::memory_order_release);
         trace("StepDown", ",\"saw\":" + num(term));
         std::fprintf(stderr, "[Quorum] %s is DEPOSED: it was primary of term %llu and term %llu exists.\n",
@@ -120,7 +130,7 @@ bool QuorumCore::hear(uint64_t term, std::string& err) {
 // primary that is the engine's.
 bool QuorumCore::lastDurable(LogPosition& out, std::string& err) {
     uint32_t digest = 0;
-    out = {journal_.durableIndex(), 0};
+    out = {role() == Role::Primary ? shippable() : journal_.durableIndex(), 0};
     const bool ok = log_.at(out.index, out.term, digest, err) == JournalTail::Got::Ok;
     log_.tail().close();   // a primary may not ask again for months, and checkpoints replace the file
     return ok;
@@ -271,10 +281,6 @@ bool QuorumCore::vote(const std::string& candidate, uint64_t term, LogPosition l
 // ── A candidate ─────────────────────────────────────────────────────────────
 
 bool QuorumCore::campaign(uint64_t& term, LogPosition& last, std::string& err) {
-    if (journalOnly_) {
-        err = "this node keeps the journal only and has no books: promote another";
-        return false;
-    }
     if (!fault_.empty()) return (err = fault_), false;
     if (role() != Role::Follower) {
         err = role() == Role::Deposed ? "this node was deposed and has to restart"
@@ -303,6 +309,7 @@ bool QuorumCore::win(std::string& err) {
     std::string voters;
     for (const std::string& v : votes_) voters += (voters.empty() ? "\"" : ",\"") + v + "\"";
     termStart_ = sink_.last().index + 1;
+    acked_.clear();   // a witness may have led before
     trace("Elect", ",\"voters\":[" + voters + "],\"len\":" + num(termStart_ - 1));
     // What a failed attempt left in the journal is not known to be durable, so
     // this node may not vouch for it to another primary either.
@@ -323,7 +330,7 @@ void QuorumCore::giveUp() {
 void QuorumCore::acked(const std::string& replica, const repl::AppendReply& reply) {
     if (role() != Role::Primary || reply.term != term() || !reply.matched || !knows(replica)) return;
     uint64_t& there = acked_[replica];
-    there = std::max(there, std::min(reply.at.index, journal_.durableIndex()));
+    there = std::max(there, std::min(reply.at.index, shippable()));
     advance();
 }
 
@@ -332,9 +339,14 @@ uint64_t QuorumCore::ackedBy(const std::string& replica) const {
     return it == acked_.end() ? 0 : it->second;
 }
 
+uint64_t QuorumCore::shippable() const {
+    const uint64_t durable = journal_.durableIndex();
+    return journalOnly_ ? std::min(durable, termStart_) : durable;
+}
+
 void QuorumCore::advance() {
     if (role() != Role::Primary) return;
-    const uint64_t durable = journal_.durableIndex();
+    const uint64_t durable = shippable();
     if (durable > traced_) {
         trace("Write", ",\"i\":" + num(durable) + ",\"rt\":" + num(term()));
         trace("Sync", ",\"i\":" + num(durable));

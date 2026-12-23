@@ -133,6 +133,7 @@ public:
             if (ready < 0 && errno == EINTR) continue;
             if (buf_.size() < have_ + 65536) buf_.resize(have_ + 65536);
             const ssize_t n = ready < 0 ? -1 : ::recv(fd_, buf_.data() + have_, 65536, 0);
+            if (n < 0 && ready > 0 && errno == EINTR) continue;
             if (n <= 0) {
                 close();
                 return -1;
@@ -248,6 +249,11 @@ public:
         std::vector<double> out;
         out.swap(rtt_);
         return out;
+    }
+    // The bytes of report `seq` as this client was sent them (keepHistory).
+    std::string reportBytes(uint64_t seq) const {
+        std::lock_guard<std::mutex> l(m_);
+        return seq == 0 || seq > history_.size() ? std::string{} : history_[seq - 1];
     }
     StreamTrack stream() const {
         std::lock_guard<std::mutex> l(m_);
@@ -372,6 +378,7 @@ private:
         stream_ = StreamTrack{};
         if (end > 0) stream_ = StreamTrack{end, digests_[end - 1]};
         digests_.resize(end);
+        history_.resize(end);
     }
 
     bool readUntil(uint64_t seq) {
@@ -540,7 +547,10 @@ private:
                              std::to_string(stream_.last));
             return;
         }
-        if (sh_.keepHistory) digests_.push_back(stream_.digest);
+        if (sh_.keepHistory) {
+            digests_.push_back(stream_.digest);
+            history_.emplace_back(reinterpret_cast<const char*>(&f.r), kReportBytes);
+        }
         sh_.cps.put(false, id_, stream_.last, stream_.digest);
         const auto it = orders_.find(f.r.orderId);
         if (it == orders_.end()) return;   // a cancel that raced its fill, or a crash-window id
@@ -664,7 +674,7 @@ private:
                 }
             }
             std::lock_guard<std::mutex> l(m_);
-            ModelOrder& o = orders_[q.orderId];
+            ModelOrder& o = orders_[OrderId{q.orderId}];   // a copy: `q` is packed
             o.symbol = sym;
             o.side = side;
             o.type = q.orderType;
@@ -760,6 +770,7 @@ private:
     mutable std::mutex m_;   // the model and the stream
     StreamTrack stream_;
     std::vector<uint64_t> digests_;   // stream_.digest at each number, from 1 (keepHistory)
+    std::vector<std::string> history_;   // each report's bytes, likewise
     std::vector<OrderId> acked_;      // (keepHistory)
     std::unordered_map<OrderId, ModelOrder> orders_;
     std::set<OrderId> cancelling_;

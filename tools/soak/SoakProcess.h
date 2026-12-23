@@ -94,7 +94,10 @@ inline std::string httpAsk(const char* method, uint16_t port, const std::string&
     std::string reply;
     if (::send(fd, req.data(), req.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(req.size())) {
         char buf[8192];
-        for (ssize_t n; (n = ::recv(fd, buf, sizeof buf, 0)) > 0;) reply.append(buf, size_t(n));
+        // Reading a journal closes an io_uring, which interrupts this on Linux:
+        // taken for the end, a promotion that succeeded had no answer.
+        for (ssize_t n; (n = ::recv(fd, buf, sizeof buf, 0)) > 0 || (n < 0 && errno == EINTR);)
+            if (n > 0) reply.append(buf, size_t(n));
     }
     ::close(fd);
     if (status && reply.rfind("HTTP/1.", 0) == 0) *status = std::atoi(reply.c_str() + 9);

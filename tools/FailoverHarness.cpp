@@ -401,6 +401,19 @@ bool Failover::resumeClients() {
     return true;
 }
 
+// Where `f` is not, byte for byte, the report its owner was sent. Empty if it is.
+std::string firstDifference(const std::string& sent, const Frame& f) {
+    const std::string now(reinterpret_cast<const char*>(&f.r), kReportBytes);
+    if (sent.empty() || sent == now) return {};
+    size_t at = 0;
+    while (sent[at] == now[at]) ++at;
+    char text[120];
+    std::snprintf(text, sizeof text, "report %llu differs first at byte %zu: sent %02x, node-b has %02x",
+                  static_cast<unsigned long long>(f.stream.streamSeq), at,
+                  static_cast<unsigned char>(sent[at]), static_cast<unsigned char>(now[at]));
+    return text;
+}
+
 // Items 6 and 7, from what node-b sends whoever asks.
 void Failover::judgeStreams() {
     for (auto& p : parts_) {
@@ -408,14 +421,19 @@ void Failover::judgeStreams() {
         std::set<OrderId> named;
         uint64_t end = 0;
         std::string err;
+        std::string differs;
         const StreamTrack live = p->stream();
         const StreamTrack again = readStreamFromZero(b_.engine.gatewayPort, "audit", kDropCopySecret,
                                                      p->id(), end, err,
-                                                     [&](const Frame& f) { named.insert(f.r.orderId); });
+                                                     [&](const Frame& f) {
+                                                         named.insert(f.r.orderId);
+                                                         if (differs.empty())
+                                                             differs = firstDifference(p->reportBytes(f.stream.streamSeq), f);
+                                                     });
         if (!err.empty()) fail("stream_unreadable", who + ": " + err);
         if (again.last != live.last || again.digest != live.digest)
             fail("stream_differs", who + ": saw " + std::to_string(live.last) + " reports, node-b has " +
-                                       std::to_string(again.last) + ", or their digests differ");
+                                       std::to_string(again.last) + (differs.empty() ? "" : "; " + differs));
         const auto& before = ackedByPrimary_[p->id()];
         const std::vector<OrderId> all = p->ackedOrders();
         for (size_t i = 0; i < all.size(); ++i) {

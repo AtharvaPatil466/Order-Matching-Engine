@@ -57,6 +57,9 @@ void check(const Frame& f) {
     case FrameType::Join:
     case FrameType::VoteRequest:
     case FrameType::VoteGrant:
+    case FrameType::Ask:
+    case FrameType::Tell:
+    case FrameType::TellBlank:
     case FrameType::Welcome: {
         Hello h;
         roundTrip(f, h, [&](const Hello& x) { return encode(f.type, x); });
@@ -88,6 +91,15 @@ void check(const Frame& f) {
         roundTrip(f, r, [](const AppendReply& x) { return encode(x); });
         break;
     }
+    case FrameType::CopyBegin: {
+        CopyBegin c;
+        if (roundTrip(f, c, [](const CopyBegin& x) { return encode(x); }))
+            require(c.covered.index <= c.through.index, "a copy that ends before its checkpoint");
+        break;
+    }
+    case FrameType::CopyData:   // a file's bytes, and a count nobody reads: no decoder
+    case FrameType::CopyAck:
+        break;
     }
 }
 
@@ -120,7 +132,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         }
         return 0;
     }
-    auto frame = newFrame(static_cast<FrameType>(data[0] % 12), size - 1);
+    // 0 and 17 are no types.
+    auto frame = newFrame(static_cast<FrameType>(data[0] % 18), size - 1);
     std::copy(data + 1, data + size, frame.begin() + static_cast<std::ptrdiff_t>(kFrameHeaderBytes));
     sealFrame(frame);
     in.feed(frame.data(), frame.size());

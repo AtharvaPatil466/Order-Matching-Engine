@@ -142,8 +142,9 @@ bool Standby::commit(uint64_t index, std::string& err) {
 bool Standby::truncateTo(uint64_t index, std::string& err) {
     if (!following(err)) return false;
     // A committed record is on a quorum, and every later primary has it (5.3).
-    // One that would cut it, or what these books hold, is not to be followed.
-    if (index < applied() || index < std::min(commitPoint_->committed(), last().index))
+    // One that would cut it is not to be followed. What these books hold is
+    // committed too, or in the checkpoint, which the journal does not cut.
+    if (index < std::min(commitPoint_->committed(), last().index))
         return stop("a cut after record " + std::to_string(index) +
                     " would drop a committed one (applied through " + std::to_string(applied()) +
                     ", committed through " + std::to_string(commitPoint_->committed()) + ")", err);

@@ -309,6 +309,12 @@ inline Case cleanCase() {
 }
 
 // Empty when every rule catches what it is for and nothing else in it.
+// A deposed node refuses all it is asked, a resume with the rest, and says to go
+// elsewhere: that is its duty, and says nothing of the reports it holds.
+inline bool refusedAsDeposed(const std::string& error) {
+    return error.find("no longer the primary") != std::string::npos;
+}
+
 inline std::string selfTest() {
     std::string bad;
     if (const Case c = cleanCase(); !check(c.h, c.nodes).empty())
@@ -353,6 +359,9 @@ inline std::string selfTest() {
     must("witness_spoke", [](Case& c) { c.h.witnessTook.push_back("node-c took a connection"); });
     must("two_primaries_in_term", [](Case& c) { c.h.elections.push_back({0, 2, 11}); });
     must("stream_broken", [](Case& c) { c.h.streamsBroken.push_back("x"); });
+    if (!refusedAsDeposed("this node is no longer the primary; reconnect") ||
+        refusedAsDeposed("resume point 9 is beyond the end of participant 7's stream (5)"))
+        bad += "a deposed node's refusal is not told from a lost stream\n";
     return bad;
 }
 

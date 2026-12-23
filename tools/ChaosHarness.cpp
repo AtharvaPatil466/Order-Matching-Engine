@@ -353,10 +353,11 @@ int Run::finish() {
     sleepSec(1);
     if (o_.cluster.phase1 && o_.quiet && fail_.counts().empty()) cluster_.standbyLevel(60);
     venue_.stop = true;
-    uint64_t unanswered = 0;
+    uint64_t unanswered = 0, resumesDeposed = 0;
     for (auto& c : clients_) {
         c->join();
         unanswered += c->unanswered;
+        resumesDeposed += c->resumesDeposed;
     }
     const std::vector<NodeEnd> nodes = cluster_.finish();
     const History h = rec_.copy();
@@ -378,6 +379,7 @@ int Run::finish() {
     out << "seed: " << o_.cluster.seed << "\nseconds of faults: " << o_.seconds << "\nnodes: "
         << (o_.cluster.phase1 ? "phase 1 pair" : o_.cluster.witness ? "two and a witness" : "three books")
         << "\nacknowledged: " << h.acks.size() << "\nunanswered: " << unanswered
+        << "\nresumes refused by a node deposed since the login: " << resumesDeposed
         << "\nreports heard: " << h.reports.size() << "\nfeed messages naming an order: " << h.md.size()
         << "\npromotions: " << cluster_.promotions << "\nstep-downs: " << cluster_.stepDowns
         << "\nvotes won with no quorum yet (asked again): " << cluster_.noQuorumYet

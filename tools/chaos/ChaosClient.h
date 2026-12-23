@@ -84,7 +84,7 @@ public:
     void join() {
         if (th_.joinable()) th_.join();
     }
-    std::atomic<uint64_t> unanswered{0}, refused{0}, logins{0};
+    std::atomic<uint64_t> unanswered{0}, refused{0}, logins{0}, resumesDeposed{0};
 
 private:
     void run() {
@@ -115,6 +115,11 @@ private:
             return false;
         }
         const Said s = ask(makeGatewayResume(id_, last_, nextRequest_++));
+        if (s == Said::Error && refusedAsDeposed(error_)) {   // deposed since the login
+            ++resumesDeposed;
+            conn_.close();
+            return false;
+        }
         if (s == Said::Error) {   // the node does not hold what another one told us
             rec_.streamBroken("participant " + std::to_string(id_) + " after report " +
                                std::to_string(last_) + " on node " + std::to_string(node_) + ": " + error_);

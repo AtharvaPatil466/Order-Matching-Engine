@@ -216,26 +216,28 @@ Ship(p, r, k) ==
        ELSE Receive(p, r, k)
 
 \* The primary commits through the highest entry of its own term that is
-\* durable on a quorum, and releases everything up to it.
+\* durable on a quorum, and releases everything up to it. Or up to an earlier
+\* one: it learns of an acknowledgement some time after the replica gave it, so
+\* what it knows to be committed may be behind what is.
 Committable(p, i) ==
-    \/ i = 0
-    \/ /\ (log[p][i].t = term[p] \/ BUG = "commit_old_term")
-       /\ \E Q \in Quorums : \A q \in Q :
-             IF q = p THEN durable[p] >= i ELSE ackSent[q][term[p]] >= i
+    /\ (log[p][i].t = term[p] \/ BUG = "commit_old_term")
+    /\ \E Q \in Quorums : \A q \in Q :
+          IF q = p THEN durable[p] >= i ELSE ackSent[q][term[p]] >= i
 
-Commit(p) ==
+CommitTo(p, i) ==
     /\ role[p] = "Primary"
-    /\ LET i == CHOOSE i \in 0..Len(log[p]) :
-                    Committable(p, i) /\ \A j \in (i + 1)..Len(log[p]) : ~Committable(p, j)
-       IN /\ i > commit[p]
-          /\ commit' = [commit EXCEPT ![p] = i]
-          \* only an entry's first release is kept: a later one is in a later term
-          /\ acked'  = acked \cup {[i |-> j, e |-> log[p][j], t |-> term[p]] :
-                                    j \in {j \in 1..i : \A a \in acked : a.i # j \/ a.e # log[p][j]}}
-          /\ ackers' = ackers \cup {<<term[p], p>>}
-          /\ lateAcked' = (lateAcked \/ \E j \in 1..i : /\ <<j, log[p][j]>> \in late
-                                                      /\ log[p][j].t = term[p])
+    /\ i \in (commit[p] + 1)..Len(log[p])
+    /\ \E j \in i..Len(log[p]) : Committable(p, j)
+    /\ commit' = [commit EXCEPT ![p] = i]
+    \* only an entry's first release is kept: a later one is in a later term
+    /\ acked'  = acked \cup {[i |-> j, e |-> log[p][j], t |-> term[p]] :
+                              j \in {j \in 1..i : \A a \in acked : a.i # j \/ a.e # log[p][j]}}
+    /\ ackers' = ackers \cup {<<term[p], p>>}
+    /\ lateAcked' = (lateAcked \/ \E j \in 1..i : /\ <<j, log[p][j]>> \in late
+                                                /\ log[p][j].t = term[p])
     /\ UNCHANGED <<term, role, log, durable, synced, book, ackSent, elected, late, cut>>
+
+Commit(p) == \E i \in 1..MaxLen : CommitTo(p, i)
 
 \* A replica's book takes the next committed entry.
 Apply(r) ==

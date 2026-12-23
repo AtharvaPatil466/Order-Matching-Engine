@@ -155,11 +155,13 @@ public:
     bool askPromote(int i, std::string& said) {
         int code = 0;
         Node& n = node(i);
+        const double asked = monoSec();
         said = soak::httpAsk("POST", n.engine.adminPort, "/promote", n.engine.token,
                              cfg_.phase1 ? "old primary is dead" : "", &code);
         if (code == 200) {
             rec_.elected(i, uint64_t(soak::jsonNum(said, "term")), monoSec());
             ++promotions;
+            slowestPromotion = std::max(slowestPromotion, monoSec() - asked);
         }
         said = std::to_string(code) + " " + said;
         noQuorumYet += said.find(", but no quorum") != std::string::npos;
@@ -293,6 +295,7 @@ public:
 
     std::atomic<uint64_t> promotions{0}, stepDowns{0}, blockedByWitness{0};
     std::atomic<uint64_t> failovers{0};     // promotions asked for during a fault
+    double slowestPromotion = 0;            // seconds; the vote and a quorum for the term's first record
     std::atomic<uint64_t> noQuorumYet{0};   // answers "won the vote, but no quorum has its first record"
 
 private:

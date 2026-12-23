@@ -64,11 +64,13 @@ def complete(events):
     A line is written after its step, so the last step before a kill may be
     missing. The restart says how long the journal was: that is the step.
     """
-    out, role, length, step_down = [], "Replica", 0, None
+    out, role, length, step_down, term = [], "Replica", 0, None, 1
     for e in events:
         a = e["a"]
         if a == "Restart":
             extra = dict(ts=e["ts"], n=e["n"], where=e["where"] + " (before the kill)")
+            if e["t"] > term:   # durable before it was told of; somebody must have asked for it
+                out.append(dict(extra, ts=out[-1]["ts"] if out else e["ts"], a="Hear", t=e["t"]))
             if e["len"] > length and role == "Primary":
                 out += [dict(extra, a="Write", t=out[-1]["t"], i=e["len"]), dict(extra, a="Sync", t=out[-1]["t"])]
             elif e["len"] > length and role == "Deposed":
@@ -89,6 +91,7 @@ def complete(events):
             length = e["i"]
         if a == "Receive":
             length = e["dur"]
+        term = max(term, e["t"])
         out.append(e)
     return out
 
@@ -636,6 +639,7 @@ def self_test():
         "a second primary in the term": lambda l: l + [dict(ts=999, a="Elect", n="c", t=3, voters=["b", "c"], len=901)],
         "a suffix that was not cut": change(dict(a="Receive", n="a", i=901), cut=0),
         "a cut nobody reports": change(dict(a="Receive", n="a", i=901), dur=960),
+        "a restart in a term nobody asked for": change(dict(a="Restart", n="a", t=3), t=9),
         "a restart in an older term": change(dict(a="Restart", n="b", len=905), t=2),
         "a record applied before it was committed": change(dict(a="Apply", n="c"), i=900),
         "records in a term nobody asked for": change(dict(a="Hear", n="c", t=2), t=7),
@@ -656,6 +660,9 @@ def self_test():
             why = verdict(story())
             print(f"  {'ok ' if not why else 'BAD'} the run as it was, {windows} lines a window {why}")
             failed += bool(why)
+        why = verdict(drop(a="Hear", n="a", t=3)(story()))
+        print(f"  {'ok ' if not why else 'BAD'} the run without the line a deposed primary had no time for {why}")
+        failed += bool(why)
         globals()["WINDOWS_A_RUN"] = 1            # and below, TLC runs again for each window
         for name, falsify in falsified.items():
             why = verdict(falsify(story()))

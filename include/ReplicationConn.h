@@ -39,7 +39,7 @@ using Next = FrameReader::Next;
 
 // Unparsed input kept per connection before reading stops: a few full batches.
 inline constexpr size_t kMaxBuffered = 1u << 20;
-// How long an end that refused waits for the other to read why.
+// How long an end that said its last waits for the other to read why.
 inline constexpr milliseconds kGoodbye{1000};
 inline constexpr milliseconds kStalledPoll{100};
 
@@ -171,7 +171,10 @@ public:
     // Say why, and give the peer time to read it: closing a socket with unread
     // input resets the connection, and the reason with it.
     void refuse(uint64_t term, const std::string& reason) {
-        queue(repl::encode(repl::Refuse{term, reason}));
+        lastWords(repl::encode(repl::Refuse{term, reason}));
+    }
+    void lastWords(std::vector<uint8_t> frame) {
+        queue(std::move(frame));
         const auto deadline = Clock::now() + kGoodbye;
         bool said = false;
         while (!stop_.raised() && Clock::now() < deadline) {

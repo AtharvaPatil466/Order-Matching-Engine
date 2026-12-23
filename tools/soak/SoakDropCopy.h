@@ -95,12 +95,12 @@ private:
         std::lock_guard<std::mutex> l(m_);
         // A drop copy hears live reports from its login on; a participant's
         // before its resume's Ack are in the replay that follows it.
-        if (!resumed_.count(f.stream.participant)) {
+        if (!resumed_.count(ParticipantId{f.stream.participant})) {
             ++preResumeDropped;
             return;
         }
         ++reports;
-        StreamTrack& s = streams_[f.stream.participant];
+        StreamTrack& s = streams_[ParticipantId{f.stream.participant}];
         if (!s.apply(f.stream.streamSeq, f.r)) {
             sh_.fail.add(f.stream.streamSeq <= s.last ? "drop_copy_duplicate" : "drop_copy_gap",
                          "participant " + std::to_string(f.stream.participant) + " got " +
@@ -122,9 +122,11 @@ private:
 
 // Read one participant's whole stream from 0 on a fresh session (reconnecting
 // if the port cuts it), and return its track. `user` may be a drop copy.
+// `each`, if given, sees every report.
 inline StreamTrack readStreamFromZero(uint16_t port, const std::string& user,
                                       const std::string& secret, ParticipantId p,
-                                      uint64_t& end, std::string& err) {
+                                      uint64_t& end, std::string& err,
+                                      const std::function<void(const Frame&)>& each = {}) {
     StreamTrack t;
     Conn conn;
     end = 0;
@@ -160,6 +162,7 @@ inline StreamTrack readStreamFromZero(uint16_t port, const std::string& user,
             err = "gap or duplicate at " + std::to_string(f.stream.streamSeq);
             return t;
         }
+        if (each) each(f);
     }
     err = "did not finish within 30 minutes";
     return t;

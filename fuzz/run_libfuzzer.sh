@@ -6,8 +6,9 @@
 #   ./fuzz/run_libfuzzer.sh                     # fuzz_gateway_engine, 30 s
 #   ./fuzz/run_libfuzzer.sh gateway 60          # 60-second timeout
 #   ./fuzz/run_libfuzzer.sh gateway 0 corpus/   # use a specific corpus dir
+#   ./fuzz/run_libfuzzer.sh replication 60      # fuzz_replication_frames
 #
-# Without a corpus dir, seeds are generated into build-libfuzzer/gw-corpus.
+# Without a corpus dir, seeds are generated into build-libfuzzer/<target>-corpus.
 #
 # After the run, crashes (if any) are written to fuzz/crashes/<target>/
 # and can be replayed with:
@@ -21,16 +22,17 @@ BUILD_DIR="$PROJECT_ROOT/build-libfuzzer"
 
 TARGET_SHORT="${1:-gateway}"
 TIMEOUT="${2:-30}"
-CORPUS="${3:-$BUILD_DIR/gw-corpus}"
+CORPUS="${3:-$BUILD_DIR/$TARGET_SHORT-corpus}"
 
 case "$TARGET_SHORT" in
-    gateway)   TARGET=fuzz_gateway_engine ;;
+    gateway)     TARGET=fuzz_gateway_engine ;;
+    replication) TARGET=fuzz_replication_frames ;;
     *)
-        echo "unknown target: $TARGET_SHORT (gateway)"
+        echo "unknown target: $TARGET_SHORT (gateway, replication)"
         exit 2
         ;;
 esac
-[ -d "$CORPUS" ] || python3 fuzz/gen_gateway_seeds.py "$CORPUS"
+[ -d "$CORPUS" ] || python3 "fuzz/gen_${TARGET_SHORT}_seeds.py" "$CORPUS"
 
 # --- Locate a libFuzzer-capable clang -------------------------------------
 

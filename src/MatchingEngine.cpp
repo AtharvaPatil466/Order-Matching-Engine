@@ -275,6 +275,7 @@ void MatchingEngine::leave(size_t threadIndex) {
 // RMWs for `submitted`. If they ever show up in a profile, fold the closed bit
 // into `submitted` itself (bump before the push, undo on failure) — that needs
 // waitForDrain and the worker backstop to tolerate the undo.
+thread_local MatchingEngine::Step* MatchingEngine::tlsStep_ = nullptr;
 thread_local uint64_t MatchingEngine::tlsQueuedEnd_ = 0;
 
 bool MatchingEngine::enqueueSafe(size_t threadIndex, const OrderRequest& req) {
@@ -546,6 +547,7 @@ void MatchingEngine::startAsync(size_t numThreads, size_t queueSize) {
     // resetting the old engine-wide totals used to do here.
     threadStats_ = std::make_unique<ThreadStats[]>(numThreads_);
     e2eLatency_ = std::make_unique<LatencyTracker[]>(numThreads_);
+    steps_ = std::make_unique<Step[]>(numThreads_);
     queueWakeups_ = std::make_unique<std::atomic<uint64_t>[]>(numThreads_);
 
     requestQueues_.clear();
@@ -828,6 +830,7 @@ void MatchingEngine::waitForDrain() {
 
 void MatchingEngine::workerLoop(size_t threadIndex) {
     pinCurrentThreadToCore(workerCpus_[threadIndex], threadIndex);
+    tlsStep_ = &steps_[threadIndex];
 
     OrderRequest req{};
     size_t idleSpins = 0;
@@ -846,8 +849,16 @@ void MatchingEngine::workerLoop(size_t threadIndex) {
                 break;
             }
 
+            Step& step = *tlsStep_;
+            step.cause = {};
+            step.first = step.last = 0;
+            step.control = req.type != OrderRequest::Type::NewOrder &&
+                           req.type != OrderRequest::Type::Cancel &&
+                           req.type != OrderRequest::Type::Modify &&
+                           req.type != OrderRequest::Type::CancelReplace;
             processRequest(threadIndex, req);
             if (stepEndHook_) stepEndHook_(threadIndex);
+            if (step.last != 0) closeStep(threadIndex);
             if (req.ingressTsc != 0) {
                 // Stamp end with the same cheap counter, then convert the tick
                 // delta to ns ONCE here (metrics write, off the matching path).
@@ -1012,6 +1023,7 @@ void MatchingEngine::restoreCounters(OrderBook* book, const JournalEntry& e) {
         if (uint64_t start = 0; countersVolatilityClock(e, start))
             book->restoreVolatilityClock(start);
         book->restorePrices({e.price, e.newPrice, e.newQty});
+        book->restoreNextEventSequence(countersNextEvent(e));
     }
     // The flag only: the sweep's cancels are journaled records of their own.
     if (bool engaged = false; countersKillSwitch(e, engaged))
@@ -1087,7 +1099,56 @@ bool MatchingEngine::appendFirst(Append&& append, uint64_t& appendOrdinal) {
     if (journal_->halted()) return false;
     append(*journal_);
     appendOrdinal = journal_->entriesAppended();
+    noteRecordLocked();
     return !journal_->halted();
+}
+
+// The record just appended, for whoever puts events in journal order. Two
+// stores on the worker's own line; the sync path has no step.
+void MatchingEngine::noteRecordLocked(bool causesWhatFollows) {
+    const uint64_t index = journal_->lastIndex();
+    if (journal_->syncPolicy() == Journal::SyncPolicy::Immediate && !journal_->halted())
+        durableIndex_.store(index, std::memory_order_release);
+    Step* step = tlsStep_;
+    if (!step) return;
+    if (causesWhatFollows) step->cause = {index, journal_->lastTimestamp()};
+    step->last = index;
+    if (step->first == 0) step->first = index;
+    if (step->control || step->first == index) step->open.store(index, std::memory_order_release);
+}
+
+MatchingEngine::RecordRef MatchingEngine::currentRecord() const {
+    return tlsStep_ ? tlsStep_->cause : RecordRef{};
+}
+
+MatchingEngine::StepRecords MatchingEngine::stepRecords() const {
+    if (!tlsStep_) return {};
+    return {tlsStep_->first, tlsStep_->last, tlsStep_->control};
+}
+
+// Not the cause of what follows: each such update gets a record of its own.
+MatchingEngine::RecordRef MatchingEngine::recordOutcome(SymbolId symbol, const OrderUpdate& u) {
+    RecordRef ref{kNeverDurable, 0};
+    if (!journal_) return {};
+    {
+        std::lock_guard<std::mutex> lock(journalMutex_);
+        if (journal_->halted()) return ref;
+        journal_->logOutcome(symbol, u);
+        noteRecordLocked(/*causesWhatFollows=*/false);
+        if (journal_->halted()) return ref;
+        ref = {journal_->lastIndex(), journal_->lastTimestamp()};
+    }
+    maybeTriggerAutoCheckpoint();   // async: only asks the checkpoint thread
+    return ref;
+}
+
+void MatchingEngine::syncDurableIndex() {
+    std::lock_guard<std::mutex> lock(journalMutex_);
+    if (!journal_) return;
+    journal_->flush();
+    if (!journal_->halted())
+        durableIndex_.store(journal_->lastIndex() - journal_->pendingEntries(),
+                            std::memory_order_release);
 }
 
 void MatchingEngine::processRequest(size_t threadIndex, const OrderRequest& req) {
@@ -1575,8 +1636,10 @@ void MatchingEngine::reportAmendOutcome(OrderBook& book, OrderId id, RejectReaso
 }
 
 bool MatchingEngine::journalCancel(OrderId id, SymbolId symbolId, uint64_t& appendOrdinal) {
-    return !journal_ ||
-           appendFirst([&](Journal& j) { j.logCancelOrder(id, symbolId); }, appendOrdinal);
+    if (!journal_) return true;
+    const bool ok = appendFirst([&](Journal& j) { j.logCancelOrder(id, symbolId); }, appendOrdinal);
+    if (tlsStep_) tlsStep_->cause.cancel = true;
+    return ok;
 }
 
 // A new order, recorded before it is applied, as a cancel is: the book calls
@@ -2763,7 +2826,9 @@ MarketDataSnapshot MatchingEngine::getSnapshot(SymbolId symbolId, size_t depth) 
 // as they did. Caller holds journalMutex_.
 void MatchingEngine::logBreakerTrip(SymbolId symbolId, TradingState before,
                                     TradingState after) {
-    if (after != before) journal_->logTradingState(symbolId, after);
+    if (after == before) return;
+    journal_->logTradingState(symbolId, after);
+    noteRecordLocked();   // the step is not durable without it
 }
 
 // Session control. Each transition and uncross is applied by the book's
@@ -2955,10 +3020,7 @@ bool MatchingEngine::syncJournalForReports() {
     if (!journal_) return true;
     // Immediate synced each append before it returned; anything else may
     // still hold this request's entries in a batch.
-    if (journal_->syncPolicy() != Journal::SyncPolicy::Immediate) {
-        std::lock_guard<std::mutex> lock(journalMutex_);
-        journal_->flush();
-    }
+    if (journal_->syncPolicy() != Journal::SyncPolicy::Immediate) syncDurableIndex();
     return !journal_->halted();
 }
 
@@ -2970,6 +3032,7 @@ void MatchingEngine::commitJournalIfDue() {
 bool MatchingEngine::enableJournal(const std::string& path, Journal::SyncPolicy policy) {
     std::lock_guard<std::mutex> lock(journalMutex_);
     journal_ = std::make_unique<Journal>(path, policy, 64);
+    durableIndex_.store(journal_->lastIndex(), std::memory_order_release);
     return !journal_->recoveryFailed();
 }
 
@@ -3003,7 +3066,22 @@ OrderBook* MatchingEngine::bookHoldingOrder(SymbolId recorded, OrderId orderId) 
     return nullptr;
 }
 
-size_t MatchingEngine::replayJournal() {
+// The update an Outcome record carries. A non-zero sequenceNumber says only
+// that the live event drew one (OrderBook::replayOutcome draws it again).
+static OrderUpdate journaledOutcome(const JournalEntry& e) {
+    OrderUpdate u{};
+    u.orderId = e.orderId;
+    u.status = static_cast<OrderStatus>(e.displayQty);
+    u.filledQty = e.newQty;
+    u.remainingQty = e.quantity;
+    u.lastFillPrice = e.price;
+    u.rejectReason = static_cast<RejectReason>(e.minQty);
+    u.timestamp = e.timestamp;
+    u.sequenceNumber = e.hidden ? 1 : 0;
+    return u;
+}
+
+size_t MatchingEngine::replayJournal(bool finish) {
     if (!journal_) {
         return 0;
     }
@@ -3014,25 +3092,65 @@ size_t MatchingEngine::replayJournal() {
         entries = journal_->readAll(true, true);
     }
     replayScansAllBooks_ = journal_->contentEpoch() == JOURNAL_EPOCH_LEGACY;
-    const size_t applied = replayEntries(entries);
-    replayScansAllBooks_ = true;
+    // Counted back from the end: a checkpoint's own records, at the front, may
+    // have no index, and cause no report.
+    const uint64_t last = journal_->lastIndex();
+    replayBase_ = static_cast<int64_t>(last) - static_cast<int64_t>(entries.size());
+    if (replayListener_) {
+        // A checkpoint's own records have no index. A v3 file keeps none, so
+        // there it is guessed from what only a checkpoint writes, and a kill
+        // switch record, which looks like a book's counters, passes for one.
+        const bool indexed = journal_->formatVersion() == JOURNAL_FORMAT_CURRENT;
+        const bool image = std::any_of(entries.begin(), entries.end(), [&](const JournalEntry& e) {
+            if (indexed) return e.logIndex == 0;
+            return e.entryType == JournalEntry::Type::Snapshot ||
+                   e.entryType == JournalEntry::Type::Position ||
+                   (e.entryType == JournalEntry::Type::Counters &&
+                    e.quantity == 0);   // a book's, not a sequence lease
+        });
+        replayListener_->onReplayBegin(last, replayBase_ == 0 && !image);
+    }
+    const size_t applied = applyEntries(entries);
+    replayBase_ = 0;
+    if (finish) finishReplay();
     return applied;
 }
 
 size_t MatchingEngine::replayEntries(const std::vector<JournalEntry>& entries) {
+    const size_t applied = applyEntries(entries);
+    finishReplay();
+    return applied;
+}
+
+size_t MatchingEngine::applyEntries(const std::vector<JournalEntry>& entries) {
+    beginReplay();
+    size_t replayed = 0;
+    uint64_t lastSequence = 0;
+    for (const auto& entry : entries) {
+        if (entry.sequenceNumber <= lastSequence) {
+            continue;
+        }
+        lastSequence = entry.sequenceNumber;
+        if (applyRecord(static_cast<uint64_t>(std::max<int64_t>(
+                            0, replayBase_ + (&entry - entries.data()) + 1)), entry))
+            ++replayed;
+    }
+    return replayed;
+}
+
+void MatchingEngine::beginReplay() {
     // Replay drives the books from this thread. With workers running that
     // would change their books under them: in async mode only the owning
     // worker mutates a book. Recovery runs before startAsync (bootJournal).
     if (async_)
-        throw std::logic_error("replayEntries: replay before startAsync, not while the workers run");
+        throw std::logic_error("beginReplay: replay before startAsync, not while the workers run");
+    if (!replayed_.empty()) return;   // already in it: the listeners are saved once
     for (SymbolId symbolId : symbolIds_) {
-        if (auto* book = getOrderBook(symbolId)) {
-            book->setReplayMode(true);
-        }
+        if (auto* book = getOrderBook(symbolId)) beginReplay(*book);
     }
+}
 
-    size_t replayed = 0;
-    uint64_t lastSequence = 0;
+bool MatchingEngine::applyRecord(uint64_t index, const JournalEntry& entry) {
     // The live engine journals an order only once the book admitted it, and a
     // modify or replace only once it applied, so replay refusing one means the
     // recovered book is not the journaled one: a band narrowed since, a pool
@@ -3053,143 +3171,175 @@ size_t MatchingEngine::replayEntries(const std::vector<JournalEntry>& entries) {
                          .kv("reason", (long long)static_cast<int>(why)));
     };
 
-    for (const auto& entry : entries) {
-        if (entry.sequenceNumber <= lastSequence) {
-            continue;
-        }
-        lastSequence = entry.sequenceNumber;
-        applied = true;
+    if (replayListener_) replayListener_->onReplayRecord(index, entry);
 
-        switch (entry.entryType) {
-        case JournalEntry::Type::AddOrder: {
-            auto* book = getOrderBook(entry.symbolId);
-            if (!book) {
-                addSymbol(entry.symbolId);
-                book = getOrderBook(entry.symbolId);
-                if (book) {
-                    book->setReplayMode(true);
-                }
-            }
+    switch (entry.entryType) {
+    case JournalEntry::Type::AddOrder: {
+        auto* book = getOrderBook(entry.symbolId);
+        if (!book) {
+            addSymbol(entry.symbolId);
+            book = getOrderBook(entry.symbolId);
             if (book) {
-                const AddOrderResult result =
-                    book->addOrder(entry.orderId, entry.participantId, entry.side,
+                beginReplay(*book);
+            }
+        }
+        if (book) {
+            const AddOrderResult result =
+                book->addOrder(entry.orderId, entry.participantId, entry.side,
+                               entry.price, entry.quantity, entry.orderType,
+                               entry.stopPrice, entry.displayQty, entry.timeInForce,
+                               entry.expiryTime, entry.stopLimitPrice, entry.pegType,
+                               entry.pegOffset, entry.trailAmount, entry.minQty,
+                               entry.hidden);
+            if (const auto* why = std::get_if<RejectReason>(&result)) refuse(entry, *why);
+        }
+        break;
+    }
+    case JournalEntry::Type::CancelOrder: {
+        if (auto* book = bookHoldingOrder(entry.symbolId, entry.orderId)) {
+            book->cancelOrder(entry.orderId);
+        }
+        break;
+    }
+    case JournalEntry::Type::ModifyOrder: {
+        RejectReason why = RejectReason::OrderNotFound;
+        auto* book = bookHoldingOrder(entry.symbolId, entry.orderId);
+        if (!book || !book->modifyOrder(entry.orderId, entry.newQty, why))
+            refuse(entry, why);
+        else
+            reportAmendOutcome(*book, entry.orderId, why);   // as the worker tells it
+        break;
+    }
+    case JournalEntry::Type::CancelReplace: {
+        RejectReason why = RejectReason::OrderNotFound;
+        auto* book = bookHoldingOrder(entry.symbolId, entry.orderId);
+        if (!book || !book->cancelReplace(entry.orderId, entry.newPrice,
+                                          journaledReplaceTotal(
+                                              entry, book->getOrder(entry.orderId)->cumQty),
+                                          why))
+            refuse(entry, why);
+        break;
+    }
+    case JournalEntry::Type::TradingStateChange:
+    case JournalEntry::Type::Uncross: {
+        auto* book = getOrderBook(entry.symbolId);
+        if (!book) {
+            addSymbol(entry.symbolId);
+            book = getOrderBook(entry.symbolId);
+            if (book) {
+                beginReplay(*book);
+            }
+        }
+        if (book) applySessionRecord(*book, entry);
+        break;
+    }
+    case JournalEntry::Type::Counters: {
+        auto* book = entry.orderId != 0 ? getOrderBook(entry.symbolId) : nullptr;
+        if (!book && entry.orderId != 0) {
+            addSymbol(entry.symbolId);
+            book = getOrderBook(entry.symbolId);
+            if (book) {
+                beginReplay(*book);
+            }
+        }
+        restoreCounters(book, entry);
+        break;
+    }
+    case JournalEntry::Type::Position: {
+        auto* book = getOrderBook(entry.symbolId);
+        if (!book) {
+            addSymbol(entry.symbolId);
+            book = getOrderBook(entry.symbolId);
+            if (book) {
+                beginReplay(*book);
+            }
+        }
+        if (book) applyPositionRecord(*book, entry);
+        break;
+    }
+    case JournalEntry::Type::Outcome: {
+        if (auto* book = getOrderBook(entry.symbolId))
+            book->replayOutcome(journaledOutcome(entry));
+        break;
+    }
+    case JournalEntry::Type::Snapshot: {
+        auto* book = getOrderBook(entry.symbolId);
+        if (!book) {
+            addSymbol(entry.symbolId);
+            book = getOrderBook(entry.symbolId);
+            if (book) {
+                beginReplay(*book);
+            }
+        }
+        if (book && (entry.newQty & SNAPSHOT_PEG_QUEUE)) {
+            book->restorePegQueue(entry.orderId);
+        } else if (book && (entry.newQty & SNAPSHOT_LOC_QUEUE)) {
+            book->restoreLocQueue(entry.orderId);
+        } else if (book && !book->getOrder(entry.orderId)) {
+            // Put back, not re-admitted: see OrderBook::restoreOrder.
+            const RejectReason why =
+                book->restoreOrder(entry.orderId, entry.participantId, entry.side,
                                    entry.price, entry.quantity, entry.orderType,
                                    entry.stopPrice, entry.displayQty, entry.timeInForce,
                                    entry.expiryTime, entry.stopLimitPrice, entry.pegType,
                                    entry.pegOffset, entry.trailAmount, entry.minQty,
-                                   entry.hidden);
-                if (const auto* why = std::get_if<RejectReason>(&result)) refuse(entry, *why);
+                                   entry.hidden, snapshotArrivalSeq(entry));
+            if (why != RejectReason::None) {
+                applied = false;
+                ++restoreRefusals_;
+                obSink().log(obEvent("checkpoint_restore_refused", LogSeverity::Error)
+                                 .kv("symbol", (long long)entry.symbolId)
+                                 .kv("order", (unsigned long long)entry.orderId)
+                                 .kv("price", (long long)entry.price)
+                                 .kv("reason", (long long)static_cast<int>(why)));
+                break;
             }
-            break;
+            if (entry.newQty & SNAPSHOT_STOP_ELECTED)
+                book->restoreStopElection(entry.orderId, entry.stopPrice);
+            else
+                book->restoreTrailingStop(entry.orderId, entry.stopPrice);
+            book->restoreExecutedQty(entry.orderId, snapshotCumQty(entry));
+            book->restoreIcebergSlice(entry.orderId, snapshotIcebergSlice(entry));
         }
-        case JournalEntry::Type::CancelOrder: {
-            if (auto* book = bookHoldingOrder(entry.symbolId, entry.orderId)) {
-                book->cancelOrder(entry.orderId);
-            }
-            break;
-        }
-        case JournalEntry::Type::ModifyOrder: {
-            RejectReason why = RejectReason::OrderNotFound;
-            auto* book = bookHoldingOrder(entry.symbolId, entry.orderId);
-            if (!book || !book->modifyOrder(entry.orderId, entry.newQty, why))
-                refuse(entry, why);
-            break;
-        }
-        case JournalEntry::Type::CancelReplace: {
-            RejectReason why = RejectReason::OrderNotFound;
-            auto* book = bookHoldingOrder(entry.symbolId, entry.orderId);
-            if (!book || !book->cancelReplace(entry.orderId, entry.newPrice,
-                                              journaledReplaceTotal(
-                                                  entry, book->getOrder(entry.orderId)->cumQty),
-                                              why))
-                refuse(entry, why);
-            break;
-        }
-        case JournalEntry::Type::TradingStateChange:
-        case JournalEntry::Type::Uncross: {
-            auto* book = getOrderBook(entry.symbolId);
-            if (!book) {
-                addSymbol(entry.symbolId);
-                book = getOrderBook(entry.symbolId);
-                if (book) {
-                    book->setReplayMode(true);
-                }
-            }
-            if (book) applySessionRecord(*book, entry);
-            break;
-        }
-        case JournalEntry::Type::Counters: {
-            auto* book = entry.orderId != 0 ? getOrderBook(entry.symbolId) : nullptr;
-            if (!book && entry.orderId != 0) {
-                addSymbol(entry.symbolId);
-                book = getOrderBook(entry.symbolId);
-                if (book) {
-                    book->setReplayMode(true);
-                }
-            }
-            restoreCounters(book, entry);
-            break;
-        }
-        case JournalEntry::Type::Position: {
-            auto* book = getOrderBook(entry.symbolId);
-            if (!book) {
-                addSymbol(entry.symbolId);
-                book = getOrderBook(entry.symbolId);
-                if (book) {
-                    book->setReplayMode(true);
-                }
-            }
-            if (book) applyPositionRecord(*book, entry);
-            break;
-        }
-        case JournalEntry::Type::Snapshot: {
-            auto* book = getOrderBook(entry.symbolId);
-            if (!book) {
-                addSymbol(entry.symbolId);
-                book = getOrderBook(entry.symbolId);
-                if (book) {
-                    book->setReplayMode(true);
-                }
-            }
-            if (book && (entry.newQty & SNAPSHOT_PEG_QUEUE)) {
-                book->restorePegQueue(entry.orderId);
-            } else if (book && (entry.newQty & SNAPSHOT_LOC_QUEUE)) {
-                book->restoreLocQueue(entry.orderId);
-            } else if (book && !book->getOrder(entry.orderId)) {
-                // Put back, not re-admitted: see OrderBook::restoreOrder.
-                const RejectReason why =
-                    book->restoreOrder(entry.orderId, entry.participantId, entry.side,
-                                       entry.price, entry.quantity, entry.orderType,
-                                       entry.stopPrice, entry.displayQty, entry.timeInForce,
-                                       entry.expiryTime, entry.stopLimitPrice, entry.pegType,
-                                       entry.pegOffset, entry.trailAmount, entry.minQty,
-                                       entry.hidden, snapshotArrivalSeq(entry));
-                if (why != RejectReason::None) {
-                    applied = false;
-                    ++restoreRefusals_;
-                    obSink().log(obEvent("checkpoint_restore_refused", LogSeverity::Error)
-                                     .kv("symbol", (long long)entry.symbolId)
-                                     .kv("order", (unsigned long long)entry.orderId)
-                                     .kv("price", (long long)entry.price)
-                                     .kv("reason", (long long)static_cast<int>(why)));
-                    break;
-                }
-                if (entry.newQty & SNAPSHOT_STOP_ELECTED)
-                    book->restoreStopElection(entry.orderId, entry.stopPrice);
-                else
-                    book->restoreTrailingStop(entry.orderId, entry.stopPrice);
-                book->restoreExecutedQty(entry.orderId, snapshotCumQty(entry));
-                book->restoreIcebergSlice(entry.orderId, snapshotIcebergSlice(entry));
-            }
-            break;
-        }
-        }
-
-        if (applied) ++replayed;
+        break;
+    }
     }
 
+    return applied;
+}
+
+void MatchingEngine::finishReplay() {
+    endReplay();
     setReplayModeAllBooks(false);
-    return replayed;
+    replayScansAllBooks_ = true;
+}
+
+bool MatchingEngine::appendReplicated(std::span<const JournalEntry> entries, std::string& err) {
+    std::lock_guard<std::mutex> lock(journalMutex_);
+    if (async_ || !journal_) {
+        err = "this engine takes no records from another node";
+        return false;
+    }
+    const bool taken = journal_->appendReplicated(entries, err);
+    if (!journal_->halted())
+        durableIndex_.store(journal_->durableIndex(), std::memory_order_release);
+    return taken;
+}
+
+void MatchingEngine::beginReplay(OrderBook& book) {
+    replayed_.emplace_back(&book, book.eventListener());
+    book.setEventListener(replayListener_);
+    book.setEngineListener(nullptr);
+    book.setReplayMode(true);
+    book.setReplayEvents(true);
+}
+
+void MatchingEngine::endReplay() {
+    for (const auto& [book, listener] : replayed_) {
+        book->setEventListener(listener);
+        if (auto* own = ocoListeners_.find(book->getSymbolId())) book->setEngineListener(own->get());
+    }
+    replayed_.clear();
 }
 
 void MatchingEngine::setReplayModeAllBooks(bool replay) {
@@ -3348,6 +3498,7 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
 
     for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
         uint64_t appendsBefore = 0;
+        LogPosition covered;   // the journal's last entry at the same moment
 
         // Phase 1: a point-in-time copy of every resting order, under each
         // book's own lock and never holding journalMutex_. The lock order is
@@ -3374,7 +3525,7 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
         struct BookCounters {
             SymbolId symbolId; uint64_t nextTradeId; OrderBook::CheckpointPrices prices;
             uint64_t nextArrival; bool anchored; Price anchoredMin;
-            bool volatilityStarted; uint64_t volatilityStart;
+            bool volatilityStarted; uint64_t volatilityStart; uint64_t nextEvent;
         };
         std::vector<BookCounters> counters;
         std::vector<std::pair<SymbolId, OrderBook::ParticipantPosition>> positions;
@@ -3393,6 +3544,7 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
                     return;
                 }
                 appendsBefore = journal_->entriesAppended();
+                covered = journal_->lastPosition();
                 lease = sequenceLease_.load(std::memory_order_acquire);
                 killed = killSwitchActive_.load(std::memory_order_acquire);
             }
@@ -3411,10 +3563,12 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
                 uint64_t volatilityStart = 0;
                 const bool volatilityStarted = book->volatilityClockLocked(volatilityStart);
                 if (next > 1 || prices.lastTrade != 0 || prices.reference != 0 ||
-                    nextArrival > 1 || anchored || volatilityStarted)
+                    nextArrival > 1 || anchored || volatilityStarted ||
+                    book->nextEventSequence() > 1)
                     counters.push_back({symbolId, next, prices, nextArrival, anchored,
                                         anchoredMin, volatilityStarted,
-                                        volatilityStart});   // books that were used
+                                        volatilityStart,
+                                        book->nextEventSequence()});   // books that were used
                 if (book->getTradingState() != TradingState::Continuous || book->sessionBegun())
                     states.push_back({symbolId, book->getTradingState(), book->sessionBegun(),
                                       book->sessionDate(), book->preHaltState()});
@@ -3431,6 +3585,13 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
                     positions.emplace_back(symbolId, p);
                 });
             }
+        }
+
+        // A report not yet stored can be made again only from its record.
+        if (checkpointGate_ && !checkpointGate_(covered.index)) {
+            obSink().log(obEvent("checkpoint_refused_reports_unstored", LogSeverity::Error)
+                             .kv("through", (unsigned long long)covered.index));
+            return;
         }
 
         const auto writeSnapshot = [&](Journal& snapshotJournal) {
@@ -3462,7 +3623,7 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
                 snapshotJournal.logCounters(c.symbolId, c.nextTradeId, 0, c.prices.lastTrade,
                                             c.prices.reference, c.prices.lastTradeQty,
                                             c.nextArrival, c.anchored, c.anchoredMin,
-                                            c.volatilityStarted, c.volatilityStart);
+                                            c.volatilityStarted, c.volatilityStart, c.nextEvent);
             for (const auto& [symbolId, order] : resting) {
                 snapshotJournal.logSnapshot(order.id, order.participantId, symbolId,
                                             order.side, order.price, order.remainingQty,
@@ -3491,7 +3652,7 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
         // Phase 2: build the replacement OUTSIDE journalMutex_. Writing every
         // resting order plus a durability barrier is the expensive part, and
         // it touches nothing the live journal owns.
-        if (!journal_->prepareRewrite(writeSnapshot)) {
+        if (!journal_->prepareRewrite(writeSnapshot, covered)) {
             obSink().log(obEvent("checkpoint_prepare_failed", LogSeverity::Error)
                              .kv("orders", (unsigned long long)resting.size()));
             return;

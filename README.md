@@ -1,8 +1,9 @@
 # High-Performance Order Matching Engine
 
 > [!WARNING]
-> **Single node. Not production-ready.** There is no replication or failover: a
-> node recovers from its journal, and `--role` / `OB_NODE_ROLE` refuse to boot. <!-- claim:repl-refuses-role -->
+> **Not production-ready.** A node recovers from its journal. A second one can
+> follow it as a warm standby, asynchronously, and be promoted by an operator:
+> what was acknowledged and not yet shipped is lost, and nothing fails over by itself.
 > **One binary, one protocol.** `OrderEngine` is the only binary, and the native
 > binary protocol over TCP (`TcpGateway`) is its only order-entry protocol.
 > Started with `--journal`, it syncs each order to disk before acknowledging it. <!-- claim:gw-durable-ack -->
@@ -80,7 +81,7 @@ In `OrderEngine`, self-match prevention (cancel-incoming), the 5% circuit breake
 
 ### Reliability & Observability
 - **CRC-32 Journaling**: a journal replayed on boot <!-- claim:journal-replay-on-boot --> (one that does not decode is refused; a torn final write is cut off at boot and kept in `<journal>.torn`, never appended behind <!-- claim:journal-torn-tail -->), atomic checkpoint <!-- claim:checkpoint-atomic -->, and deterministic replay via virtual clock <!-- claim:gtd-replay -->. It is **not write-ahead**: the book applies an order before its entry is appended (`MatchingEngine.cpp`). `OrderEngine` syncs every entry and answers its order port, sends its execution reports and publishes its market data only after the worker has written it; the library's synchronous mode with durable client acks holds fills and order updates until the entry is synced. <!-- claim:gw-durable-events --> A write or sync error halts the journal, and from then on nothing changes a book: requests (the kill switch included) are refused `JournalHalted` and expiry and session sweeps are suspended until a restart (MatchingRules Rule 2.7). A checkpoint replaces the journal with a snapshot of resting orders, so it is not a retained history; monotonic `steady_clock` timestamps (NTP-skew-safe); stale `.tmp` cleanup on startup
-- **Single Node, Journal Recovery**: one `OrderEngine` and no replication or failover; a restart replays the journal. Replication was deleted rather than finished, and `--role` / `OB_NODE_ROLE` refuse to boot, saying so. Its replacement is designed, not built: [docs/HighAvailability.md](./docs/HighAvailability.md). <!-- claim:repl-refuses-role -->
+- **Journal Recovery, Optional Warm Standby**: a restart replays the journal. A second node can follow the first and be promoted by an operator; it follows asynchronously, so orders acknowledged and not yet shipped are lost with the first. The replicated journal that would lose none is designed, not built: [docs/HighAvailability.md](./docs/HighAvailability.md). The old `--role` / `OB_NODE_ROLE` refuse to boot, saying so. <!-- claim:repl-refuses-role -->
 - **Deterministic Sequencing**: a book's `MarketDataUpdate` events carry strictly increasing `sequenceNumber`s, and a subscriber that applies only them holds the book's depth <!-- claim:md-l2-sequence -->. `Trade` and `OrderUpdate` carry one too; no test holds either to an order
 - **GTD Virtual Clock**: `setExpiryClock(ClockFn)` seam for cross-day replay — DAY/GTD expirations are journaled and replayed identically <!-- claim:gtd-replay -->
 - **Structured Logging**: Pluggable `StructuredSink` API with `NullSink` (zero-cost default), `JsonStderrSink` (dev), and `CapturingSink` (tests)
@@ -216,7 +217,8 @@ The GitHub Actions workflow runs release tests and sanitizer tests on every push
 When `OB_ADMIN_TOKEN` (or `--admin-token`) is set, every endpoint except the
 k8s probes (`/health`, `/readyz`) requires `Authorization: Bearer <token>`
 (constant-time compare, 401 otherwise). <!-- claim:admin-auth --> The production compose fails closed
-if the token is unset.
+if the token is unset, and serves the port only as TLS, on the host's 127.0.0.1:8443
+(`docs/Runbook.md` §11, "Docker").
 
 The port listens on `127.0.0.1` unless `--admin-bind` / `OB_ADMIN_BIND` widens
 it. The Docker image sets `OB_ADMIN_BIND=0.0.0.0`, because a published port or
@@ -369,8 +371,10 @@ the new leaves), or the refusal's reason with the order unchanged
 Rule 2.6.
 <!-- claim:gw-exec-reports -->
 
-### Replication: removed
-`OrderEngine` runs as a single node and recovers from its journal. Primary/backup replication had no fencing, a promoted backup kept applying the old primary's stream, its send blocked the journal commit path and resync only added orders, so it was deleted rather than finished. `--role` / `OB_NODE_ROLE` still refuse to boot, so a deployment that sets one finds out at startup. <!-- claim:repl-refuses-role -->
+### Replication: a warm standby
+With `--replicate-listen` a primary ships its synced journal records to one standby (`--standby-of`), over mutual TLS in a sidecar. `POST /promote` makes the standby the primary, with the admin token, a body that says the old primary is dead, and no connection from it. <!-- claim:repl-promote-guarded --> It is asynchronous and operator-driven: the last records before a crash can be lost, and the old primary must be killed first (Runbook §10). Consensus is designed, not built (`docs/HighAvailability.md`).
+
+An earlier primary/backup replication had no fencing, a promoted backup kept applying the old primary's stream, its send blocked the journal commit path and resync only added orders, so it was deleted rather than finished. Its `--role` / `OB_NODE_ROLE` still refuse to boot, so a deployment that sets one finds out at startup. <!-- claim:repl-refuses-role -->
 
 ## 🧪 Verification
 
@@ -441,7 +445,7 @@ What is not done:
 | Auction uncross price discovery | ✅ Auction state machines implemented (PreOpen, AuctionOpen, AuctionClose, Halted, VolatilityAuction) and cross verified <!-- claim:auction-uncross --> | Volume-maximization algorithm: max-qty uncross implemented |
 | TSan coverage | CI runs the project tests under TSan (`scripts/tsan_soak.sh` loops them) | — |
 | Engine soak | `scripts/soak_test.sh short\|long` runs the real `OrderEngine` under order flow with kill -9 restarts and judges footprint, latency drift, loss counters, report streams and the book across restarts (Runbook §12). The short mode and a one-hour run have run in a Linux container; no 24h+ run yet | Clock time |
-| TLS on the admin port | Bearer token on every endpoint but `/health` and `/readyz`; plain HTTP, loopback by default | Design decision: reverse proxy vs mTLS |
+| TLS on the admin port | Bearer token on every endpoint but `/health` and `/readyz`; the engine speaks plain HTTP, loopback by default, and compose puts the stunnel sidecar in front of it (8443) | As the order port: native TLS would link OpenSSL into the engine |
 | TLS inside the engine | The order port is loopback-only with TLS in the shipped stunnel sidecar (`deploy/tls`); plaintext off loopback needs `--gateway-allow-plaintext`; ITCH over UDP is public data and stays unencrypted | Design decision: native TLS would link OpenSSL into the engine |
 | Regulatory submission (CAT / MiFID RTS 22) | Event pipeline + journal in place | Broker-dealer / venue registration |
 | Clearing integration (DTCC / OCC / CME) | Trade event surface in place | Clearing membership |

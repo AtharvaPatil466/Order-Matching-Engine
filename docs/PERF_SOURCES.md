@@ -54,11 +54,11 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 
 | Where | Numbers | Source | Raw artifact |
 |---|---|---|---|
-| README.md:54 | 1472 bytes | PARAM | n/a: not a measurement |
-| README.md:40,66 | 40% | CODE | the LMM/DMM floor constant |
-| README.md:61,63 | 5% | CODE | `cbThreshold_`, `marketProtectionPct_` |
-| README.md:105 | 143 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path A, median of five |
-| README.md:106 | 95 µs | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path D, median of five |
+| README.md:55 | 1472 bytes | PARAM | n/a: not a measurement |
+| README.md:41,67 | 40% | CODE | the LMM/DMM floor constant |
+| README.md:62,64 | 5% | CODE | `cbThreshold_`, `marketProtectionPct_` |
+| README.md:106 | 143 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path A, median of five |
+| README.md:107 | 95 µs | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path D, median of five |
 
 ### BENCHMARKS.md
 
@@ -261,24 +261,28 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 
 | Where | Numbers | Source | Raw artifact |
 |---|---|---|---|
-| Project_Overview.md:104,308 | 1 MiB | CODE | `TcpGateway::kMaxWriteBufBytes` |
-| Project_Overview.md:126 | 4 bytes | CODE | `ReportStore` index: one `uint32_t` record number per report |
-| Project_Overview.md:263 | 100 ms · 400k/s | PARAM | n/a: `SustainedLoadTest --max-backlog-ms` default and the offered rate |
-| Project_Overview.md:156 | ~41 ns | ARM-M3 | none: a property of the M3 clock |
-| Project_Overview.md:171 | 95% · 86% | NOT-PERF | line and branch coverage of `OrderBook.cpp`, measured by the adversarial review on `main` (its §8) |
-| Project_Overview.md:136 | 143 ns · 596 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path A, median of five |
-| Project_Overview.md:137 | 208 ns · 797 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path L, median of five |
-| Project_Overview.md:138 | 226 ns · 834 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path B, median of five |
-| Project_Overview.md:139 | 325 ns · 132 µs · 334–402k orders/s | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path C: median of five, and the range of the five throughputs |
-| Project_Overview.md:140 | 95 µs · 141–171 µs · 10.7–11.0k orders/s | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path D: median of five, and the ranges of the five |
-| Project_Overview.md:141 | 204 ns · 506 ns · 331 ns · 171 ns | X86-71B332F-VM | `results/71b332f…/realistic-flow.txt` |
-| Project_Overview.md:142 | 3.47 µs · 366 ns | X86-71B332F-VM | `results/71b332f…/cold-cache.txt` |
-| Project_Overview.md:143 | 8.8 µs · 2M ops/s · 3M ops/s · 58.0% · 995 µs · 4M ops/s | X86-71B332F-VM | `results/71b332f…/co-2000000.txt`, `co-3000000.txt`, `co-4000000.txt`, CO-corrected |
-| Project_Overview.md:144 | 50k/s · 400k/s · 20 s | X86-71B332F-VM | `results/71b332f…/sustained-50k.txt`, `sustained-400k.txt` |
-| Project_Overview.md:147 | 280 ns | X86-ADC7B5B-VM | review copy `benchx86/bench-x86-adc7b5b…/`, outside the repository: `honest-prod-*.txt` Path A |
-| Project_Overview.md:150 | 0.21 s · 4 KiB | X86-71B332F-VM | `results/71b332f…/env.txt`, the fdatasync probe |
-| Project_Overview.md:151 | 119 ns · 152 ns · 28.9k orders/s | X86-71B332F-VM | `results/71b332f…/honest-pgo-*.txt` and `honest-native-*.txt` Path A, median of five; `honest-native-3.txt` Path C |
-| Project_Overview.md:152 | 100 ms · 400k/s · 107k/s | PARAM, X86-ADC7B5B-VM | `SustainedLoadTest --max-backlog-ms` default and the offered rate; the decayed rate is from the review copy `benchx86/bench-x86-adc7b5b…/sustained-400k.txt`, outside the repository |
+| Project_Overview.md:106,321 | 1 MiB | CODE | `TcpGateway::kMaxWriteBufBytes` |
+| Project_Overview.md:135 | 4 bytes | CODE | `ReportStore` index: one `uint32_t` record number per report |
+| Project_Overview.md:353 | 16 bytes | CODE | `JournalEntry::term` and `logIndex`, two `uint64_t` |
+| Project_Overview.md:276 | 100 ms · 400k/s | PARAM | n/a: `SustainedLoadTest --max-backlog-ms` default and the offered rate |
+| Project_Overview.md:165 | ~41 ns | ARM-M3 | none: a property of the M3 clock |
+| Project_Overview.md:180 | 95% · 86% | NOT-PERF | line and branch coverage of `OrderBook.cpp`, measured by the adversarial review on `main` (its §8) |
+| Project_Overview.md:145 | 143 ns · 596 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path A, median of five |
+| Project_Overview.md:146 | 208 ns · 797 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path L, median of five |
+| Project_Overview.md:147 | 226 ns · 834 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path B, median of five |
+| Project_Overview.md:148 | 325 ns · 132 µs · 334–402k orders/s | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path C: median of five, and the range of the five throughputs |
+| Project_Overview.md:149 | 95 µs · 141–171 µs · 10.7–11.0k orders/s | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path D: median of five, and the ranges of the five |
+| Project_Overview.md:150 | 204 ns · 506 ns · 331 ns · 171 ns | X86-71B332F-VM | `results/71b332f…/realistic-flow.txt` |
+| Project_Overview.md:151 | 3.47 µs · 366 ns | X86-71B332F-VM | `results/71b332f…/cold-cache.txt` |
+| Project_Overview.md:152 | 8.8 µs · 2M ops/s · 3M ops/s · 58.0% · 995 µs · 4M ops/s | X86-71B332F-VM | `results/71b332f…/co-2000000.txt`, `co-3000000.txt`, `co-4000000.txt`, CO-corrected |
+| Project_Overview.md:153 | 50k/s · 400k/s · 20 s | X86-71B332F-VM | `results/71b332f…/sustained-50k.txt`, `sustained-400k.txt` |
+| Project_Overview.md:156 | 280 ns | X86-ADC7B5B-VM | review copy `benchx86/bench-x86-adc7b5b…/`, outside the repository: `honest-prod-*.txt` Path A |
+| Project_Overview.md:159 | 0.21 s · 4 KiB | X86-71B332F-VM | `results/71b332f…/env.txt`, the fdatasync probe |
+| Project_Overview.md:160 | 119 ns · 152 ns · 28.9k orders/s | X86-71B332F-VM | `results/71b332f…/honest-pgo-*.txt` and `honest-native-*.txt` Path A, median of five; `honest-native-3.txt` Path C |
+| Project_Overview.md:161 | 100 ms · 400k/s · 107k/s | PARAM, X86-ADC7B5B-VM | `SustainedLoadTest --max-backlog-ms` default and the offered rate; the decayed rate is from the review copy `benchx86/bench-x86-adc7b5b…/sustained-400k.txt`, outside the repository |
+| Project_Overview.md:103 | 60 s · 60 s | CODE | `TcpGateway::idleTimeout_` |
+| Project_Overview.md:370 | 60 s | CODE | `TcpGateway::idleTimeout_` |
+| Project_Overview.md:124,402 | 5 s · 256 MiB | CODE | `ReplicationShipperOptions::checkpointWait`, `checkpointHoldBytes` |
 
 ### docs/CapacityPlanning.md
 
@@ -306,33 +310,32 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 | docs/CapacityPlanning.md:73 | 280M ops/s · 25M ops/s | ESTIMATE | none |
 | docs/CapacityPlanning.md:75 | 2.80M ops/s | X86-D2E688C | pending `honest-pgo-*.txt`, `honest-native-*.txt` |
 | docs/CapacityPlanning.md:91 | 50–200 µs | ESTIMATE | none |
-| docs/CapacityPlanning.md:100,106,107,108,110 | 134 bytes | CODE | the code (`memory-probe.txt` prints the sizeof) |
-| docs/CapacityPlanning.md:102 | 24-100 bytes | WITHDRAWN | none |
-| docs/CapacityPlanning.md:109 | 24 bytes | CODE | the code |
-| docs/CapacityPlanning.md:115 | 100 bytes | ESTIMATE | none |
-| docs/CapacityPlanning.md:120 | ~10 MB · ~300 MB | ESTIMATE | none |
-| docs/CapacityPlanning.md:121 | ~150 MB · ~4.5 GB | ESTIMATE | none |
-| docs/CapacityPlanning.md:122 | ~1.5 GB · ~45 GB | ESTIMATE | none |
-| docs/CapacityPlanning.md:123 | ~15 GB · ~450 GB | ESTIMATE | none |
-| docs/CapacityPlanning.md:127 | 64 MiB | CODE | the code |
-| docs/CapacityPlanning.md:135 | ~1K-5K · ~438 µs · ~1-5 µs | ESTIMATE, X86-CI-JOURNAL, WITHDRAWN | journal-contention.yml, not bench-x86; `env.txt` records an O_DSYNC probe |
-| docs/CapacityPlanning.md:136 | 10K-100K | ESTIMATE | none |
-| docs/CapacityPlanning.md:158 | ~0 | ESTIMATE | none |
-| docs/CapacityPlanning.md:159,160 | ~10–30 µs | ESTIMATE | none |
-| docs/CapacityPlanning.md:161 | ~1–4 ms | ESTIMATE | none |
-| docs/CapacityPlanning.md:164,172 | 3,568 ns | X86-D2E688C | pending `honest-native-*.txt` Path C |
-| docs/CapacityPlanning.md:188 | 150 bytes · 1.5 MB/s · 15 MB/s | CODE, ARITH | `sizeof(GatewayRequestV2)` + 4 |
-| docs/CapacityPlanning.md:189 | 332 bytes · 3.3 MB/s · 33 MB/s | CODE, ARITH | `sizeof(GatewayResponseV2)` + 4 |
-| docs/CapacityPlanning.md:190 | 300 bytes · 3 MB/s · 30 MB/s | ESTIMATE | none |
-| docs/CapacityPlanning.md:191 | ~500 bytes | ESTIMATE | none |
-| docs/CapacityPlanning.md:192 | ~8 MB/s · ~78 MB/s | ARITH | none |
-| docs/CapacityPlanning.md:197 | ~50-100μs | ESTIMATE | none |
-| docs/CapacityPlanning.md:198 | ~5-10μs | ESTIMATE | none |
-| docs/CapacityPlanning.md:199 | ~1-2μs | ESTIMATE | none |
-| docs/CapacityPlanning.md:208 | 50K orders/sec · 10μs | PARAM | n/a: not a measurement |
-| docs/CapacityPlanning.md:211 | 512 MB · 248 bytes · 124 MB | ESTIMATE | none |
-| docs/CapacityPlanning.md:212 | 200 GB · 86400s · 80 bytes · 345 GB | ESTIMATE | none |
-| docs/CapacityPlanning.md:186 | 10K msg/s · 100K msg/s | PARAM | n/a: not a measurement |
-| docs/CapacityPlanning.md:213 | ~90% | ESTIMATE | none |
-| docs/CapacityPlanning.md:223,228 | 80% | PARAM | n/a: an alert threshold |
-| docs/CapacityPlanning.md:225 | 50% | PARAM | n/a: an alert threshold |
+| docs/CapacityPlanning.md:100,109,110,111,113,118 | 150 bytes | CODE | `sizeof(JournalEntry)`, a `static_assert` in `include/Journal.h`; line 118 uses it in an estimate (`memory-probe.txt` predates format v4 and prints 134) |
+| docs/CapacityPlanning.md:105 | 24-100 bytes | WITHDRAWN | none |
+| docs/CapacityPlanning.md:112 | 48 bytes | CODE | `sizeof(JournalFileHeader)`, a `static_assert` in `include/Journal.h` |
+| docs/CapacityPlanning.md:123 | ~15 MB · ~450 MB | ESTIMATE | none |
+| docs/CapacityPlanning.md:124 | ~150 MB · ~4.5 GB | ESTIMATE | none |
+| docs/CapacityPlanning.md:125 | ~1.5 GB · ~45 GB | ESTIMATE | none |
+| docs/CapacityPlanning.md:126 | ~15 GB · ~450 GB | ESTIMATE | none |
+| docs/CapacityPlanning.md:130 | 64 MiB | CODE | the code |
+| docs/CapacityPlanning.md:138 | ~1K-5K · ~438 µs · ~1-5 µs | ESTIMATE, X86-CI-JOURNAL, WITHDRAWN | journal-contention.yml, not bench-x86; `env.txt` records an O_DSYNC probe |
+| docs/CapacityPlanning.md:139 | 10K-100K | ESTIMATE | none |
+| docs/CapacityPlanning.md:161 | ~0 | ESTIMATE | none |
+| docs/CapacityPlanning.md:162,163 | ~10–30 µs | ESTIMATE | none |
+| docs/CapacityPlanning.md:164 | ~1–4 ms | ESTIMATE | none |
+| docs/CapacityPlanning.md:167,175 | 3,568 ns | X86-D2E688C | pending `honest-native-*.txt` Path C |
+| docs/CapacityPlanning.md:191 | 150 bytes · 1.5 MB/s · 15 MB/s | CODE, ARITH | `sizeof(GatewayRequestV2)` + 4 |
+| docs/CapacityPlanning.md:192 | 332 bytes · 3.3 MB/s · 33 MB/s | CODE, ARITH | `sizeof(GatewayResponseV2)` + 4 |
+| docs/CapacityPlanning.md:193 | 300 bytes · 3 MB/s · 30 MB/s | ESTIMATE | none |
+| docs/CapacityPlanning.md:194 | ~500 bytes | ESTIMATE | none |
+| docs/CapacityPlanning.md:195 | ~8 MB/s · ~78 MB/s | ARITH | none |
+| docs/CapacityPlanning.md:200 | ~50-100μs | ESTIMATE | none |
+| docs/CapacityPlanning.md:201 | ~5-10μs | ESTIMATE | none |
+| docs/CapacityPlanning.md:202 | ~1-2μs | ESTIMATE | none |
+| docs/CapacityPlanning.md:211 | 50K orders/sec · 10μs | PARAM | n/a: not a measurement |
+| docs/CapacityPlanning.md:214 | 512 MB · 248 bytes · 124 MB | ESTIMATE | none |
+| docs/CapacityPlanning.md:215 | 200 GB · 86400s · 80 bytes · 345 GB | ESTIMATE | none |
+| docs/CapacityPlanning.md:189 | 10K msg/s · 100K msg/s | PARAM | n/a: not a measurement |
+| docs/CapacityPlanning.md:216 | ~90% | ESTIMATE | none |
+| docs/CapacityPlanning.md:226,231 | 80% | PARAM | n/a: an alert threshold |
+| docs/CapacityPlanning.md:228 | 50% | PARAM | n/a: an alert threshold |

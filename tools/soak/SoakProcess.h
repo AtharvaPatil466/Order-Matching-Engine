@@ -8,6 +8,7 @@
 #include "Journal.h"
 #include "MatchingEngine.h"
 #include "OrderBook.h"
+#include "ReportRebuild.h"
 #include "ReportStore.h"
 
 #include <arpa/inet.h>
@@ -81,23 +82,32 @@ inline int dialLoopback(uint16_t port, int timeoutSec) {
     return fd;
 }
 
-// GET `path` with the admin token; the body, and the status in `status` (0: no answer).
-inline std::string httpGet(uint16_t port, const std::string& path, const std::string& token,
-                           int* status = nullptr) {
+// `method` `path` with the admin token; the body, and the status in `status` (0: no answer).
+inline std::string httpAsk(const char* method, uint16_t port, const std::string& path,
+                           const std::string& token, const std::string& send, int* status) {
     if (status) *status = 0;
-    const int fd = dialLoopback(port, 5);
+    const int fd = dialLoopback(port, 30);   // a promotion replays nothing, but syncs
     if (fd < 0) return {};
-    const std::string req = "GET " + path + " HTTP/1.0\r\nAuthorization: Bearer " + token +
-                            "\r\nConnection: close\r\n\r\n";
+    const std::string req = std::string(method) + " " + path + " HTTP/1.0\r\nAuthorization: Bearer " +
+                            token + "\r\nContent-Length: " + std::to_string(send.size()) +
+                            "\r\nConnection: close\r\n\r\n" + send;
     std::string reply;
     if (::send(fd, req.data(), req.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(req.size())) {
         char buf[8192];
-        for (ssize_t n; (n = ::recv(fd, buf, sizeof buf, 0)) > 0;) reply.append(buf, size_t(n));
+        // Reading a journal closes an io_uring, which interrupts this on Linux:
+        // taken for the end, a promotion that succeeded had no answer.
+        for (ssize_t n; (n = ::recv(fd, buf, sizeof buf, 0)) > 0 || (n < 0 && errno == EINTR);)
+            if (n > 0) reply.append(buf, size_t(n));
     }
     ::close(fd);
     if (status && reply.rfind("HTTP/1.", 0) == 0) *status = std::atoi(reply.c_str() + 9);
     const size_t body = reply.find("\r\n\r\n");
     return body == std::string::npos ? std::string{} : reply.substr(body + 4);
+}
+
+inline std::string httpGet(uint16_t port, const std::string& path, const std::string& token,
+                           int* status = nullptr) {
+    return httpAsk("GET", port, path, token, "", status);
 }
 
 // "name":123 in a JSON body; -1 when absent.
@@ -168,9 +178,9 @@ public:
     pid_t pid{-1};
     int lastExit{-1};   // wait status of the last exit we reaped
 
-    // Fork/exec with stdout and stderr appended to logPath; true once /readyz
-    // answers 200 and the order port accepts. `bootSec`: how long that took.
-    bool start(std::string& err, double& bootSec) {
+    // Fork/exec with stdout and stderr appended to logPath. A standby is up from
+    // here on and never ready; a primary, awaitReady().
+    bool spawn(std::string& err) {
         std::vector<std::string> envStore;
         for (char** e = environ; *e; ++e)
             if (std::strncmp(*e, "OB_", 3) != 0) envStore.emplace_back(*e);
@@ -188,7 +198,6 @@ public:
         rlimit rl{};
         const int maxFd = ::getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 65536
                               ? int(rl.rlim_cur) : 65536;
-        const double t0 = monoSec();
         pid = ::fork();
         if (pid == 0) {   // async-signal-safe calls only until exec
             ::dup2(logFd, 1);
@@ -202,6 +211,20 @@ public:
             err = std::string("fork: ") + std::strerror(errno);
             return false;
         }
+        return true;
+    }
+
+    // spawn(), then true once /readyz answers 200 and the order port accepts.
+    // `bootSec`: how long that took.
+    bool start(std::string& err, double& bootSec) {
+        const double t0 = monoSec();
+        if (!spawn(err) || !awaitReady(err)) return false;
+        bootSec = monoSec() - t0;
+        return true;
+    }
+
+    bool awaitReady(std::string& err) {
+        const double t0 = monoSec();
         for (double deadline = t0 + 300; monoSec() < deadline; sleepSec(0.1)) {
             if (!alive()) {
                 err = "OrderEngine exited during boot (status " + std::to_string(lastExit) +
@@ -214,7 +237,6 @@ public:
             const int fd = dialLoopback(gatewayPort, 2);
             if (fd < 0) continue;
             ::close(fd);
-            bootSec = monoSec() - t0;
             return true;
         }
         kill9();
@@ -283,7 +305,12 @@ struct DurableOrder {
 struct Durable {
     std::map<OrderId, DurableOrder> orders;   // book ids, as the journal replays them
     std::set<OrderId> journaled;              // every order id an AddOrder or Snapshot names
-    std::map<ParticipantId, uint64_t> storeLast;
+    std::map<ParticipantId, uint64_t> storeLast;   // as the crash left the store
+    std::map<ParticipantId, uint64_t> streamEnd;   // once the restart has caught it up
+    // The state is a standby's, promoted after its primary died: what the
+    // primary acknowledged and never shipped is not in it, by design.
+    bool failover{false};
+    uint64_t regenerated{0};
     std::string error;
 };
 
@@ -307,7 +334,7 @@ inline Durable readDurable(const std::string& journal, const std::string& store,
         for (const JournalEntry& e : j.readAll(true, false))
             if (e.entryType == JournalEntry::Type::AddOrder ||
                 e.entryType == JournalEntry::Type::Snapshot)
-                d.journaled.insert(e.orderId);
+                d.journaled.insert(OrderId{e.orderId});
     }
     {
         MatchingEngine eng;
@@ -319,15 +346,8 @@ inline Durable readDurable(const std::string& journal, const std::string& store,
             d.error = "the journal copy could not be opened";
             return d;
         }
-        eng.start();
-        eng.replayJournal();
-        for (size_t s = 0; s < symbols; ++s)
-            eng.getOrderBook(SymbolId(s))->forEachOrderLocked([&](const Order& o) {
-                d.orders[o.id] = DurableOrder{SymbolId(s), o.side, o.price, o.remainingQty, o.cumQty};
-            });
-        eng.stop();
-    }
-    {
+        // The restart is to make again what the store lacks: do the same to the
+        // copy, for where each stream must then end.
         ReportStore rs;
         std::string err;
         if (!rs.open(sc, err)) {
@@ -335,6 +355,22 @@ inline Durable readDurable(const std::string& journal, const std::string& store,
             return d;
         }
         for (ParticipantId p : participants) d.storeLast[p] = rs.last(p);
+        ReportRebuild rebuild(rs);
+        eng.setReplayListener(&rebuild);
+        eng.start();
+        eng.replayJournal();
+        eng.setReplayListener(nullptr);
+        if (!rebuild.finish(err)) {
+            d.error = err;
+            return d;
+        }
+        d.regenerated = rebuild.added();
+        for (ParticipantId p : participants) d.streamEnd[p] = rs.last(p);
+        for (size_t s = 0; s < symbols; ++s)
+            eng.getOrderBook(SymbolId(s))->forEachOrderLocked([&](const Order& o) {
+                d.orders[o.id] = DurableOrder{SymbolId(s), o.side, o.price, o.remainingQty, o.cumQty};
+            });
+        eng.stop();
     }
     fs::remove(jc, ec);
     fs::remove(sc, ec);

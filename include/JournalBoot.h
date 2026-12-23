@@ -7,13 +7,19 @@
 // function instead of each carrying its own copy of it.
 
 #include "CliFlags.h"
+#include "DurableFile.h"
 #include "Journal.h"
 #include "MatchingEngine.h"
+#include "TermStore.h"
 
 #include <cstddef>
+#include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <string>
+
+#include <unistd.h>
 
 namespace OrderMatcher {
 
@@ -28,12 +34,31 @@ namespace OrderMatcher {
 // is also why replay cannot re-journal what it applies: it never reaches the
 // code that writes entries.
 //
+// The node's term (TermStore.h) lives beside the journal, in <journal>.term.
 // `policy` is when appends reach the disk (see MatchingEngine::enableJournal):
 // the order-entry binary passes Immediate so that its acks are durable.
+//
+// `follow`: this node is a standby (Standby.h). The books stay in replay mode
+// for the records still to come, and the journal gets the standby mark, which
+// refuses every boot without `follow` until a promotion takes it away.
 inline int bootJournal(MatchingEngine& engine, int argc, char** argv,
-                       Journal::SyncPolicy policy = Journal::SyncPolicy::GroupCommit) {
+                       Journal::SyncPolicy policy = Journal::SyncPolicy::GroupCommit,
+                       bool follow = false) {
     const std::string journalPath = flagOrEnv(argc, argv, "--journal", "OB_JOURNAL_PATH");
     if (journalPath.empty()) return 0;
+
+    // Before the journal is opened: nothing of this node's may be appended to a
+    // log it was following, under a term that is still the old primary's.
+    const std::string standbyMark = journalPath + ".standby";
+    if (!follow && ::access(standbyMark.c_str(), F_OK) == 0) {
+        std::cerr << "[Engine] FATAL: " << journalPath << " is a standby's (" << standbyMark
+                  << " exists).\n"
+                  << "        Started as a primary it would write under the old primary's term, and\n"
+                  << "        two nodes could then take orders in one term. Refusing to start. Start\n"
+                  << "        it with --standby-of and promote it (POST /promote), which writes a new\n"
+                  << "        term first and removes the mark.\n";
+        return 1;
+    }
 
     // A journal we cannot safely append to is not the same as no journal.
     // Starting anyway would serve an empty or partial book while the real
@@ -50,6 +75,49 @@ inline int bootJournal(MatchingEngine& engine, int argc, char** argv,
         return 1;
     }
     std::cout << "[Engine] Journal enabled at " << journalPath << "\n";
+    if (follow) {
+        if (engine.getJournal()->formatVersion() < JOURNAL_FORMAT_CURRENT) {
+            std::cerr << "[Engine] FATAL: " << journalPath << " is in format v3, which has no terms:\n"
+                      << "        a standby cannot follow with it. Copy the primary's journal once the\n"
+                      << "        primary has rewritten its own (any clean stop does).\n";
+            return 1;
+        }
+        if (const char* what = replaceFileDurably(standbyMark, "ob-standby v1\n")) {
+            std::cerr << "[Engine] FATAL: standby mark " << standbyMark << ": " << what << ": "
+                      << std::strerror(errno) << ". Refusing to start.\n";
+            return 1;
+        }
+    }
+
+    // Records are written under this node's term. No file is a first boot, at
+    // term 1. The term is never taken from the journal: one that holds a higher
+    // term than the file means the file was lost or is another node's, and
+    // writing under it could let two primaries share a term.
+    if (Journal* j = engine.getJournal()) {
+        TermStore term(journalPath + ".term");
+        std::string error;
+        const uint64_t held = j->lastPosition().term;
+        if (!term.load(error) ||
+            (term.term() == 0 && held <= 1 && !term.advanceTo(1, error))) {
+            std::cerr << "[Engine] FATAL: " << error << "\n"
+                      << "        It holds the term this node writes its journal under, and a\n"
+                      << "        guess could be too low. Refusing to start. The journal's last\n"
+                      << "        record is of term " << held << ". Restore the file from a copy; on a node\n"
+                      << "        that has only ever run alone (term 1), removing it is safe.\n";
+            return 1;
+        }
+        if (!j->setTerm(term.term())) {
+            std::cerr << "[Engine] FATAL: " << journalPath << " holds records of term " << held
+                      << ", but this node's\n"
+                      << "        term file " << term.path()
+                      << (term.term() == 0 ? " does not exist"
+                                           : " says term " + std::to_string(term.term()))
+                      << ".\n"
+                      << "        The file was lost or belongs to another journal. Refusing to\n"
+                      << "        start: restore the term file that was beside this journal.\n";
+            return 1;
+        }
+    }
     // This process is the journal's writer, so cut a torn final write now: the
     // first append would anyway, but here the log says so before anything is
     // accepted. Not in enableJournal, which read-only tools also call.
@@ -116,7 +184,15 @@ inline int bootJournal(MatchingEngine& engine, int argc, char** argv,
                      "         the book clean once synthetic and real orders are mixed.\n";
     }
 
-    const size_t replayed = engine.replayJournal();
+    if (recoverable > 0 && engine.getJournal()->formatVersion() < JOURNAL_FORMAT_CURRENT) {
+        std::cout << "[Engine] NOTE: this journal is in format v3. It stays so until the next\n"
+                     "         checkpoint, which every clean stop makes; that rewrites it as\n"
+                     "         v" << JOURNAL_FORMAT_CURRENT
+                  << ", and a build that writes v3 cannot read it again. To keep the\n"
+                     "         way back, copy the file now (docs/Runbook.md, upgrades).\n";
+    }
+
+    const size_t replayed = engine.replayJournal(/*finish=*/!follow);
 
     // A checkpoint order replay could not put back has no other record: the
     // checkpoint replaced the journal that held its history. Serving the book

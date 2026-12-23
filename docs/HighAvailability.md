@@ -1,6 +1,6 @@
 # High availability with a replicated journal: design
 
-**Status.** A design and a model, no engine code. `OrderEngine` is a single node today (Project_Overview.md §4: recovery is from the journal on local disk, there is no replica). This document chooses how a second and third node would take over without losing an acknowledged order, says what each choice costs, and splits the work into phases a lane can each finish. The protocol it recommends is specified in `spec/ReplicatedJournal.tla` and checked by TLC in `.github/workflows/tla.yml` (§10). Written 2026-12-14 against `main` at `e9ac5e2` (PR #7 merged); the model was re-run on 2026-12-22, still against `e9ac5e2`.
+**Status.** Phases 0 and 1 are built (§11): a node can have one warm standby, asynchronous and promoted by hand. Nothing after them is: no quorum, no vote, no ack that waits for a second node. This document chooses how a second and third node would take over without losing an acknowledged order, says what each choice costs, and splits the work into phases a lane can each finish. The protocol it recommends is specified in `spec/ReplicatedJournal.tla` and checked by TLC in `.github/workflows/tla.yml` (§10). Written 2026-12-14 against `main` at `e9ac5e2` (PR #7 merged); the model was re-run on 2026-12-22, still against `e9ac5e2`.
 
 Each section gives a recommendation and the alternatives. Where a choice is the author's, it is listed in §13 and in Project_Overview.md §9 ("Lane ha").
 
@@ -108,11 +108,11 @@ What this design takes from them: a hot standby fed the same sequenced input (LM
 
 **Journal records.** Since PR #6 the journal alone determines the book: a replica that applies committed records in order holds the primary's book, its trade ids (`Counters` records), its kill switches, its session states and its positions (`Position` records). No book snapshot needs to be shipped in normal operation.
 
-Two things the journal does not yet have, both phase 0:
+Two things the journal did not have when this was written, both phase 0 and both in it since format v4 (`include/Journal.h`; a checkpoint's own records carry index 0, and the file header the index and term it covers):
 - **A global index that survives a checkpoint.** `JournalEntry::sequenceNumber` counts from 1 in each file, and a checkpoint renumbers its records (`include/Journal.h`, `tail[i].sequenceNumber = preparedRecords_ + i + 1`). Replication needs a position that means the same record on every node. Format v4 adds a **term** and a **log index** to each record (inside the CRC); a checkpoint records the index and term it covers, and the records after it continue the index. A v3 file reads as term 0 with index = position.
 - **A term per record.** It tells two nodes' journals apart where they diverged (the consistency check, §5.2) and lets a node refuse a stale stream (§5.4).
 
-**Determinism is a requirement, not an assumption.** Phase 0 adds a test that feeds one engine's journal to a second engine with events on and requires the same events, byte for byte, in the same per-participant order (§6.2).
+**Determinism is a requirement, not an assumption.** Phase 0 added `ReportDeterminismTest`, which feeds one engine's journal to a second engine with events on and requires the same events, byte for byte, in the same per-participant order (§6.2).
 
 Alternatives: ship book snapshots (large, and the old add-only resync shows how easily a snapshot path drifts from the live one); ship the order port's input (the requests before matching): not enough, because the engine's own cancels and session transitions are decided on the primary's clock and must be journaled anyway.
 
@@ -177,7 +177,7 @@ If no quorum grants, C stays a replica in term T; a later promotion uses a highe
 
 The report store numbers each participant's reports 1, 2, ... in the order the order port released them. Reports of one participant can come from several workers (one per symbol), and their release order depends on thread timing, so a second node replaying the same journal would number them differently. Two ways to keep a client's resume point valid on a new primary:
 
-- **Recommended: number reports in journal order.** Each event carries the index of the record that produced it and its ordinal within that record (one worker produces all of a record's events, in a deterministic order). The order port releases a pass's reports sorted by (index, ordinal), and numbers them so. Then every node derives the same streams from the committed journal; a replica maintains its own report store by applying committed records with reports on, and a client resumes after N on the new primary and gets N + 1. It also closes today's single-node gap that a report released but not yet stored when the process dies is lost, "because replay produces no reports" (Overview §3): a restart can regenerate the reports for records after the store's last one.
+- **Recommended: number reports in journal order.** Each event carries the index of the record that produced it and its ordinal within that record (one worker produces all of a record's events, in a deterministic order). The order port releases a pass's reports sorted by (index, ordinal), and numbers them so. Then every node derives the same streams from the committed journal; a replica maintains its own report store by applying committed records with reports on, and a client resumes after N on the new primary and gets N + 1. It also closes today's single-node gap that a report released but not yet stored when the process dies is lost, "because replay produces no reports" (Overview §3): a restart can regenerate the reports for records after the store's last one. **Built (lane reports, 2026-12-22)** for one node: updates with no record of their own get an `Outcome` record, and `include/ReportRebuild.h` does the regeneration. Open for a replica: one started from a checkpoint needs each stream's count at the checkpoint to number on.
 - Alternative: replicate the report store as a second stream with its own commit point. Two logs, two fences, and the gap above stays.
 
 ### 6.3 Market data
@@ -290,15 +290,21 @@ Each phase is one lane. Every phase keeps existing clients working unchanged and
 
 ### Phase 0: the journal becomes replicable (single node)
 
+> **Built:** format v4 and the term store (`JournalFormatV4Test`, `JournalIndexAcrossCheckpointTest`, `TermStoreTest`), and reports numbered in journal order and made again after a crash (`ReportDeterminismTest`, `ReportRegenerationTest`; the store marks the index it holds reports through, rather than naming an index on each). The term store holds the term only; a vote is phase 2's to add. The term file is `<journal>.term`, with no flag.
+
 - **Files:** `include/Journal.h` (format v4: term and log index per record inside the CRC; a checkpoint's covered index and term), `include/JournalBoot.h`, `src/MatchingEngine.cpp` (`checkpointInternal`, replay with events on), new `include/TermStore.h` (the durable term and vote, the sequence-file pattern), `src/TcpGateway.cpp` and `include/TcpGateway.h` (events carry their record's index and ordinal; reports released and numbered in journal order), `include/ReportStore.h` (each stored report names its record's index), `tools/` (journal tools read v4).
 - **Tests:** `JournalFormatV4Test` (v3 reads as term 0; v4 refused by a v3 build), `JournalIndexAcrossCheckpointTest`, `TermStoreTest` (a crash between write and rename never regresses the term), `ReportDeterminismTest` (two engines, one live and one replaying its journal with events on, give byte-identical per-participant report streams and ITCH messages over a random flow on several symbols), `ReportRegenerationTest` (kill -9 between a record's sync and its report's store: the restart regenerates the report with its number).
 - **What the operator gets:** a restart no longer loses a report released but not yet stored. Nothing else visible.
 
 ### Phase 1: a warm standby, operator failover, asynchronous (useful alone; RPO > 0)
 
+> **Built, the standby** (lane standby, 2026-12-23): `include/Standby.h`, `src/Standby.cpp`, `MatchingEngine::beginReplay`/`applyRecord`/`finishReplay`, `JournalBoot.h` and `src/main.cpp`. A record is appended and synced, then applied through the call a restart replays with, then its reports are stored. A record the books refuse, or a report that is not the stored one, stops the standby for good. It takes its own checkpoints at the usual thresholds, so its journal is bounded; they move no index. `<journal>.standby` makes a start without `--standby-of` refuse until the promotion has made the new term durable. `StandbyBookEqualsPrimaryTest`, `StandbyPromoteTest`, `EngineStandbyTest`.
+
+> **Built, the link** (lane link, 2026-12-23): `include/ReplicationLink.h`, `include/ReplicationWire.h`, `include/JournalTail.h`, `src/Replication.cpp`, `Journal::appendReplicated`. The primary listens and the standby connects. Terms must be equal, and the handshake also compares the content of the record at the standby's last index. `ReplicationShipTest`, `ReplicationHandshakeTest`, `StandbyRefusesLowerTermTest`, `JournalReplicatedAppendTest`, and the fuzz target `fuzz_replication_frames`.
+
 - **What:** the primary ships records after they are durable locally (so the standby's journal is always a prefix of the primary's within a term) to one standby over mTLS; the standby writes, syncs, and applies them as it goes (hot) with events on, building its own report store. Promotion is an admin command on the standby: it writes term + 1 durably and refuses the old primary from then on. **An order acked but not yet shipped is lost at a failover, and the old primary must be killed (or its host powered off) before the promotion**, because two nodes cannot fence by quorum. The Runbook says so in its failover procedure.
-- **Files:** new `include/ReplicationLink.h`, `src/Replication.cpp` (shipper thread reading the journal file; receiver), `src/main.cpp` (`--node-id`, `--term-file`, `--replicate-to`, `--standby-of`), `include/ConfigValidator.h`, `src/AdminServer.cpp` (`/replication` status: lag in records and bytes; `POST /promote`), `deploy/tls/` (a replication sidecar config with mTLS on), `docs/Runbook.md`.
-- **Tests:** `ReplicationShipTest`, `StandbyBookEqualsPrimaryTest` (at every checkpoint of a random flow), `StandbyRefusesLowerTermTest`, `StandbyPromoteTest`, `ReplicationHandshakeTest` (cluster id, config hash, format, term), `ReplicationSidecarMtlsTest` (a peer without a certificate gets nothing), `engine_standby_failover.sh` (real binaries on fixed ports in 30300–30399: load, kill -9 the primary, promote, the books and every report stream match the standby's journal; the acks lost are exactly those beyond the shipped point).
+- **Files:** new `include/ReplicationLink.h`, `src/Replication.cpp` (shipper thread reading the journal file; receiver), `src/main.cpp` (`--cluster-id`, `--node-id`, `--replicate-listen`, `--standby-of`), `include/ConfigValidator.h`, `src/AdminServer.cpp` (`/replication` status: lag in records and bytes; `POST /promote`), `deploy/tls/` (a replication sidecar config with mTLS on), `docs/Runbook.md`.
+- **Tests:** `ReplicationShipTest`, `StandbyBookEqualsPrimaryTest` (at every checkpoint of a random flow), `StandbyRefusesLowerTermTest`, `StandbyPromoteTest`, `ReplicationHandshakeTest` (cluster id, config hash, format, term), `ReplicationSidecarMtlsTest` (a peer without a certificate gets nothing), `scripts/standby_failover.sh` (real binaries on fixed ports in 30300–30399: load, kill -9 the primary, promote, the books and every report stream match the standby's journal; the acks lost are exactly those beyond the shipped point).
 - **What the operator gets:** recovery from a lost host in minutes, without restoring a journal from backup, with a measured and monitored loss window.
 
 ### Phase 2: the quorum protocol (the design of §5; RPO 0)
@@ -342,12 +348,12 @@ Each phase is one lane. Every phase keeps existing clients working unchanged and
 
 ## 13. Decisions for the author
 
-1. Hand-written replication held to the spec, rather than NuRaft (§4.3).
-2. Three nodes with a journal-only witness as the third (§4.1).
-3. The operator triggers promotion, through a vote; automatic elections only in phase 5 (§4.2).
-4. An ack waits for a majority (one of two replicas); a primary without a quorum stops acking and never falls back to asynchronous on its own (§5.2).
-5. A deposed primary halts and restarts as a replica, rather than trying to roll its book back (§5.3).
-6. Reports numbered in journal order, derived on every node, rather than a replicated report store (§6.2).
+1. Hand-written replication held to the spec, rather than NuRaft (§4.3). **Confirmed by the author, 2026-12-22.**
+2. Three nodes with a journal-only witness as the third (§4.1). **Confirmed by the author, 2026-12-23.**
+3. The operator triggers promotion, through a vote; automatic elections only in phase 5 (§4.2). **Confirmed by the author, 2026-12-23.**
+4. An ack waits for a majority (one of two replicas); a primary without a quorum stops acking and never falls back to asynchronous on its own (§5.2). **Confirmed by the author, 2026-12-23.**
+5. A deposed primary halts and restarts as a replica, rather than trying to roll its book back (§5.3). **Confirmed by the author, 2026-12-23.**
+6. Reports numbered in journal order, derived on every node, rather than a replicated report store (§6.2). **Confirmed by the author, 2026-12-22.**
 7. A new MoldUDP64 session per term, rather than continuing the old session's numbers; subscribers may miss the old primary's last trade messages (§6.3).
 8. One floating address rather than a client-side list, so existing clients need no change (§7).
 9. Phase 1 ships with a stated loss window (asynchronous) and a mandatory kill of the old primary; skip it and go to phase 2 if no loss window is acceptable even temporarily (§11).

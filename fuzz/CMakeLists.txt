@@ -1,6 +1,8 @@
-# Fuzzing harness for the engine's order-entry boundary.
+# Fuzzing harnesses for the bytes other processes send: a client's on the order
+# port, a peer's on the replication port (fuzz_replication_frames, the same two
+# ways).
 #
-# Two targets are defined:
+# Per harness, two targets are defined:
 #   fuzz_gateway_engine_replay  Always built (Clang/GCC). Standalone driver that
 #                               runs the harness against files passed on the
 #                               command line. Use this on toolchains without
@@ -26,9 +28,9 @@ extern \"C\" int LLVMFuzzerTestOneInput(const uint8_t*, size_t) { return 0; }
 unset(CMAKE_REQUIRED_FLAGS)
 
 if(HAVE_LIBFUZZER)
-    message(STATUS "libFuzzer available — building fuzz_gateway_engine")
+    message(STATUS "libFuzzer available — building the coverage-guided fuzzers")
 else()
-    message(STATUS "libFuzzer not available with this toolchain — only the replay binary will be built")
+    message(STATUS "libFuzzer not available with this toolchain — only the replay binaries will be built")
 endif()
 
 # ---- Engine target: wire bytes -> TcpGateway -> submitOrder -> integrity ----
@@ -41,7 +43,7 @@ get_target_property(_om_sources OrderMatcher SOURCES)
 list(TRANSFORM _om_sources PREPEND "${CMAKE_SOURCE_DIR}/")
 
 function(add_engine_fuzz_target name flags)
-    add_executable(${name} fuzz_gateway_engine.cpp ${_om_sources} ${ARGN})
+    add_executable(${name} ${_om_sources} ${ARGN})
     target_include_directories(${name} PRIVATE ${CMAKE_SOURCE_DIR}/include)
     target_compile_features(${name} PRIVATE cxx_std_20)
     target_compile_options(${name} PRIVATE ${flags} -fno-sanitize-recover=all
@@ -52,8 +54,11 @@ endfunction()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     add_engine_fuzz_target(fuzz_gateway_engine_replay "-fsanitize=address,undefined"
-                           standalone_main.cpp)
+                           fuzz_gateway_engine.cpp standalone_main.cpp)
+    add_engine_fuzz_target(fuzz_replication_frames_replay "-fsanitize=address,undefined"
+                           fuzz_replication_frames.cpp standalone_main.cpp)
 endif()
 if(HAVE_LIBFUZZER)
-    add_engine_fuzz_target(fuzz_gateway_engine "${_FUZZER_FLAG}")
+    add_engine_fuzz_target(fuzz_gateway_engine "${_FUZZER_FLAG}" fuzz_gateway_engine.cpp)
+    add_engine_fuzz_target(fuzz_replication_frames "${_FUZZER_FLAG}" fuzz_replication_frames.cpp)
 endif()

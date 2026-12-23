@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MatchingEngine.h"
+#include "ReplicationLink.h"
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -10,6 +11,19 @@
 #include <vector>
 
 namespace OrderMatcher {
+
+// What a replicating node gives its admin port (GET /replication, POST
+// /promote). Called on the admin thread; status() on every scrape.
+struct ReplicationControl {
+    std::function<ReplicationIdentity()> identity;
+    std::function<ReplicationStatus()> status;
+    // Makes a standby the primary: true with the new term, false with why not.
+    // It may take as long as opening the order port does.
+    std::function<bool(uint64_t& newTerm, std::string& err)> promote;
+    // One JSON line for each promotion asked for with the token and for its
+    // outcome, synced before it is acted on.
+    std::string auditPath;
+};
 
 class AdminServer {
 public:
@@ -55,6 +69,18 @@ public:
     // it on purpose, e.g. "0.0.0.0". start() refuses an unparseable address.
     void setBindAddress(const std::string& address) { bindAddress_ = address; }
 
+    // The replication endpoints and gauges (replicationRole and on). Call
+    // before start(), once. Without it GET /replication says the node
+    // replicates nothing and POST /promote refuses.
+    //
+    // POST /promote is a security boundary: it makes this node trade. It needs
+    // the bearer token, and refuses outright under setAuthDisabled; a body of
+    // exactly kPromoteConfirmation, because two nodes cannot tell a dead primary
+    // from an unreachable one and phase 1 has no quorum to fence it; a node
+    // that is a standby; and one whose primary is not still connected to it.
+    static constexpr const char* kPromoteConfirmation = "old primary is dead";
+    void setReplication(ReplicationControl control);
+
     // Readiness gate — false until the caller signals the engine is
     // ready to serve traffic. Flipped via setReady(true) after warm-up
     // (journal replay, risk-limit load, peer handshake, etc.).
@@ -89,6 +115,12 @@ private:
     std::string generateReadyzResponse() const;
     // A whole 503 response carrying `body` (buildHttpResponse always says 200).
     static std::string serviceUnavailable(const std::string& body);
+    // A whole response with any other status line, e.g. "409 Conflict".
+    static std::string httpResponse(const char* status, const std::string& body);
+    // AdminReplication.cpp. `from` is the caller's address, for the audit.
+    std::string generateReplicationResponse() const;
+    std::string handlePromote(const std::string& body, const std::string& from);
+    bool auditPromotion(const char* event, const std::string& from, const std::string& detail) const;
     // Chaos-only order injection (guarded by OB_CHAOS_INJECT=1 env
     // AND, if OB_CHAOS_TOKEN is set, a matching X-Chaos-Token header).
     // Not exposed unless the env var is set at process start — the
@@ -127,6 +159,8 @@ private:
     std::string bindAddress_{"127.0.0.1"};
 
     std::vector<std::pair<std::string, std::function<uint64_t()>>> extraMetrics_;
+
+    ReplicationControl replication_;   // .status empty: replicates nothing
 
     // Readiness flag — starts false. Set via setReady(true) once the
     // engine has completed start-up (journal replay, warm-up, etc.).

@@ -51,6 +51,61 @@ void appendFile(const std::string& path, const std::string& bytes) {
     ::close(fd);
 }
 
+// A report built in memory that held something else: every byte that is no
+// field's is zero in the file, and every field is what it was.
+void noStrayMemoryIsStored(const std::string& path) {
+    alignas(GatewayResponse) unsigned char raw[sizeof(GatewayResponse)];
+    std::memset(raw, 0xAA, sizeof raw);
+    clearReportPadding(raw);
+    constexpr size_t kTrade = offsetof(GatewayResponse, trade);
+    constexpr size_t kUpdate = offsetof(GatewayResponse, orderUpdate);
+    std::vector<bool> field(ReportStore::kResponseBytes, false);
+    const auto mark = [&](size_t at, size_t size) { std::fill_n(field.begin() + long(at), size, true); };
+#define FIELD(base, S, m) mark(base + offsetof(S, m), sizeof(S::m))
+    FIELD(0, GatewayResponse, type);
+    FIELD(0, GatewayResponse, orderId);
+    FIELD(0, GatewayResponse, rejectReason);
+    FIELD(0, GatewayResponse, sequenceId);
+    FIELD(kTrade, Trade, tradeId);
+    FIELD(kTrade, Trade, buyOrderId);
+    FIELD(kTrade, Trade, sellOrderId);
+    FIELD(kTrade, Trade, buyerId);
+    FIELD(kTrade, Trade, sellerId);
+    FIELD(kTrade, Trade, price);
+    FIELD(kTrade, Trade, quantity);
+    FIELD(kTrade, Trade, timestamp);
+    FIELD(kTrade, Trade, sequenceNumber);
+    FIELD(kTrade, Trade, symbolId);
+    FIELD(kTrade, Trade, aggressorSide);
+    FIELD(kTrade, Trade, auctionCross);
+    FIELD(kUpdate, OrderUpdate, orderId);
+    FIELD(kUpdate, OrderUpdate, status);
+    FIELD(kUpdate, OrderUpdate, filledQty);
+    FIELD(kUpdate, OrderUpdate, remainingQty);
+    FIELD(kUpdate, OrderUpdate, lastFillPrice);
+    FIELD(kUpdate, OrderUpdate, rejectReason);
+    FIELD(kUpdate, OrderUpdate, timestamp);
+    FIELD(kUpdate, OrderUpdate, sequenceNumber);
+#undef FIELD
+    for (size_t i = 0; i < field.size(); ++i)
+        CHECK(raw[i] == (field[i] ? 0xAA : 0), "padding is cleared, and nothing else");
+
+    GatewayResponse dirty = report(5);
+    for (size_t i = 0; i < field.size(); ++i)
+        if (!field[i]) reinterpret_cast<unsigned char*>(&dirty)[i] = 0xAA;
+    ReportStore s;
+    std::string err;
+    CHECK(s.open(path, err), err.c_str());
+    CHECK(s.append(7, dirty) == 1 && s.flush(), "stored");
+    std::vector<unsigned char> rec(ReportStore::kRecordBytes);
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    CHECK(fd >= 0 && ::pread(fd, rec.data(), rec.size(), ReportStore::kHeaderBytes) == ssize_t(rec.size()),
+          "read the record back");
+    ::close(fd);
+    for (size_t i = 0; i < field.size(); ++i)
+        CHECK(field[i] || rec[ReportStore::kPrefixBytes + i] == 0, "no stray memory in the file");
+}
+
 void numberingSurvivesReopen(const std::string& path) {
     {
         ReportStore s;
@@ -124,6 +179,8 @@ int main() {
     numberingSurvivesReopen(path);
     tornTailIsCut(path);
     damageInTheMiddleIsRefused(path);
+    std::filesystem::remove(path);
+    noStrayMemoryIsStored(path);
     std::filesystem::remove(path);
     foreignFileIsRefused();
     std::puts("ReportStoreTest passed");

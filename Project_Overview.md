@@ -100,19 +100,28 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 - **Transport.** The engine speaks no TLS, so no login or order leaves the host in plaintext unless the operator says so: the order port binds 127.0.0.1, and any other address refuses to boot without `--gateway-allow-plaintext`. TLS terminates in stunnel with `deploy/tls/stunnel.conf` in front of that port: a client logs in, trades and gets its execution reports through it, a plaintext connection to the TLS port gets no answer, and the engine's own port refuses a connection on the host's other addresses. <!-- claim:tls-sidecar-e2e --> The shipped config accepts TLS 1.2 and up (1.3 when offered) with forward-secret AEAD suites only, and uncommenting its two mTLS lines refuses a client without a certificate. <!-- claim:tls-sidecar-config --> Native TLS in the engine and encrypting the UDP market data are choices not made (§9, lane tls).
 - **Order ids** are the client's own, scoped by participant: the book holds `(participant << 54) | id`. Two firms may use the same id; neither can see or touch the other's order; a participant id of 1024 or more is refused on every request type, which closes the old "kill-all" sentinel. <!-- claim:gw-ids-per-participant -->
 - **What an Ack means.** The order port answers after the worker has run the request and its journal entry has synced. An Ack says the request is durable, **not that the book accepted it**: a reject decided while matching (post-only, FOK, a cancel of an unknown id) still answers Ack, and the outcome follows as an execution report.
+- **Heartbeats.** A session that sends nothing for 60 s is closed; one with nothing to say sends a heartbeat frame (a V2 header with its own flag, no payload), answered with an Ack in request order. Before a login nothing a connection sends keeps it past those 60 s. <!-- claim:gw-heartbeat -->
+- **What a fill report counts.** Its cumulative and leaves are the order's own, by symbol and id, whatever a refused order that reused the id or an order of the same id on another symbol did; what the port keeps for them goes when the order ends. <!-- claim:gw-fill-state -->
 - **Pipelining.** The order port's one event thread does not wait for a sync. An answer waits in its session's queue until a synced step end of its request's worker covers it, and meanwhile the thread reads and answers every other session; the report store syncs on a thread of its own. A session's answers leave in its requests' order, a report never before its own request's answer, an answer whose session has left reaches no one, and `stop()` answers what the port read. <!-- claim:gw-pipeline --> A session with 256 answers waiting is not read until half have gone out. What lockstep and pipelined clients see on one disk is in `docs/Runbook.md` §8, "What it costs".
 - **Execution reports.** A `TradeNotification` goes to both sides of every fill; an `OrderUpdateNotification` goes to the owner for every status change, including the engine's own cancels (IOC/FOK/Market remainders, expiry, kill, session end, STP), a post-ack reject, and the outcome of each cancel, modify and replace. They leave only once the journal entry behind them is durable, and never if the journal refused it. <!-- claim:gw-exec-reports --> A session that stops reading is disconnected at 1 MiB of queued output.
 - **Stop elections and replaces.** A stop's election is reported once, as `Triggered` (status value 7 on the wire; not terminal, not an execution), before any fill it makes. A replace is restated before the sweep its new price causes, so its own fills carry the new leaves. (`GatewayExecutionReportTest`, case `elections`)
 - **Report streams** (`--report-store`). Each participant's reports are numbered from 1 with no gaps and written and synced to the store before they leave for any socket. A session that logs in and resumes after N is sent N+1 onward, once and in order, then its live reports, whether it disconnected, was reaped for not reading, or the engine restarted in between (kill -9 included). <!-- claim:gw-report-resume --> A drop-copy credential (`user:secret:ids:drop-copy`, or `*` for every participant) hears every report of the participants it covers, tagged with participant and number, can resume each, and has each order it sends refused. <!-- claim:gw-drop-copy --> A client that never resumes gets the frames it always got. Resume needs participant auth.
-- **What is still not delivered:** without `--report-store`, a report to a participant with no live session is dropped and counted. With it, a report the queue dropped under load never reaches the store, and its participant sees no gap; a report released but not yet stored when the process dies (at most one pass of the event loop) is lost, because replay produces no reports. The library's synchronous `TcpGateway` mode sends no reports.
+- **What is still not delivered:** without `--report-store`, a report to a participant with no live session is dropped and counted. With it and a journal, a stream is a function of the journal, and a restart stores every report a crash kept from the store, once and with its number, before the order port opens. <!-- claim:gw-report-regeneration --> What that cannot bring back is in `docs/Runbook.md` §8, "What can still be lost". The library's synchronous `TcpGateway` mode sends no reports.
 
 ---
 
 ## 4. Durability and recovery
 
-> **Single node.** Recovery is from the journal on local disk. There is no replica. A replicated journal (three nodes, an ack once a record is durable on two, operator-triggered promotion fenced by a durable term) is designed in `docs/HighAvailability.md`, with a phased plan, and its protocol is model-checked (`spec/ReplicatedJournal.tla`, §6); no code implements it.
+> **One node, or one and a warm standby.** Recovery is from the journal on local disk. A standby (§7) follows it asynchronously and is promoted by hand, so it can be missing the last acknowledged orders. A replicated journal that cannot (three nodes, an ack once a record is durable on two, operator-triggered promotion fenced by a durable term) is designed in `docs/HighAvailability.md`, with a phased plan, and its protocol is model-checked (`spec/ReplicatedJournal.tla`, §6); no code implements it.
 
-- **Journal.** A CRC-32-checked log of requests with a 24-byte header (magic, version, record size, epoch). `OrderEngine` syncs it in groups by default (`--journal-sync immediate`: one sync per entry): either way each entry is synced before the order port answers. <!-- claim:gw-durable-ack --> A torn final write is cut and kept in `<journal>.torn`; anything else that does not decode refuses boot. <!-- claim:journal-torn-tail --> A new journal file's directory is synced before its first record.
+- **Journal.** A CRC-32-checked log of requests with a 48-byte header (magic, version, record size, epoch, what the checkpoint covers, its own CRC). `OrderEngine` syncs it in groups by default (`--journal-sync immediate`: one sync per entry): either way each entry is synced before the order port answers. <!-- claim:gw-durable-ack --> A torn final write is cut and kept in `<journal>.torn`; anything else that does not decode refuses boot. <!-- claim:journal-torn-tail --> A new journal file's directory is synced before its first record.
+- **Term and log index** (journal format v4). Every record carries the index it was given when it was appended, 1 for the first a journal ever held, and it keeps that number across checkpoints, restarts and `kill -9`; replay refuses a gap, a repeat or a term that falls. <!-- claim:journal-log-index --> A checkpoint used to renumber the log from 1. A v3 file is read, and appended to as v3, until the next checkpoint rewrites it as v4; after that no older build reads it (Runbook §2). The term is the node's, durable in `<journal>.term`, never lowered by a crash; a damaged term file, or one below the journal's records, stops the boot. <!-- claim:node-term --> A single node stays at term 1.
+- **Replication link** (phase 1; `include/ReplicationLink.h`). A primary ships its journal records to one standby, asynchronously: an order acked and not yet shipped is lost if the primary is.
+  - The standby's journal holds the primary's records, each with the same index, term and content, across checkpoints and wherever the connection breaks. <!-- claim:repl-same-records --> A record's position in its file, and the CRC over it, are each file's own.
+  - A record is shipped only once it is durable on the primary, and acknowledged only once it is durable on the standby. <!-- claim:repl-durable-first -->
+  - Two nodes whose cluster id, configuration hash, journal format or term differ, or whose records at the standby's last index do, do not connect; both log both values. <!-- claim:repl-handshake --> Nothing is cut: the operator copies the journal and its term file.
+  - A node that holds a term takes nothing from a primary of a lower one, on a connection already open included. <!-- claim:repl-lower-term -->
+  - The shipper has a thread of its own, reads the journal file and takes none of the engine's locks, so a standby that stops reading does not hold up the engine. <!-- claim:repl-stalled-standby --> While a standby is connected a checkpoint waits up to 5 s for it, then is skipped and tried again; once the journal is 256 MiB it goes ahead and the standby needs a copy. A standby that is not connected holds nothing back.
 - **Write-ahead.** Every change to a book is recorded before it is applied:
   - a write or sync error halts the journal, and from then on **nothing changes a book**: cancels, modifies, replaces, the kill switch, expiry and session transitions are refused or suspended until a restart, and the admin book views answer 503; <!-- claim:journal-halt-freeze -->
   - a new order, a cancel, a modify, a replace, a session transition and an uncross, on both engines, run their refusal checks, then the journal write under the book's lock, and only a write that stands lets them change anything; an operation that can trade first cancels every order due on its clock, each cancel written first, and reads no clock after its own record, so it applies as replay will; an expiry sweep and the engine's own cancels (kill, DAY close, OCO siblings) write each cancel first and stop at the first refusal. Under Immediate sync (`--journal-sync immediate`) the book in memory after a refused write is the book a restart replays. <!-- claim:journal-write-ahead --> (`JournalWriteAheadTest` compares the two for a new order that rests, trades, meets an expired maker or trips the breaker, two transitions, the opening uncross, the volatility reopen and an expiry sweep halted after its first cancel, on both engines; against the code before the change 20 of those 22 cases differed, and so did a replace that meets an expired maker with no write refused at all. `JournalRecordBeforeEventTest` covers cancels, modifies and replaces.) Under GroupCommit (`OrderEngine`'s default) a write joins a batch and the operation is applied before the batch is written, so a batch that fails is cut whole with its operations still applied in memory until restart; nothing they produced is shown, and each is answered Error (`JournalHalted`);
@@ -189,7 +198,11 @@ What that leaves:
 - **Config keys that are not applied are refused**, not ignored: `instrument.<s>.tick_size`, `lot_size` and `participant.<id>.otr_limit`. Every book has a fixed 0.0001 tick and at most 200,000 ticks of band; per-instrument tick size is not supported.
 - **Admin HTTP** (`--port`, default 8080): binds 127.0.0.1 unless `--admin-bind` <!-- claim:admin-loopback -->; every endpoint except `/health` and `/readyz` needs the bearer token <!-- claim:admin-auth -->; the port opens after replay. Endpoints: `/health`, `/readyz`, `/metrics`, `/prometheus`, `/book`, `/auction`, `/audit`, `/otr` (symbol 0 only), `/journal/head`, `/version`, and the test-only `/chaos/order` (off unless armed). `/fees`, `/risk` and `/cat` were deleted.
 - **SIGHUP** re-reads the config; only the rate limit takes effect.
-- **Docker.** The image loads `config/engine.conf.example` and journals to a volume; `docker compose up` was checked once by hand. No CI step runs compose. Compose publishes order entry only as TLS on 9443, through its `tls-sidecar` service in the engine's network namespace; that was checked by hand too (a login over TLS 1.3 from another container acked, the engine's 9001 refused on the container's own address).
+- **A warm standby** (phase 1 of `docs/HighAvailability.md`; Runbook §10). `--replicate-listen` makes a primary, `--standby-of` its standby, `--cluster-id` and `--node-id` name them; a set that is unsafe or half given refuses to boot. <!-- claim:repl-flags-refused --> The nodes compare one hash of what decides admission and matching, <!-- claim:repl-config-hash --> and a reload that would change it under an attached standby is refused. The link crosses hosts only through two mutual-TLS sidecars that take the other node's certificate from the cluster's CA and no other. <!-- claim:repl-sidecar-mtls --> `POST /promote`, `GET /replication` and six gauges are the operator's side. `scripts/standby_failover.sh` kills a primary under load, promotes its standby and checks what was lost, and runs in CI.
+  - A standby at record N holds the books, positions, kill switches, trade ids and report streams that its primary would hold if it stopped at N and restarted, across its own checkpoints and restarts; where it cannot, it stops taking records, says why and refuses promotion. <!-- claim:standby-equals-primary -->
+  - While it follows it opens no order port or feed, runs no worker, expiry timer, DAY sweep or session schedule, and journals nothing of its own but checkpoints; a promotion starts all of them. <!-- claim:standby-own-nothing -->
+  - A promotion makes the new term durable before anything uses it. Killed at any step, the node restarts as a standby or as a primary of the new term, never of the old one, and takes no more of the old primary's records. <!-- claim:standby-promotes-durably -->
+- **Docker.** The image loads `config/engine.conf.example` and journals to a volume; compose publishes TLS only: order entry on 9443 and, on the host's loopback, the admin port on 8443, both through its `tls-sidecar` service, which runs as uid 10001 in the engine's network namespace; the engine's own 9001 and 8080 stay on loopback there. CI's compose job (`scripts/compose_smoke.sh`) starts the shipped file, trades over TLS, finds 9001 and 8080 closed from the host and from another container, and rotates the certificate.
 - **Runbook.** `docs/Runbook.md`. A CI job, `runbook-smoke`, runs its bash blocks; it passed on the pull request at `88b8e32`.
 
 ---
@@ -297,7 +310,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 1. TLS terminates in a stunnel sidecar (`deploy/tls`) in front of a loopback order port; the engine links no TLS library. Native TLS would put OpenSSL's code and its CVE cadence inside the matching process for one port a sidecar already covers; the cost is a second process and a measured round-trip increase.
 2. The order port's default bind is `127.0.0.1` (it was `0.0.0.0`), the library's `TcpGateway` default too, and an address off loopback refuses to boot unless `--gateway-allow-plaintext`. The rule holds with `--no-participant-auth`, since orders still cross.
 3. The opt-out is a flag or `OB_GATEWAY_ALLOW_PLAINTEXT=1`, with no config key, like every other waiver: a config file travels into tickets, and a waiver should show on the command line.
-4. The admin port is not refused off loopback: it already binds loopback by default, and the Docker image widens it for probes. Its bearer token still crosses the network in plaintext wherever it is widened (§10).
+4. The admin port is not refused off loopback: it already binds loopback by default, and the Docker image widens it for probes. Its bearer token crosses the network in plaintext wherever it is widened without TLS in front; compose no longer widens it (lane edge).
 5. The SoupBinTCP retransmission and snapshot ports are not refused off loopback: they serve public market data and check no password. The UDP feed and re-request server are not encrypted, by choice: what they carry is what every subscriber of a multicast feed receives.
 6. Client certificates are off by default and a two-line switch; a certificate is not tied to a participant credential (the `user:secret` login still decides who a session may act for), and no revocation list is configured.
 7. In compose the sidecar shares the engine container's network namespace, so the engine stays on loopback even there; the cost is that an engine container restarted outside compose needs the sidecar restarted.
@@ -318,22 +331,77 @@ Each lane of this round chose a rule where the review did not settle one. They a
 2. The short mode is the ctest `SoakShort`, labelled `soak` and not `project`, so CI does not run it: it takes minutes of clock time and four fixed ports. No scheduled workflow was added. `SoakHarnessSelfTest` (label `project`) checks the judging rules.
 3. Its thresholds (Runbook §12) are set to catch a leak or a loss on a shared host, not to measure: RSS growth projected over a day, a few fds or threads, a fourfold drift of the median round trip, bytes per request outside two thirds to one and a half times the start. The p99 drift is a warning only.
 4. Rate-limit and backpressure refusals are recorded, not failures (the client is told); ITCH gaps on loopback UDP are not judged; reports to an absent session are not failures with the report store on (it replays them).
-5. Reports a kill -9 loses between their release and the store's sync (§10) are counted and reported, not failed. What fails is an acked order missing from the journal, an order the journal holds that its owner was told had ended, a stream gap or duplicate, a drop copy that differs, or a book that differs from the reports.
+5. A report a kill -9 loses is a failure, now that a restart makes again those the store had not synced (lane reports below); the summary counts them. What else fails is an acked order missing from the journal, an order the journal holds that its owner was told had ended, a stream gap or duplicate, a drop copy that differs, or a book that differs from the reports.
 6. `benchmarks/RealisticWorkload.h` is not reused: it pre-generates a fixed stream on one symbol with cancels only. The harness draws a similar mix online, with replaces, IOC, market, DAY and GTD orders, on several symbols.
 7. A run of a day or more schedules the close for 23:58 UTC and the next day's open inside the run, so the market is closed for the rest of that night; the long run is best started just after midnight UTC on a weekday.
-8. The soak found the order port closing a listen-only drop copy every minute; a drop copy is now exempt from the idle timeout, and TCP keepalive finds one whose peer has gone. Two client rules stay, in `include/TcpGateway.h` and Runbook §12: a participant's session that sends nothing for a minute is closed (the protocol has no heartbeat message), and a client drops the live reports it hears between its login and its resume's Ack, which the replay repeats.
+8. The soak found the order port closing a listen-only drop copy every minute; a drop copy is now exempt from the idle timeout, and TCP keepalive finds one whose peer has gone. Two client rules stay, in `include/TcpGateway.h` and Runbook §12: a participant's session that sends nothing for a minute is closed (it can send a heartbeat since lane edge), and a client drops the live reports it hears between its login and its resume's Ack, which the replay repeats.
 
-**Lane ha** (high availability; a design and a model, no code: `docs/HighAvailability.md` §13)
-1. Replication is to be hand-written and held to `spec/ReplicatedJournal.tla`, not taken from NuRaft or braft: the journal is already the engine's total order with its own durability rules.
-2. Three nodes, the third a journal-only witness that votes and stores the journal but never leads.
-3. The operator triggers a promotion (`POST /promote`, which runs a vote); automatic elections are an optional last phase. Safety does not depend on the trigger: the model promotes any node at any moment.
-4. An ack waits until the record is durable on the primary and on one of two replicas; a primary without a quorum stops acking and never falls back to asynchronous replication by itself.
-5. A primary that hears of a newer term halts its order port and restarts as a replica, rather than rolling its book back.
-6. Execution reports are to be numbered in journal order so every node derives the same streams and a client resumes against the new primary; this also lets a restart regenerate a report that was released but not stored.
+**Lane ha** (high availability; the design and its model: `docs/HighAvailability.md` §13)
+1. Replication is to be hand-written and held to `spec/ReplicatedJournal.tla`, not taken from NuRaft or braft: the journal is already the engine's total order with its own durability rules. **Confirmed by the author, 2026-12-22.**
+2. Three nodes, the third a journal-only witness that votes and stores the journal but never leads. **Confirmed by the author, 2026-12-23.**
+3. The operator triggers a promotion (`POST /promote`, which runs a vote); automatic elections are an optional last phase. Safety does not depend on the trigger: the model promotes any node at any moment. **Confirmed by the author, 2026-12-23.**
+4. An ack waits until the record is durable on the primary and on one of two replicas; a primary without a quorum stops acking and never falls back to asynchronous replication by itself. **Confirmed by the author, 2026-12-23.**
+5. A primary that hears of a newer term halts its order port and restarts as a replica, rather than rolling its book back. **Confirmed by the author, 2026-12-23.**
+6. Execution reports are numbered in journal order (built, lane reports below) so every node derives the same streams and a client resumes against the new primary; this also lets a restart make again a report that was released but not stored. **Confirmed by the author, 2026-12-22.**
 7. Market data starts a new MoldUDP64 session per term, from 1, with the snapshot service; subscribers may miss the old primary's last trade messages.
 8. Clients find the new primary through one floating address, so existing clients need no change.
 9. Phase 1, a warm standby with an asynchronous stream, ships with a stated loss window and requires killing the old primary before promoting; skipping it for the quorum phase is the alternative.
 10. Cross-site disaster recovery stays outside the quorum (a later, asynchronous node with a stated loss window).
+
+**Lane journal** (phase 0: journal format v4 and the term file)
+1. A v3 journal stays v3 until the next checkpoint rather than being converted at boot, so the first run of a new build can still be undone; the first clean stop ends that, and there is no converter back.
+2. Terms cost 16 bytes on every record, kept separate from the position in the file (`sequenceNumber`), rather than making the position the index: every reader of a position keeps working, and a missing checkpoint record is still caught.
+3. A checkpoint's own records carry index 0: they describe a state and are not in the log.
+4. The term file is `<journal>.term`, with no flag, and a missing one is taken as a first boot when the journal holds nothing above term 1. Once promotions exist (phase 1), a missing file should refuse instead unless the operator says the node is new.
+5. A checkpoint that does not account for every entry appended is refused; `Journal::commitRewrite` used to discard what was appended in between (the engine never asked it to).
+
+**Lane reports** (execution reports as a function of the journal)
+1. A participant's reports are numbered in the order of the journal records behind them, and within a record in the order the book told them. The wire is unchanged: numbers stay dense per participant.
+2. An update no record causes (a post-only or FOK refusal, a cancel of an unknown order) gets an `Outcome` record when a report store is open, so the journal grows by one record per refusal. The alternative, leaving such reports unnumbered, would lose them in a crash.
+3. A stored report carries its record's timestamp, not the time the worker told it, so a replay makes the same bytes.
+4. `Accepted` is told once the order's record stands, after any expiry that record's request recorded first; it used to be told before.
+5. The store records its place with a mark at the end of each flush, not with an index on every report: the layout does not change, so an old store opens and an older build still reads a new one.
+6. A checkpoint waits for the store, and is refused if the store has failed: a journal that grows is preferred to a report that cannot be made again.
+7. A store and a journal that do not belong together are not reconciled by guesswork: the store is marked at the journal's end and logged, and the boot goes on.
+8. With a store and a journal a full report queue spills to memory instead of dropping, since a dropped report would shift every later number.
+
+**Lane edge**
+1. The heartbeat's Ack keeps its place in request order, behind answers still waiting, rather than going out at once: it then says the requests before it are dealt with. The cost is that it is not a pure network ping: a journal sync that hangs delays it.
+2. With participant auth on, nothing a connection sends before its login refreshes its idle clock, orders included (any byte did). It has 60 s from its accept to log in, a login frame sent byte by byte included.
+3. Compose serves the admin port as TLS on 8443 through the existing sidecar and publishes it on the host's 127.0.0.1; `OB_ADMIN_PUBLISH` opens it to a monitoring host. Publishing plain 8080 on 127.0.0.1 would have been one word, but other containers on the network would still reach it, and the first operator to scrape it from another host would have put the token back on the wire. The cost: monitoring that used `http://HOST:8080` must change, and the admin port needs the sidecar up.
+4. The admin service is in its own `deploy/tls/stunnel-admin.conf`, appended in the image, so a host that runs `stunnel.conf` by hand does not start exposing its admin port.
+5. The sidecar's user is a fixed uid, 10001, with no setting to change it: the operator gives it `server.key`. An upgrade that skips that leaves the sidecar restarting and order entry down, not open.
+6. A new order refused under a live order's id no longer resets what the port remembers of the live one, and that memory is per symbol. A terminal report lost to a full queue leaves its entry until a restart, bounded by `gatewayReportsDropped`.
+
+**Lane ops** (phase 1: the warm standby's flags, promotion, sidecars and failover test)
+1. The confirmation of a promotion is the exact phrase `old primary is dead` as the request's body, rather than a flag or a JSON field: it cannot be sent by a retrying script that does not say it.
+2. A promotion is refused while the old primary is still connected, with no override. After a power-off it waits until the link has timed out (Runbook §10).
+3. A port without a token never promotes, so `--admin-no-auth` with `--standby-of` refuses to boot.
+4. Each request to promote is synced to `<journal>.promotions` first; if that fails the node is not promoted.
+5. The configuration hash also covers the rate limit, the order pool's size, the auction dwell and the credentials' users and ids. It leaves out secrets (they may be rotated one node at a time), the build version and whether there is a report store: the operator checks those.
+6. A reload that changes the hash is refused whole while a standby is attached, a rate limit included. The alternative, applying it and letting the next handshake fail, would be found out during a failover.
+7. `--standby-of` stays in force until the operator removes it, so a promoted node restarted with its old flags is a standby again and takes no orders: an outage rather than two primaries.
+8. A primary that hears of a higher term says `DEPOSED` and sets a gauge; it does not stop itself. Phase 3 fences it.
+9. The sidecars check the other node's name as well as the CA, and take TLS 1.3 only. A new CA for the cluster is one more thing to keep; reusing the participants' would let any of them read the journal.
+10. The standby compose profile puts both nodes on one host: a rehearsal, not protection against losing the host.
+
+**Lane standby** (phase 1: following, and the promotion itself)
+1. A standby takes its own checkpoints at a primary's thresholds, between two batches, and none when it stops. The alternative, none until it is promoted, is simpler and lets its journal and its restart time grow without bound.
+2. A journal that has followed a primary is marked (`<journal>.standby`) and refuses to start without `--standby-of` until it is promoted. A lost flag is then an outage, not a second primary in the old term.
+3. A standby that differs from its primary stops, stays up to be looked at and cannot be promoted; it is made again from a copy. There is no override, so a primary lost in that time means restoring its journal.
+4. A report store that cannot be written stops the standby too. Following without it would keep the books and lose the streams.
+5. A promotion that fails after it let go of the link does not go back to following. Asked again, it goes on where it stopped, in the same term.
+6. A store copied after its journal may hold reports of records the standby never gets. A promoted node keeps their numbers and goes on after them, so no number is used twice and a client can hold a report of a lost order.
+7. A promoted node whose replication port cannot be opened is not promoted until it can. Trading without a standby instead is the alternative.
+8. An incoming order that self-trade prevention shrank and that rests now tells its owner its new size, as the resting order's owner was already told. It is one more message to a client in that case.
+
+**Lane link** (phase 1: shipping the journal)
+1. The primary listens and the standby connects, so the standby is configured with one address and the primary with none.
+2. Terms must be equal, not merely the standby's no higher: a standby made from a copy needs the term file too. A standby that adopted a higher term by itself is phase 2's.
+3. The handshake also compares the content of the record at the standby's last index, which tells apart two nodes that each ran alone in term 1. It proves nothing about earlier records.
+4. A checkpoint waits up to 5 s for a connected standby and is skipped if it is still behind, until the journal reaches 256 MiB; a disconnected standby holds nothing, so one that is down during a checkpoint, and lacks a record from before it, needs a copy. Holding for a disconnected standby up to the same cap would spare those copies, at the cost of a larger journal and a longer replay.
+5. A primary that hears of a higher term logs it and reports it (`higherTermSeen`), and goes on: stopping itself is phase 2's. In phase 1 the operator has killed it first.
+6. An idle shipper looks for new records once a millisecond, which adds up to that to the loss window.
 
 ---
 
@@ -349,7 +417,7 @@ Open on this commit.
 - Pro-rata and market-maker roles cannot be enabled in the binary.
 
 **Order entry**
-- Without `--report-store` reports to an absent session are lost. With it: a report dropped on a full queue leaves no mark in its participant's stream; reports released but not yet stored when the process dies are lost, and the journal cannot regenerate them (replay emits no events); a lockstep client still waits for about two syncs per order (below, lane pipeline).
+- Without `--report-store` reports to an absent session are lost. With it: a store deleted after a checkpoint cannot be made again, a replaced journal that has grown past the store's last mark is not noticed, and a replica started from a checkpoint would need each stream's count to number on (lane reports); a lockstep client still waits for about two syncs per order (below, lane pipeline).
 - Admin reads of a book (`/book`, `/audit`, `/auction`, `/otr`) take that book's lock and wait behind its worker. While the worker is saturated a read is slowed by orders of magnitude, though not starved (seen once in a local flood on Linux, not recorded as a measurement).
 - Refusal and "no such order" updates from the engine carry sequence id 0.
 - An early return in `main` after `startAsync` destroys the gateway before the workers stop (error paths only).
@@ -382,18 +450,18 @@ Open on this commit.
 - A halted feed (sequence file not writable) is not covered by a binary-level test: its `[ITCH] HALTED` line and `itchHalted` gauge are read from code.
 
 **Transport security (lane tls)**
-- The admin port's bearer token is plain HTTP. It binds loopback by default, but the Docker image sets `OB_ADMIN_BIND=0.0.0.0` and compose publishes 8080, so in the shipped compose the token crosses the network unencrypted. Nothing in the repo puts TLS in front of it.
+- The engine's admin port is plain HTTP. Compose puts TLS in front of it; the Docker image run by itself still sets `OB_ADMIN_BIND=0.0.0.0`, so publishing its 8080 sends the bearer token unencrypted.
 - Between the sidecar and the engine the order flow is plaintext on the host's loopback: anyone who can read the host's loopback traffic (root, or a process in the container's namespace) can read logins and orders.
 - The SoupBinTCP ports take a binding off loopback without an opt-out (public data, no password checked); a client that fills the login's password field anyway sends it in the clear.
 - With mTLS on, no certificate revocation is configured, and a certificate is not bound to the participant it belongs to.
-- The sidecar runs as root in its container; the key is readable by it, not by a dedicated user.
-- `GatewayTlsSidecarTest` runs only where stunnel is installed: CI's io_uring lane, not macOS or the sanitizer lanes. Compose's sidecar is not run in CI.
+- The engine runs as root in its container (the sidecar does not).
+- `GatewayTlsSidecarTest` runs only where stunnel is installed: CI's io_uring lane, not macOS or the sanitizer lanes. CI's compose job runs the sidecar's image, without mTLS.
 - TLS 1.0 and 1.1 are refused by the config's `sslVersionMin` and also by Ubuntu 24.04's OpenSSL defaults, so the test of that half would pass without the config line; the cipher half is the config's alone.
 
 **Configuration and deployment**
 - Per-instrument tick and lot sizes are not supported (fixed 0.0001 tick).
 - `config/engine.conf.example` still carries keys nothing reads, labelled as such.
-- No CI step runs `docker compose`; the feed was not checked end to end through compose.
+- CI's compose job does not check the market-data subscriber or the ITCH feed through compose.
 
 **Performance and measurement**
 - One benchmark run, on a shared hosted VM (§5): no bare-metal run, and no before-and-after on one machine for this round's changes.
@@ -407,8 +475,7 @@ Open on this commit.
 - Trace validation is sampled, limited to limit orders and their amendments, and drives `OrderBook` only.
 
 **High availability (lane ha)**
-- A single node: losing its host or disk stops trading until the journal is recovered on another machine by hand. The replicated journal that would remove this is designed in `docs/HighAvailability.md` (phases 0 to 5, each sized for one lane) and only its protocol is model-checked, at three nodes and journals of one or two records; no phase is implemented.
-- Today's single-node gap the design's phase 0 closes first: a report released but not yet stored when the process dies is lost (§3).
+- Losing a host stops trading until its warm standby is promoted by hand, or, without one, until the journal is recovered on another machine; orders acknowledged and not yet shipped are lost, and nothing but the operator stops an old primary. The replicated journal that would remove this is designed in `docs/HighAvailability.md` (phases 0 to 5, each sized for one lane) and only its protocol is model-checked, at three nodes and journals of one or two records. Phase 0, which makes one node's journal replicable, and phase 1, the warm standby, are built.
 
 **Research**
 - The BCS paper's Exp 4 does not reproduce on the current engine, and its headline is gross of fees (§8).
@@ -452,12 +519,13 @@ The first two blocks were run by hand on one machine; the third is CI.
 ## 12. File structure
 
 ```
-include/        76 headers
-src/            11 sources; main.cpp is OrderEngine
+include/        90 headers
+src/            14 sources; main.cpp is OrderEngine
 tests/          test sources, shell tests of the real binary, CTest registrations
 benchmarks/     HonestBenchmark, RealisticFlow, CoordinatedOmission, ColdCache,
                 SustainedLoadTest and others
-fuzz/           fuzz_gateway_engine (libFuzzer) and a standalone driver
+fuzz/           fuzz_gateway_engine, fuzz_replication_frames (libFuzzer) and a
+                standalone driver
 spec/           8 TLA+ specifications, their broken configurations, trace module
 tools/          journal replay CLI, journal mutation fuzzer, ITCH replay, time machine
 config/         engine.conf.example

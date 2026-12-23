@@ -1,0 +1,183 @@
+#include "Standby.h"
+
+#include "Journal.h"
+#include "StructuredLog.h"
+
+#include <cerrno>
+#include <cstring>
+#include <iostream>
+#include <utility>
+
+#include <unistd.h>
+
+namespace OrderMatcher {
+
+Standby::Standby(MatchingEngine& engine, ReportRebuild* reports)
+    : engine_(engine), reports_(reports), terms_(engine.getJournal()->path() + ".term") {}
+
+Standby::~Standby() {   // not close(): the link is gone before its sink is
+    if (reports_ && !promoted()) engine_.setCheckpointGate(nullptr);
+}
+
+bool Standby::start(Owner owner, std::string& err) {
+    owner_ = std::move(owner);
+    if (!terms_.load(err)) return false;
+    if (reports_ && reports_->mismatch()) {
+        err = std::string("the report store is not the primary's: ") + reports_->mismatch() +
+              ". Copy the primary's store, after its journal, and start again";
+        return false;
+    }
+    const uint64_t last = engine_.getJournal()->lastIndex();
+    if (reports_ && last > 0 && !reports_->store(last, /*evenIfNone=*/true, err)) return false;
+    term_.store(terms_.term(), std::memory_order_release);
+    applied_.store(last, std::memory_order_release);
+    // A checkpoint drops the records a report could be made again from, so the
+    // store is marked through them first.
+    if (reports_)
+        engine_.setCheckpointGate([this](uint64_t index) {
+            std::string why;
+            return reports_->store(index, /*evenIfNone=*/true, why);
+        });
+    return true;
+}
+
+LogPosition Standby::last() { return engine_.getJournal()->lastPosition(); }
+uint32_t Standby::lastDigest() { return engine_.getJournal()->lastDigest(); }
+
+bool Standby::append(std::span<const JournalEntry> entries, std::string& err) {
+    if (leaving_.load(std::memory_order_acquire)) {
+        err = "this node has stopped following";
+        return false;
+    }
+    if (err = fault(); !err.empty()) return false;
+
+    const bool taken = engine_.appendReplicated(entries, err);
+    if (engine_.getJournal()->halted()) return stop("the journal cannot be written: " + err, err);
+    // What is durable is applied, also when the disk took only a part: the
+    // primary sends the rest from last(), never this again.
+    const uint64_t durable = last().index;
+    for (const JournalEntry& e : entries) {
+        const uint64_t index = e.logIndex;
+        if (index <= applied_.load(std::memory_order_relaxed) || index > durable) continue;
+        if (!engine_.applyRecord(index, e))
+            return stop("the books refuse record " + std::to_string(index) +
+                        ", which the primary applied: the two nodes differ", err);
+        if (reports_ && reports_->mismatch())
+            return stop("the reports of record " + std::to_string(index) +
+                        " are not the stored ones: " + reports_->mismatch(), err);
+        applied_.store(index, std::memory_order_release);
+    }
+    std::string why;
+    if (reports_ && !reports_->store(durable, /*evenIfNone=*/false, why)) return stop(why, err);
+    if (!taken) return false;
+    engine_.checkpointIfDue();
+    if (engine_.getJournal()->halted()) return stop("the journal halted at a checkpoint", err);
+    return true;
+}
+
+bool Standby::stop(const std::string& why, std::string& err) {
+    err = "this standby has stopped applying: " + why;
+    {
+        std::lock_guard<std::mutex> lock(faultMutex_);
+        fault_ = err;
+    }
+    obSink().log(obEvent("standby_stopped", LogSeverity::Error)
+                     .kv("why", why)
+                     .kv("applied", (unsigned long long)applied_.load()));
+    std::cerr << "[Standby] STOPPED after record " << applied_.load() << ": " << why << ".\n"
+              << "          It takes nothing more and cannot be promoted (docs/Runbook.md).\n";
+    return false;
+}
+
+std::string Standby::fault() const {
+    std::lock_guard<std::mutex> lock(faultMutex_);
+    return fault_;
+}
+
+ReplicationStatus Standby::status() const {
+    ReplicationStatus s = owner_.linkStatus ? owner_.linkStatus() : ReplicationStatus{};
+    s.role = promoted() ? ReplicationStatus::Role::Primary : ReplicationStatus::Role::Standby;
+    s.term = term_.load(std::memory_order_acquire);
+    if (std::string why = fault(); !why.empty()) s.lastRefusal = std::move(why);
+    return s;
+}
+
+void Standby::reached(Step step, const char* name) {
+    step_ = step;
+    obSink().log(obEvent("standby_promotion")
+                     .kv("step", name)
+                     .kv("term", (unsigned long long)newTerm_)
+                     .kv("last_index", (unsigned long long)applied_.load()));
+}
+
+bool Standby::promote(uint64_t& newTerm, std::string& err) {
+    std::lock_guard<std::mutex> lock(promoteMutex_);
+    if (closed_) {
+        err = "this node is shutting down";
+        return false;
+    }
+    if (!advance(err)) return false;
+    promoted_.store(true, std::memory_order_release);
+    newTerm = newTerm_;
+    return true;
+}
+
+bool Standby::advance(std::string& err) {
+    Journal& journal = *engine_.getJournal();
+    if (step_ == Step::Follow) {
+        if (err = fault(); !err.empty()) return false;   // and keeps what it shows
+        leaving_.store(true, std::memory_order_release);
+        if (owner_.stopLink) owner_.stopLink();
+        reached(Step::LinkStopped, "link_stopped");
+    }
+    if (step_ == Step::LinkStopped) {
+        // Asked again: the append that was running may be the one that failed.
+        if (err = fault(); !err.empty()) return false;
+        const uint64_t next = terms_.term() + 1;
+        if (!terms_.advanceTo(next, err)) return false;
+        newTerm_ = next;
+        term_.store(next, std::memory_order_release);
+        reached(Step::TermDurable, "term_durable");
+    }
+    if (step_ == Step::TermDurable) {
+        if (!journal.setTerm(newTerm_)) {
+            err = "the journal holds a record of a term above " + std::to_string(newTerm_);
+            return false;
+        }
+        const std::string mark = markPath(journal.path());
+        if ((::unlink(mark.c_str()) != 0 && errno != ENOENT) || !Journal::syncDirOf(mark)) {
+            err = "cannot remove " + mark + ": " + std::strerror(errno);
+            return false;
+        }
+        reached(Step::MarkGone, "mark_gone");
+    }
+    if (step_ == Step::MarkGone) {
+        if (reports_ && !reports_->finish(err)) return false;
+        engine_.setReplayListener(nullptr);
+        if (reports_) engine_.setCheckpointGate(nullptr);   // the order port sets its own
+        engine_.finishReplay();
+        reached(Step::ReplayDone, "replay_done");
+    }
+    if (step_ == Step::ReplayDone) {
+        if (owner_.open && !owner_.open(err)) return false;
+        reached(Step::Open, "open");
+    }
+    return true;
+}
+
+void Standby::stopLinkIfFaulted() {
+    std::lock_guard<std::mutex> lock(promoteMutex_);
+    if (closed_ || leaving_.load(std::memory_order_acquire) || fault().empty()) return;
+    leaving_.store(true, std::memory_order_release);
+    if (owner_.stopLink) owner_.stopLink();
+}
+
+void Standby::close() {
+    std::lock_guard<std::mutex> lock(promoteMutex_);
+    if (closed_) return;
+    closed_ = true;
+    leaving_.store(true, std::memory_order_release);
+    if (step_ == Step::Follow && owner_.stopLink) owner_.stopLink();
+}
+
+}  // namespace OrderMatcher

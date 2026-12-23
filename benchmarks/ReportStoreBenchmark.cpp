@@ -5,7 +5,8 @@
 // k = 1, 16, 256, 4096: the mean per pass and per report, and append alone.
 // Part 2, the order port: one session sending IOCs lockstep against a resting
 // maker (each request its own pass), with and without a store; and the same
-// IOCs pipelined 200 at a time, so a pass runs many and syncs once.
+// IOCs pipelined 200 at a time, so a pass runs many and syncs once. Then both
+// with a store and a journal, alone and shipping it to a standby.
 // Part 3 (lane pipeline), the OrderEngine binary as deployed: its own journal
 // at the binary's default policy, with and without --report-store, over
 // loopback: lockstep (one session, one request in flight), pipelined (one
@@ -17,6 +18,7 @@
 //                             [OrderEngine binary [-- its extra arguments]]
 // Given the binary, only part 3 runs; it binds ports 30100-30199.
 
+#include "BenchStandby.h"
 #include "GatewayProcess.h"
 #include "GatewayTestClient.h"
 #include "MatchingEngine.h"
@@ -28,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -91,9 +94,16 @@ OrderRequest order(ParticipantId p, OrderId id, Side side, Quantity qty, OrderTy
 }
 
 // Mean microseconds per IOC: lockstep (pipeline 1) or `pipeline` in flight.
-double orderPort(const std::string& store, size_t pipeline, size_t iocs) {
+// With `journal`, the engine journals there as the binary does, and with
+// `standby` ships that journal to one.
+double orderPort(const std::string& store, size_t pipeline, size_t iocs,
+                 const std::string& journal = "", bool standby = false) {
     MatchingEngine engine;
     engine.addSymbol(0);
+    if (!journal.empty()) {
+        std::filesystem::remove(journal);
+        if (!engine.enableJournal(journal)) std::exit(1);
+    }
     ParticipantAuth auth;
     auth.addCredential("maker", "m", {1});
     auth.addCredential("taker", "t", {2});
@@ -107,6 +117,8 @@ double orderPort(const std::string& store, size_t pipeline, size_t iocs) {
     }
     engine.startAsync(1);
     gateway.start(0);
+    std::optional<BenchStandby> follower;
+    if (standby) follower.emplace(*engine.getJournal(), [&engine] { engine.syncDurableIndex(); });
     TestClient maker, taker;
     GatewayResponse resp{};
     maker.connect(gateway.port());
@@ -133,6 +145,7 @@ double orderPort(const std::string& store, size_t pipeline, size_t iocs) {
             ++answered;
     }
     const double us = usSince(t0) / static_cast<double>(iocs);
+    follower.reset();
     gateway.stop();
     engine.stopAsync();
     return us;
@@ -324,6 +337,16 @@ int main(int argc, char** argv) {
         std::filesystem::remove(store);
         std::printf("  %s  no store %8.1f us  store %8.1f us  (+%.1f us)\n",
                     pipeline == 1 ? "lockstep " : "200 in flight", without, with, with - without);
+        const std::string journal = pathIn(dir, "port_journal");
+        const auto journaled = [&](bool standby) {
+            const double us = orderPort(store, pipeline, kIocs, journal, standby);
+            std::filesystem::remove(store);
+            std::filesystem::remove(journal);
+            return us;
+        };
+        const double alone = journaled(false), followed = journaled(true);
+        std::printf("  %s  store and journal %8.1f us  and a standby %8.1f us  (%+.1f us)\n",
+                    pipeline == 1 ? "lockstep " : "200 in flight", alone, followed, followed - alone);
     }
     return 0;
 }

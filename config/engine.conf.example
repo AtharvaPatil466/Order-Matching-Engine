@@ -9,7 +9,8 @@
 # worker_cores, order_pool_capacity / trade_history_capacity,
 # volatility_auction_dwell_ms, instrument.<s>.min_price / max_price,
 # participants / participant.<id>.position_limit, gateway_port / gateway_bind /
-# participant_credentials, the itch_* keys, and rate_limit.default_rate /
+# participant_credentials, cluster_id / node_id / replicate_listen / standby_of,
+# the itch_* keys, and rate_limit.default_rate /
 # rate_limit.default_burst (at startup and on SIGHUP).
 #
 # OrderEngine refuses to start without a band for every symbol, a position
@@ -54,6 +55,15 @@ instrument.3.max_price = 200000
 participants = 100,101
 participant.100.position_limit = 1000000
 participant.101.position_limit = 1000000
+
+# ── Replication ──────────────────────────────────────────────────────────────
+# A warm standby (docs/Runbook.md §10). Off unless replicate_listen (a primary)
+# or standby_of (its standby) is set; both ids are then required, and both
+# addresses are loopback, behind the mutual-TLS sidecars of deploy/tls.
+# cluster_id       = venue-1
+# node_id          = node-a
+# replicate_listen = 127.0.0.1:9100
+# standby_of       = 127.0.0.1:9100
 
 # ── Per-symbol memory ────────────────────────────────────────────────────────
 # Both are allocated AND touched when a book is created, so they are resident

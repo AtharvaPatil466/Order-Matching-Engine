@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <mutex>
+#include <span>
 #include <string>
 #include <vector>
 #include <unistd.h>
@@ -28,7 +30,6 @@
 #include <liburing.h>
 #include <array>
 #include <condition_variable>
-#include <mutex>
 #include <thread>
 #endif
 
@@ -89,7 +90,7 @@ inline uint32_t computeCRC32(const void* data, size_t length) {
 // ever written here".
 //
 // LEGACY DISCRIMINATION. A pre-header file begins with a JournalEntry, whose
-// first byte is entryType — always 1..9. `magic` begins with 'O' (0x4F), which
+// first byte is entryType — always 1..10. `magic` begins with 'O' (0x4F), which
 // no entryType can be, so "starts with the magic" separates a headered file
 // from a pre-header one with certainty rather than by probability. Files
 // written before this header are still read, as bare records.
@@ -99,6 +100,11 @@ struct JournalFileHeader {
     uint32_t formatVersion;  // bump when the file or record layout changes
     uint32_t recordSize;     // sizeof(JournalEntry) as the writer saw it
     uint64_t contentEpoch;   // what the WRITER's records mean; see below
+    // v4 only: a v1-v3 file's records start here, at JOURNAL_V3_HEADER_BYTES.
+    uint64_t coveredIndex;   // log index this file's checkpoint covers; 0: none
+    uint64_t coveredTerm;    // and the term of the record at that index
+    uint32_t headerCrc;      // CRC32-C of everything before it
+    uint32_t reserved;       // 0; keeps the header a multiple of 8
 };
 #pragma pack(pop)
 
@@ -117,7 +123,16 @@ inline constexpr uint32_t JOURNAL_FORMAT_V2      = 2;
 // before its first new record, which is also why the meaning is carried per
 // record — an upgraded file holds both kinds.
 inline constexpr uint32_t JOURNAL_FORMAT_V3      = 3;
-inline constexpr uint32_t JOURNAL_FORMAT_CURRENT = JOURNAL_FORMAT_V3;
+// v4: every record carries the TERM of the node that wrote it and its LOG INDEX
+// (JournalEntry::term, ::logIndex), and the header says which index and term
+// the file's checkpoint covers, so a record keeps one index across checkpoints
+// and restarts (docs/HighAvailability.md 5.1). The records are longer, so a v3
+// file is never upgraded in place: it stays v3, records appended to it
+// included, until the next checkpoint rewrites it whole as v4. No file holds
+// both. Its records read as term 0 with index = position. A v3 build refuses a
+// v4 file by its version.
+inline constexpr uint32_t JOURNAL_FORMAT_V4      = 4;
+inline constexpr uint32_t JOURNAL_FORMAT_CURRENT = JOURNAL_FORMAT_V4;
 
 // contentEpoch answers a different question from formatVersion, and conflating
 // the two would be a lie in both directions. formatVersion is the LAYOUT
@@ -167,7 +182,8 @@ inline constexpr unsigned SNAPSHOT_ARRIVAL_SHIFT = 8;
 
 inline constexpr uint64_t JOURNAL_EPOCH_LEGACY     = 0;  // may hold seeded orders
 inline constexpr uint64_t JOURNAL_EPOCH_NO_SEEDING = 1;  // writer seeded nothing
-static_assert(sizeof(JournalFileHeader) == 24,
+inline constexpr size_t JOURNAL_V3_HEADER_BYTES = offsetof(JournalFileHeader, coveredIndex);
+static_assert(JOURNAL_V3_HEADER_BYTES == 24 && sizeof(JournalFileHeader) == 48,
               "JournalFileHeader is on disk; changing its size needs a format "
               "version bump and a migration path");
 
@@ -198,10 +214,21 @@ struct JournalEntry {
         // newQty = trades executed. Written by a checkpoint after the orders,
         // whose re-adds count again, so replay sets rather than adds. Safe to
         // skip like Counters: an older reader restarts them at 0, as it did.
-        Position = 9
+        Position = 9,
+        // An order update no other record causes: the worker refused a request
+        // (post-only, FOK, a cancel of an unknown id) and changed no book.
+        // Written only while a report store is open, so that every report has
+        // a record and a participant's stream is a function of the journal
+        // (TcpGateway.h, "Report streams"). orderId, quantity = remainingQty,
+        // newQty = filledQty, price = lastFillPrice, displayQty = OrderStatus,
+        // minQty = RejectReason, hidden = the event drew the book's event
+        // number. Safe to skip like Counters: it changes nothing.
+        Outcome = 10
     };
 
     Type entryType;
+    // The record's position in its file, from 1. A checkpoint renumbers it;
+    // the number that names a record for ever is logIndex.
     uint64_t sequenceNumber;
     uint64_t timestamp;
     OrderId orderId;
@@ -223,9 +250,26 @@ struct JournalEntry {
     bool hidden;
     Price newPrice;
     Quantity newQty;
+    // v4 (see JOURNAL_FORMAT_V4). Both 0 on a checkpoint's own records, which
+    // describe the state at the header's coveredIndex and are not in the log.
+    uint64_t term;
+    uint64_t logIndex;
     uint32_t checksum;
 };
 #pragma pack(pop)
+
+// A v1-v3 record is the same bytes without term and logIndex.
+inline constexpr size_t JOURNAL_V3_BODY_BYTES   = offsetof(JournalEntry, term);
+inline constexpr size_t JOURNAL_V3_RECORD_BYTES = JOURNAL_V3_BODY_BYTES + sizeof(uint32_t);
+static_assert(JOURNAL_V3_RECORD_BYTES == 134 && sizeof(JournalEntry) == 150,
+              "JournalEntry is on disk; changing it needs a format version bump "
+              "and a migration path");
+
+// A place in the log: a record's index and term. {0, 0} is before the first.
+struct LogPosition {
+    uint64_t index{0};
+    uint64_t term{0};
+};
 
 // Snapshot records also reuse newPrice, otherwise unused by them, for the
 // order's executed quantity (cumQty). A replace's newQty is the order's new
@@ -294,6 +338,10 @@ inline bool countersAnchoredRange(const JournalEntry& e, Price& minPrice) {
     return true;
 }
 
+// And, in minQty, the number the book's next event takes (0: none), so a
+// report's sequenceId continues across a checkpoint and a restart.
+inline uint64_t countersNextEvent(const JournalEntry& e) { return e.minQty; }
+
 // An iceberg Snapshot's remaining slice; 0 restores nothing (see ICEBERG_SLICE).
 inline Quantity snapshotIcebergSlice(const JournalEntry& e) {
     return (e.newQty & SNAPSHOT_ICEBERG_SLICE) ? static_cast<Quantity>(e.stopLimitPrice) : 0;
@@ -338,6 +386,7 @@ void applyPositionRecord(Book& book, const JournalEntry& e) {
 }
 
 class Journal {
+    friend class JournalTail;   // reads the file as this class lays it out
 public:
     enum class SyncPolicy : uint8_t {
         Immediate,
@@ -541,12 +590,14 @@ public:
                      Price lastTradePrice = 0, Price referencePrice = 0,
                      Quantity lastTradeQty = 0, uint64_t nextArrival = 0,
                      bool anchored = false, Price anchoredMin = 0,
-                     bool volatilityStarted = false, uint64_t volatilityStart = 0) {
+                     bool volatilityStarted = false, uint64_t volatilityStart = 0,
+                     uint64_t nextEvent = 0) {
         JournalEntry entry{};
         entry.entryType = JournalEntry::Type::Counters;
         entry.expiryTime = nextArrival;  // see countersNextArrival
         entry.hidden = anchored;         // see countersAnchoredRange
         entry.stopPrice = anchoredMin;
+        entry.minQty = nextEvent;        // see countersNextEvent
         entry.displayQty = volatilityStarted ? volatilityStart + 1 : 0;  // see countersVolatilityClock
         entry.timestamp = now();
         entry.symbolId = symbolId;
@@ -555,6 +606,23 @@ public:
         entry.price = lastTradePrice;
         entry.newPrice = referencePrice;
         entry.newQty = lastTradeQty;
+        appendEntry(entry);
+    }
+
+    // `u`: an OrderUpdate (a template so this header need not include OrderBook.h).
+    template <typename Update>
+    void logOutcome(SymbolId symbolId, const Update& u) {
+        JournalEntry entry{};
+        entry.entryType = JournalEntry::Type::Outcome;
+        entry.timestamp = now();
+        entry.symbolId = symbolId;
+        entry.orderId = u.orderId;
+        entry.quantity = u.remainingQty;
+        entry.newQty = u.filledQty;
+        entry.price = u.lastFillPrice;
+        entry.displayQty = static_cast<Quantity>(u.status);
+        entry.minQty = static_cast<Quantity>(u.rejectReason);
+        entry.hidden = u.sequenceNumber != 0;
         appendEntry(entry);
     }
 
@@ -600,6 +668,107 @@ public:
         entry.quantity = ordersSubmitted;
         entry.newQty = tradesExecuted;
         appendEntry(entry);
+    }
+
+    // A standby's append (docs/HighAvailability.md 5.1): records another node
+    // wrote, which keep their index, term and every other byte but the two that
+    // belong to this file, their position in it (sequenceNumber) and the CRC
+    // over that. True once all of them are durable here. False, `err` saying
+    // why, and none of them taken, when they do not continue this journal: a
+    // gap, a repeat, a term below the last record's or above this node's own
+    // (setTerm: a term is durable before it is used), or a CRC that does not
+    // check. False too when the disk takes only some: the journal has then
+    // halted, or lastIndex() says how many it holds. Under the append lock.
+    bool appendReplicated(std::span<const JournalEntry> entries, std::string& err) {
+        const auto refuse = [&err](std::string why) {
+            err = std::move(why);
+            return false;
+        };
+        if (!file_ || recoveryFailed_ || halted())
+            return refuse("the journal " + filePath_ + " takes no records");
+        cutTornTail();   // first: a file torn in its header reads as v3 until then
+        if (isV3_)
+            return refuse("the journal " + filePath_ + " is in format v3, which has no terms");
+        flush();
+        if (halted() || !batch_.empty()) return refuse("the journal has records it cannot write");
+        if (entries.empty()) return true;
+        LogPosition at = lastPosition();
+        if (!continuesLog(at, term_, entries, err)) return false;
+
+        const uint64_t heldTerm = lastTerm_;
+        batch_.assign(entries.begin(), entries.end());
+        clearNumbers(batch_);
+        entriesAppended_ += entries.size();
+        lastTimestamp_ = entries.back().timestamp;
+        lastTerm_ = entries.back().term;
+        flush();
+        if (halted()) return refuse("the journal halted while writing them");
+        if (!batch_.empty()) {
+            // The disk took a prefix. What it did not take was never here: the
+            // sender has it, and sends it again from lastIndex().
+            const size_t written = entries.size() - batch_.size();
+            entriesAppended_ -= batch_.size();
+            batch_.clear();
+            lastTerm_ = written > 0 ? entries[written - 1].term : heldTerm;
+        }
+        if (durableIndex() < lastIndex()) {   // written, its sync skipped (a fault point)
+            if (!syncFile()) {
+                halt("syncing replicated records", errno);
+                return refuse("the journal halted while syncing them");
+            }
+            durableIndex_.store(lastIndex(), std::memory_order_release);
+        }
+        return lastIndex() == entries.back().logIndex ||
+               refuse("the disk took the records only through " + std::to_string(lastIndex()));
+    }
+
+    // Do `entries` follow `at` in the log: each index one more than the last,
+    // terms that never fall and are at most `maxTerm`, every CRC right? Moves
+    // `at` past them; on false `err` names the first that does not.
+    static bool continuesLog(LogPosition& at, uint64_t maxTerm,
+                             std::span<const JournalEntry> entries, std::string& err) {
+        LogPosition p = at;
+        for (const JournalEntry& e : entries) {
+            const LogPosition next{e.logIndex, e.term};
+            const char* what =
+                next.index != p.index + 1 ? "is not the next index"
+                : next.term < p.term      ? "is of a lower term"
+                : next.term > maxTerm     ? "is of a term above this node's"
+                : e.checksum != computeCRC32(&e, offsetof(JournalEntry, checksum))
+                    ? "fails its CRC" : nullptr;
+            if (what) {
+                err = "record " + std::to_string(next.index) + " of term " +
+                      std::to_string(next.term) + " " + what + ": the log is at " +
+                      std::to_string(p.index) + " of term " + std::to_string(p.term) +
+                      ", this node's term is " + std::to_string(maxTerm);
+                return false;
+            }
+            p = next;
+        }
+        at = p;
+        return true;
+    }
+
+    // What a record says, wherever it is stored: its CRC without its position
+    // in the file. Never 0.
+    static uint32_t recordDigest(JournalEntry e) {
+        e.sequenceNumber = 0;
+        const uint32_t crc = computeCRC32(&e, offsetof(JournalEntry, checksum));
+        return crc != 0 ? crc : 1;
+    }
+
+    // recordDigest() of the last record; 0 when a checkpoint has dropped it, or
+    // there is none, or it is not on disk yet. Under the append lock.
+    uint32_t lastDigest() const {
+        char raw[sizeof(JournalEntry)];
+        JournalEntry e{};
+        if (!file_ || !batch_.empty() || sequence_ == 0 ||
+            ::pread(fileno(file_), raw, recordBytes(),
+                    static_cast<off_t>(dataOffset_ + (sequence_ - 1) * recordBytes())) !=
+                static_cast<ssize_t>(recordBytes()) ||
+            !decodeRecord(raw, isV3_, e) || e.logIndex == 0)
+            return 0;
+        return recordDigest(e);
     }
 
     std::vector<JournalEntry> readAll(bool validateCRC = true,
@@ -649,11 +818,20 @@ public:
     void truncate() {
         if (halted()) return;   // the file is what a restart replays; keep it
         flush();
+        // The records go, their indexes are spent: the empty file says so in
+        // its header, or a restart would hand them out again.
+        const LogPosition spent = lastPosition();
+        batch_.clear();
         close();
         open("wb+");
         tornBytes_ = 0;   // the whole file was discarded on purpose
         sequence_ = 0;
         persistedEntries_.store(0, std::memory_order_relaxed);
+        startAfter(spent);
+        if (spent.index > 0) {
+            writePendingHeader();
+            if (!halted() && file_ && !syncFile()) halt("syncing the truncated journal", errno);
+        }
     }
 
     // Split into prepare/commit so a caller can build the replacement OUTSIDE
@@ -666,17 +844,27 @@ public:
     // because the snapshot was built from a book state that predates it. See
     // MatchingEngine::checkpointInternal.
     bool rewriteAtomically(const std::function<void(Journal&)>& writer) {
-        if (!prepareRewrite(writer)) return false;
+        if (!prepareRewrite(writer, lastPosition())) return false;
         return commitRewrite();
     }
 
     // Build the replacement into <path>.tmp. Touches nothing owned by this
     // journal; safe to call without the caller's append lock held.
-    bool prepareRewrite(const std::function<void(Journal&)>& writer) {
+    //
+    // It first asks the rewrite gate, which may block (setRewriteGate).
+    //
+    // `covered`: lastPosition() where the state `writer` describes was taken,
+    // read under the append lock. The replacement's header carries it, and the
+    // records after the checkpoint continue from it.
+    bool prepareRewrite(const std::function<void(Journal&)>& writer, LogPosition covered) {
         // A halted journal's caller holds state the disk refused — the order
         // whose commit failed is in the book. A snapshot of that book would
         // make it durable after its client was told it was rejected.
         if (halted()) return false;
+        {
+            std::lock_guard<std::mutex> lock(gateMu_);
+            if (rewriteGate_ && !rewriteGate_(covered.index)) return false;
+        }
         const std::string tmpPath = filePath_ + ".tmp";
         // A previous rewrite that crashed between close() and rename() can
         // leave a stale sibling. Clear it here — the one place that is about
@@ -725,6 +913,11 @@ public:
             temp.contentEpoch_ = contentEpoch_;
             // Its entry only matters once renamed, and the rename syncs it.
             temp.dirSyncPending_ = false;
+            // The checkpoint's own records are not in the log.
+            temp.checkpointRecords_ = true;
+            temp.startAfter(covered);
+            // Even with nothing resting: the header alone says what is covered.
+            temp.writePendingHeader();
             writer(temp);
             temp.flush();
             // The snapshot is about to REPLACE the live journal, so publishing
@@ -744,20 +937,30 @@ public:
             // succeeded — a real write error halts the temp journal (D4) and
             // its unsynced bytes must never be renamed over the live file.
             n = temp.entriesAppended_;
-            const uint64_t expectedBytes =
-                n == 0 ? 0 : sizeof(JournalFileHeader) + n * sizeof(JournalEntry);
+            const uint64_t expectedBytes = sizeof(JournalFileHeader) + n * sizeof(JournalEntry);
             struct stat st{};
             snapshotComplete = temp.pendingEntries() == 0 && !temp.recoveryFailed_ &&
                                !temp.halted() &&
                                temp.file_ && ::fstat(fileno(temp.file_), &st) == 0 &&
-                               static_cast<uint64_t>(st.st_size) == expectedBytes;
+                               static_cast<uint64_t>(st.st_size) == expectedBytes &&
+                               (n > 0 || temp.syncFile());   // no commit synced the header
         }
         if (!snapshotComplete) {
             std::remove(tmpPath.c_str());
             return false;
         }
         preparedRecords_ = n;
+        preparedCovers_ = covered.index;
         return true;
+    }
+
+    // Asked before a rewrite drops the records through `index`: true once nobody
+    // reading the file needs them, false to skip this rewrite. For the
+    // replication shipper; the engine's own gate (the report store's) is asked
+    // before it. Any thread: once this returns, the old gate is not running.
+    void setRewriteGate(std::function<bool(uint64_t index)> gate) {
+        std::lock_guard<std::mutex> lock(gateMu_);
+        rewriteGate_ = std::move(gate);
     }
 
     // Swap a prepared <path>.tmp over the live journal. MUST be called with the
@@ -767,9 +970,10 @@ public:
     // was taken from. They are copied onto the end of the replacement before
     // the swap, so the caller can let appends run while the snapshot is built
     // (THR-13) — provided the snapshot is exactly the journal minus those
-    // entries, which is the caller's to guarantee (MatchingEngine's cut). With
-    // the default 0, anything appended since prepareRewrite() is discarded by
-    // the rename.
+    // entries, which is the caller's to guarantee (MatchingEngine's cut). What
+    // is covered plus the tail must be every entry appended: anything else
+    // would discard a record, and give its index to another one after a
+    // restart. Refused, the live journal left as it was.
     bool commitRewrite(uint64_t tail = 0) {
         const std::string tmpPath = filePath_ + ".tmp";
         if (halted()) {
@@ -782,7 +986,9 @@ public:
 
         // Commit whatever is still batched before the handle closes.
         flush();
-        if (tail > 0 && !appendTailTo(tmpPath, tail)) {
+        const LogPosition last = lastPosition();
+        if (halted() || !batch_.empty() || preparedCovers_ + tail != last.index ||
+            (tail > 0 && !appendTailTo(tmpPath, tail))) {
             std::remove(tmpPath.c_str());
             return false;   // the live journal is untouched and still open
         }
@@ -823,6 +1029,10 @@ public:
             halt("syncing the directory after the checkpoint rename", dirErr);
             return false;
         }
+        if (lastIndex() != last.index) {   // the next record would reuse or skip one
+            halt("reading back the log index after the checkpoint", 0);
+            return false;
+        }
         return true;
     }
 
@@ -835,6 +1045,49 @@ public:
     size_t maxSizeMb() const { return maxSizeMb_; }
 
     uint64_t getSequence() const { return sequence_; }
+
+    // The log index of the entry most recently appended: 1 for the first record
+    // this journal ever held, plus 1 per record. Read it where you appended,
+    // under the same lock. Batched entries count: a number is given back when
+    // its commit fails and taken again when the entry is retried, so the sum
+    // does not move. A HALTED journal holds entries that never reached the
+    // disk; their indexes are not records, and a restart uses them again. Not
+    // meaningful inside onDurable, which fires in the middle of a commit.
+    //
+    // One counter serves both numbers: the index is the position plus an offset
+    // fixed when the file was opened, so whatever rewinds the one rewinds the
+    // other.
+    uint64_t lastIndex() const { return sequence_ + batch_.size() + indexOffset_; }
+
+    // Every record up to this index is on stable storage. Any thread, no lock.
+    // A record is in the file before it is durable, and a failed sync cuts it
+    // out again, so nothing may leave this node past here. What an earlier
+    // process wrote counts as durable once the file is opened; whoever sends
+    // records away syncs the file once first (ReplicationShipper::start).
+    uint64_t durableIndex() const { return durableIndex_.load(std::memory_order_acquire); }
+
+    // lastIndex() with that entry's term: what a checkpoint taken now covers.
+    LogPosition lastPosition() const { return {lastIndex(), lastTerm_}; }
+
+    // The term stamped on every later append (docs/HighAvailability.md 5.3),
+    // from the node's TermStore. False, changing nothing, for one below a
+    // record's already in the journal. Without a call, a journal continues at
+    // the term it holds, 1 in a new one. A v3 file has nowhere to keep it: its
+    // records stay term 0 until a checkpoint rewrites the file.
+    bool setTerm(uint64_t term) {
+        if (term == 0 || term < lastTerm_) return false;
+        term_ = term;
+        return true;
+    }
+    uint64_t term() const { return term_; }
+
+    // The file's format: JOURNAL_FORMAT_CURRENT, or V3 for an older file that
+    // no checkpoint has rewritten yet (v1, v2 and pre-header files take v3
+    // records and are marked so before the first).
+    uint32_t formatVersion() const { return isV3_ ? JOURNAL_FORMAT_V3 : JOURNAL_FORMAT_V4; }
+
+    // That entry's timestamp (0: none this run), read under the same lock.
+    uint64_t lastTimestamp() const { return lastTimestamp_; }
 
     // True when the journal opened a file it could not read at all and is
     // therefore refusing to append. See checkRecoverable().
@@ -928,8 +1181,7 @@ public:
         bytesOnDisk_.store(tornFrom_, std::memory_order_relaxed);
         if (tornFrom_ == 0) {
             // Not even a header survived: this is a new file now.
-            pendingHeader_ = true;
-            dataOffset_ = sizeof(JournalFileHeader);
+            beginNewFile();
             contentEpoch_ = JOURNAL_EPOCH_NO_SEEDING;
         }
         tornBytes_ = 0;
@@ -956,7 +1208,7 @@ public:
     static size_t headerBytesOf(const std::string& path) {
         FILE* f = std::fopen(path.c_str(), "rb");
         if (!f) return 0;
-        const size_t bytes = headerBytesOfStream(f);
+        const size_t bytes = framingOf(f).headerBytes;
         std::fclose(f);
         return bytes;
     }
@@ -1034,7 +1286,13 @@ protected:
         // ordinal (DurabilityGate) keeps holding them, instead of reading the
         // previous ordinal — already durable — and releasing them. commitBatch
         // writes nothing once halted.
+        //
+        // A torn tail goes first: when it is all the file holds, cutting it
+        // decides the format the entry is numbered and sealed for.
+        if (tornBytes_ != 0) cutTornTail();
         batch_.push_back(entry);
+        lastTimestamp_ = entry.timestamp;
+        if (!checkpointRecords_ && !isV3_) batch_.back().term = lastTerm_ = term_;
         // Append ordinal, distinct from sequenceNumber: sequences are assigned
         // at COMMIT time so a crash leaks no phantom numbers, which makes them
         // useless for identifying an entry that has only been appended. This
@@ -1051,7 +1309,7 @@ protected:
 
     // Persistence contract:
     //   1. Decide how many entries to attempt this commit (`toWrite`).
-    //   2. Assign sequenceNumber and CRC to that prefix only — these are the
+    //   2. Assign sequenceNumber, logIndex and CRC to that prefix only — these are the
     //      entries we are about to commit to disk.
     //   3. write(2) the prefix. A torn-write fault shrinks the prefix and
     //      keeps the unwritten suffix in batch_ for the next commit, its
@@ -1086,6 +1344,27 @@ protected:
         commitBatchSync();
     }
 
+    // Number the first `n` entries of batch_ and seal them with their CRC.
+    void numberEntries(size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            JournalEntry& e = batch_[i];
+            e.sequenceNumber = ++sequence_;
+            if (!checkpointRecords_) e.logIndex = sequence_ + indexOffset_;
+            e.checksum = computeCRC32(&e, isV3_ ? JOURNAL_V3_BODY_BYTES
+                                                : offsetof(JournalEntry, checksum));
+        }
+    }
+
+    // An entry back in memory has no number until its next commit gives it
+    // one. Its term stays: that is the term it was appended in.
+    static void clearNumbers(std::vector<JournalEntry>& entries) {
+        for (auto& e : entries) {
+            e.sequenceNumber = 0;
+            e.logIndex = 0;
+            e.checksum = 0;
+        }
+    }
+
     // Synchronous commit path: write(2) → fdatasync, then fire onDurable inline
     // once the sync is durable. Used on macOS, on Linux without liburing (or
     // when the ring failed to init), and as the io_uring SQE-exhaustion
@@ -1118,11 +1397,7 @@ protected:
         // and libstdc++-GCC both accept it; if a future toolchain
         // emits -Winvalid-offsetof, suppress at the build level
         // rather than rewriting the CRC range.
-        for (size_t i = 0; i < toWrite; ++i) {
-            batch_[i].sequenceNumber = ++sequence_;
-            batch_[i].checksum = computeCRC32(&batch_[i],
-                                              offsetof(JournalEntry, checksum));
-        }
+        numberEntries(toWrite);
 
         // Fault: bit-flip one byte in one entry of the prefix after CRC
         // assignment. Exercises CRC validation on recovery.
@@ -1173,10 +1448,12 @@ protected:
             }
         }
 
+        if (durable) durableIndex_.store(sequence_ + indexOffset_, std::memory_order_release);
+
         // Only whole entries land, so this stays exact. Atomic because the
         // io_uring reaper reaches this path off the caller's thread, the same
         // reason persistedEntries_ is atomic.
-        bytesOnDisk_.fetch_add(toWrite * sizeof(JournalEntry), std::memory_order_relaxed);
+        bytesOnDisk_.fetch_add(toWrite * recordBytes(), std::memory_order_relaxed);
         persistedEntries_.fetch_add(toWrite, std::memory_order_relaxed);
         // Counter cached at function-static scope — first call locks the
         // registry to allocate; subsequent calls hit the atomic directly.
@@ -1204,10 +1481,7 @@ protected:
         // will be renumbered on the next commit. To keep that retry pure
         // (no stale CRCs/sequences), zero out those fields now.
         batch_.erase(batch_.begin(), batch_.begin() + static_cast<std::ptrdiff_t>(toWrite));
-        for (auto& e : batch_) {
-            e.sequenceNumber = 0;
-            e.checksum = 0;
-        }
+        clearNumbers(batch_);
     }
 
     // `n` entries were written; returns how many are now durable to report.
@@ -1227,10 +1501,7 @@ protected:
     // as the fault-injected short write leaves its suffix.
     void keepUnwritten(size_t n) {
         sequence_ -= n;
-        for (auto& e : batch_) {
-            e.sequenceNumber = 0;
-            e.checksum = 0;
-        }
+        clearNumbers(batch_);
     }
 
 #if defined(__linux__) && defined(OB_HAVE_LIBURING)
@@ -1269,6 +1540,13 @@ protected:
         if (halted() || batch_.empty()) {
             return;
         }
+        // A v3 file's records are not batch_'s bytes, and the ring writes a
+        // slot of entries as it is. No chain is in flight here, so the
+        // synchronous path may write; a checkpoint ends this (v4).
+        if (isV3_) {
+            commitBatchSync();
+            return;
+        }
 
         auto& fi = FaultInjector::instance();
         size_t toWrite = batch_.size();
@@ -1286,11 +1564,7 @@ protected:
         }
 
         // Assign sequence numbers + CRCs to the prefix we're about to submit.
-        for (size_t i = 0; i < toWrite; ++i) {
-            batch_[i].sequenceNumber = ++sequence_;
-            batch_[i].checksum = computeCRC32(&batch_[i],
-                                              offsetof(JournalEntry, checksum));
-        }
+        numberEntries(toWrite);
 
         // Fault: bit-flip one byte after CRC assignment (exercises recovery).
         if (fi.shouldFail("journal.commit.bit_flip")) {
@@ -1331,6 +1605,7 @@ protected:
                             batch_.begin() + static_cast<std::ptrdiff_t>(toWrite));
             slot.firstSeq = slot.buf.front().sequenceNumber;
             slot.count = static_cast<uint32_t>(toWrite);
+            slot.lastIndex = sequence_ + indexOffset_;
             slot.startBytes = bytesOnDisk_.load(std::memory_order_relaxed);
             slot.writeRes = INT32_MIN;
             slot.fsyncRes = INT32_MIN;
@@ -1384,10 +1659,7 @@ protected:
         // short-write tail stays in batch_, renumbered on the next commit.
         batch_.erase(batch_.begin(),
                      batch_.begin() + static_cast<std::ptrdiff_t>(toWrite));
-        for (auto& e : batch_) {
-            e.sequenceNumber = 0;
-            e.checksum = 0;
-        }
+        clearNumbers(batch_);
 
         // Immediate means durable when the append RETURNS — the contract the
         // synchronous path always met, and the one the order-entry binary sends
@@ -1523,12 +1795,13 @@ protected:
                 // writer, which folds it in front of batch_ before anything
                 // else (commitBatchAsync) and keeps holding it.
                 requeue_.assign(slot.buf.begin(), slot.buf.end());
-                for (auto& e : requeue_) { e.sequenceNumber = 0; e.checksum = 0; }
+                clearNumbers(requeue_);
                 pendingRewind_ = slot.count;
                 cutTo = slot.startBytes;
             } else {
                 written = slot.count;
                 durable = slot.wantAck;
+                if (durable) durableIndex_.store(slot.lastIndex, std::memory_order_release);
                 acked = ackAfterSync(written, durable);   // DA-7, under ringMu_
             }
         }
@@ -1629,32 +1902,54 @@ private:
         h.formatVersion = JOURNAL_FORMAT_CURRENT;
         h.recordSize    = static_cast<uint32_t>(sizeof(JournalEntry));
         h.contentEpoch  = contentEpoch_;
+        h.coveredIndex  = covered_.index;
+        h.coveredTerm   = covered_.term;
+        h.headerCrc     = computeCRC32(&h, offsetof(JournalFileHeader, headerCrc));
         return h;
     }
 
+    size_t recordBytes() const { return isV3_ ? JOURNAL_V3_RECORD_BYTES : sizeof(JournalEntry); }
+
+    // The file has nothing in it: it starts as a v4 one, its header owed.
+    void beginNewFile() {
+        pendingHeader_ = true;
+        dataOffset_ = sizeof(JournalFileHeader);
+        isV3_ = false;
+        headerIsOld_ = false;
+        startAfter({});
+    }
+
+    // An empty v4 file whose first record follows `covered` in the log.
+    void startAfter(LogPosition covered) {
+        covered_ = covered;
+        indexOffset_ = checkpointRecords_ ? 0 : covered.index;
+        lastTerm_ = covered.term;
+        if (term_ < lastTerm_) term_ = lastTerm_;
+    }
+
     // Copy this journal's last `k` records onto the end of the prepared
-    // replacement at `tmpPath`, renumbered after its preparedRecords_ and
-    // synced. Every entry must be on disk already (commitRewrite flushes
+    // replacement at `tmpPath` and sync it: repositioned after its
+    // preparedRecords_, with the index and term they always had (a v3 file's
+    // records become v4 ones here). Every entry must be on disk already (commitRewrite flushes
     // first): appends commit strictly in order, so the last k appended are the
     // last k records. False, touching nothing here, when they are not.
     bool appendTailTo(const std::string& tmpPath, uint64_t k) {
         if (!file_ || halted() || !batch_.empty() || k > sequence_) return false;
-        std::vector<JournalEntry> tail(static_cast<size_t>(k));
-        const size_t bytes = tail.size() * sizeof(JournalEntry);
-        const off_t from = static_cast<off_t>(dataOffset_ + (sequence_ - k) * sizeof(JournalEntry));
-        if (::pread(fileno(file_), tail.data(), bytes, from) != static_cast<ssize_t>(bytes))
+        std::vector<char> raw(static_cast<size_t>(k) * recordBytes());
+        const off_t from = static_cast<off_t>(dataOffset_ + (sequence_ - k) * recordBytes());
+        if (::pread(fileno(file_), raw.data(), raw.size(), from) != static_cast<ssize_t>(raw.size()))
             return false;
+        std::vector<JournalEntry> tail(static_cast<size_t>(k));
         for (size_t i = 0; i < tail.size(); ++i) {
+            // Checked before it is sealed again: a record the disk damaged
+            // must not leave here with a CRC that vouches for it.
+            if (!decodeRecord(raw.data() + i * recordBytes(), isV3_, tail[i])) return false;
             tail[i].sequenceNumber = preparedRecords_ + i + 1;
             tail[i].checksum = computeCRC32(&tail[i], offsetof(JournalEntry, checksum));
         }
         const int fd = ::open(tmpPath.c_str(), O_WRONLY | O_APPEND);
         if (fd < 0) return false;
-        // An empty snapshot never wrote its header (it is deferred to the
-        // first record); the tail is that first record.
-        const JournalFileHeader h = makeHeader();
-        const bool ok = (preparedRecords_ > 0 || writeAll(fd, &h, sizeof(h))) &&
-                        writeAll(fd, tail.data(), bytes) && syncFd(fd);
+        const bool ok = writeAll(fd, tail.data(), tail.size() * sizeof(JournalEntry)) && syncFd(fd);
         ::close(fd);
         return ok;
     }
@@ -1699,13 +1994,14 @@ private:
         bytesOnDisk_.fetch_add(sizeof(JournalFileHeader), std::memory_order_relaxed);
     }
 
-    // Mark an older file (v1, v2) current before anything is appended to it,
-    // since what is appended may be a record an older build would misread. In
+    // Mark an older file (v1, v2) v3 before anything is appended to it, since
+    // what is appended may be a record an older build would misread. Not v4,
+    // whose records are longer (see JOURNAL_FORMAT_V4). In
     // place, through its own descriptor: file_ is O_APPEND, where a positioned
     // write lands at EOF.
     void upgradeOldHeader() {
         if (!headerIsOld_) return;
-        const uint32_t v = JOURNAL_FORMAT_CURRENT;
+        const uint32_t v = JOURNAL_FORMAT_V3;
         const int fd = ::open(filePath_.c_str(), O_WRONLY);
         const bool ok = fd >= 0 &&
             ::pwrite(fd, &v, sizeof(v), offsetof(JournalFileHeader, formatVersion)) ==
@@ -1714,7 +2010,7 @@ private:
         const int err = errno;
         if (fd >= 0) ::close(fd);
         if (!ok) {
-            halt("upgrading the journal header to the current format", err);
+            halt("upgrading the journal header to format v3", err);
             return;
         }
         headerIsOld_ = false;
@@ -1735,7 +2031,14 @@ private:
     // buffer, and the fclose on the way out writes them after the cut — into
     // the file a restart replays. With no buffer there is nothing to push.
     bool writeBatch(size_t toWrite) {
-        return writeAll(fileno(file_), batch_.data(), toWrite * sizeof(JournalEntry));
+        if (!isV3_) return writeAll(fileno(file_), batch_.data(), toWrite * sizeof(JournalEntry));
+        std::vector<char> raw(toWrite * JOURNAL_V3_RECORD_BYTES);
+        for (size_t i = 0; i < toWrite; ++i) {
+            char* at = raw.data() + i * JOURNAL_V3_RECORD_BYTES;
+            std::memcpy(at, &batch_[i], JOURNAL_V3_BODY_BYTES);
+            std::memcpy(at + JOURNAL_V3_BODY_BYTES, &batch_[i].checksum, sizeof(uint32_t));
+        }
+        return writeAll(fileno(file_), raw.data(), raw.size());
     }
 
     // Write all of [data, data+len), retrying EINTR and resuming after a
@@ -1913,17 +2216,16 @@ private:
             // a Journal purely to READ, and writing a header at construction
             // made a read-only consumer mutate the file it was reading. The
             // header goes down immediately before the first record instead.
-            pendingHeader_ = true;
-            dataOffset_ = sizeof(JournalFileHeader);
+            beginNewFile();
             return;
         }
 
-        JournalFileHeader h{};
-        std::fseek(file_, 0, SEEK_SET);
-        const bool got = std::fread(&h, sizeof(h), 1, file_) == 1;
-        if (!got || std::memcmp(h.magic, JOURNAL_MAGIC, sizeof(h.magic)) != 0) {
+        const Framing f = framingOf(file_);
+        const JournalFileHeader& h = f.header;
+        isV3_ = f.isV3;
+        if (f.headerBytes == 0) {
             // Pre-header file: a bare array of records, still readable. Its
-            // first byte is an entryType (1..9) and the magic starts with 'O',
+            // first byte is an entryType (1..10) and the magic starts with 'O',
             // so this is a definite answer, not a guess.
             dataOffset_ = 0;
             // Older than the header itself, so certainly older than the build
@@ -1932,16 +2234,16 @@ private:
             return;
         }
 
-        dataOffset_ = sizeof(JournalFileHeader);
+        dataOffset_ = f.headerBytes;
         contentEpoch_ = h.contentEpoch;
-        headerIsOld_ = h.formatVersion < JOURNAL_FORMAT_CURRENT;
+        headerIsOld_ = h.formatVersion < JOURNAL_FORMAT_V3;
         if (h.formatVersion < JOURNAL_FORMAT_V1 || h.formatVersion > JOURNAL_FORMAT_CURRENT ||
-            h.recordSize != sizeof(JournalEntry)) {
+            h.recordSize != recordBytes()) {
             recoveryFailed_ = true;
             std::fprintf(stderr,
                 "[Journal] REFUSING TO APPEND: %s was written in journal format "
                 "v%u with %u-byte records;\n"
-                "          this build reads v%u with %zu-byte records. Reading it "
+                "          this build reads up to v%u, with %zu-byte records. Reading it "
                 "would misframe every\n"
                 "          record and start the engine with an EMPTY BOOK, and "
                 "appending would make the\n"
@@ -1950,10 +2252,23 @@ private:
                 "          start from a checkpoint.\n",
                 filePath_.c_str(), h.formatVersion, h.recordSize,
                 JOURNAL_FORMAT_CURRENT, sizeof(JournalEntry));
+            return;
         }
+        if (!f.headerValid) {
+            recoveryFailed_ = true;
+            std::fprintf(stderr,
+                "[Journal] REFUSING TO APPEND: the header of %s is damaged (its CRC does\n"
+                "          not check). It says which log index the file continues from, so\n"
+                "          neither replaying the file nor appending to it is safe. Restore\n"
+                "          the file from a copy.\n",
+                filePath_.c_str());
+            return;
+        }
+        if (!isV3_) startAfter({h.coveredIndex, h.coveredTerm});
     }
 
     void checkRecoverable() {
+        if (recoveryFailed_) return;   // the header already said why
         const size_t readable = persistedEntries_.load(std::memory_order_relaxed);
         if (readable > 0) {
             // Readable is not the same as recoverable, and this is the gap the
@@ -1975,19 +2290,22 @@ private:
             // migration — which is precisely when nobody would be looking.
             if (strictPrefixEntries_ == 0) {
                 recoveryFailed_ = true;
+                const JournalEntry first = readEntriesFromPath(filePath_, true, false).front();
                 std::fprintf(stderr,
                     "[Journal] REFUSING TO APPEND: %s holds %zu readable "
                     "record(s), but recovery can\n"
                     "          use none of them: the first record is sequence "
-                    "%llu, and replay\n"
-                    "          requires the log to start at 1 and be "
-                    "contiguous. Starting would\n"
+                    "%llu, log index %llu, and\n"
+                    "          replay requires sequence 1 and the index after the %llu "
+                    "the header covers. Starting would\n"
                     "          serve an EMPTY BOOK from a full journal. Move "
                     "the file aside, or\n"
                     "          replay it with a build that understands its "
                     "numbering.\n",
                     filePath_.c_str(), readable,
-                    (unsigned long long)firstSequenceOnDisk());
+                    (unsigned long long)first.sequenceNumber,
+                    (unsigned long long)first.logIndex,
+                    (unsigned long long)covered_.index);
                 return;
             }
             refuseIfBytesPastReplayablePrefix();
@@ -1997,7 +2315,7 @@ private:
         // a header is a fresh journal, not an unreadable one.
         const size_t total = bytesOnDisk();
         const size_t bytes = total > dataOffset_ ? total - dataOffset_ : 0;
-        if (bytes < sizeof(JournalEntry)) {
+        if (bytes < recordBytes()) {
             refuseIfBytesPastReplayablePrefix();   // a torn first record
             return;
         }
@@ -2013,11 +2331,11 @@ private:
             "          make it permanently unreadable, so appends are now\n"
             "          refused. Move the file aside and start from a\n"
             "          checkpoint, or replay it with the build that wrote it.\n",
-            filePath_.c_str(), bytes, sizeof(JournalEntry));
+            filePath_.c_str(), bytes, recordBytes());
     }
 
     // Replay stops at the first record it cannot use: a torn final write, a
-    // CRC-bad record, a sequence gap. Bytes past that point are a wall, and
+    // CRC-bad record, a gap or repeat in the numbers, a term that falls. Bytes past that point are a wall, and
     // appending behind it loses every entry accepted in between on the next
     // boot, without a word (JRN-2).
     //
@@ -2028,13 +2346,13 @@ private:
     // they are and the message gives the repair, for an operator to decide.
     void refuseIfBytesPastReplayablePrefix() {
         if (recoveryFailed_) return;   // already refused; do not touch the file
-        const size_t validEnd = dataOffset_ + strictPrefixEntries_ * sizeof(JournalEntry);
+        const size_t validEnd = dataOffset_ + strictPrefixEntries_ * recordBytes();
         const size_t total = bytesOnDisk();
         if (total <= validEnd) {
             return;
         }
         const size_t extra = total - validEnd;
-        if (extra < sizeof(JournalEntry)) {
+        if (extra < recordBytes()) {
             tornFrom_ = validEnd;
             tornBytes_ = extra;
             return;
@@ -2054,12 +2372,6 @@ private:
             filePath_.c_str());
     }
 
-    // First record's sequence number, for diagnostics only.
-    uint64_t firstSequenceOnDisk() const {
-        auto entries = readEntriesFromPath(filePath_, true, false);
-        return entries.empty() ? 0 : entries.front().sequenceNumber;
-    }
-
     uint64_t recoverSequenceFromDisk() {
         auto entries = readEntriesFromPath(filePath_, true, false);
         persistedEntries_.store(entries.size(), std::memory_order_relaxed);
@@ -2068,73 +2380,98 @@ private:
         // read rather than by reading the file a second time — the sequence
         // numbers are already in hand, and this runs in every constructor.
         //
-        // Mirrors readEntriesFromPath's strict mode exactly: expect 1, then
-        // +1, stop at the first gap.
+        // By the same rule as readEntriesFromPath's strict mode (LogOrder).
+        LogOrder order(covered_);
         size_t strictPrefix = 0;
-        uint64_t expected = 1;
-        for (const auto& e : entries) {
-            if (e.sequenceNumber != expected) break;
-            ++strictPrefix;
-            ++expected;
-        }
+        while (strictPrefix < entries.size() && order.accept(entries[strictPrefix])) ++strictPrefix;
         strictPrefixEntries_ = strictPrefix;
 
-        if (entries.empty()) {
-            return 0;
-        }
-        return entries.back().sequenceNumber;
+        // The next record continues both numbers. (Of a file whose strict
+        // prefix is not all of it nothing continues: checkRecoverable refuses.)
+        const uint64_t last = entries.empty() ? 0 : entries.back().sequenceNumber;
+        indexOffset_ = order.at.index - order.sequence;   // may wrap; so does its use
+        durableIndex_.store(order.at.index, std::memory_order_release);
+        lastTerm_ = order.at.term;
+        if (term_ < lastTerm_) term_ = lastTerm_;
+        return last;
     }
 
-    // Header probe on an ALREADY-OPEN handle, leaving the position undefined
-    // (every caller seeks before reading records).
-    //
-    // The probe used to be headerBytesOf(path), a SECOND fopen of a file the
-    // caller already had open. A rename(2) landing between the two paired the
-    // old inode's bytes with the new file's framing offset, misframed every
-    // record and read back as empty — a phantom "the journal is empty" for any
-    // reader tailing a journal across a checkpoint. Framing now comes off the
-    // same handle as the records it frames.
-    static size_t headerBytesOfStream(FILE* f) {
-        if (std::fseek(f, 0, SEEK_SET) != 0) return 0;
+    // What makes a file replayable: positions from 1 without a gap or a
+    // repeat; first the checkpoint's own records, which carry no index; then
+    // the log, whose indexes continue from what the header covers, again
+    // without a gap or a repeat, in terms that never fall.
+    struct LogOrder {
+        explicit LogOrder(LogPosition covered) : at(covered) {}
+        bool accept(const JournalEntry& e) {
+            if (e.sequenceNumber != sequence + 1) return false;
+            if (e.logIndex == 0) {
+                if (inLog || e.term != 0) return false;
+            } else {
+                if (e.logIndex != at.index + 1 || e.term < at.term) return false;
+                at = {e.logIndex, e.term};
+                inLog = true;
+            }
+            ++sequence;
+            return true;
+        }
+        LogPosition at;
+        uint64_t sequence{0};
+        bool inLog{false};
+    };
+
+    // How an open file is laid out, from its header. Leaves the position
+    // undefined: every caller seeks before reading records.
+    struct Framing {
+        JournalFileHeader header{};
+        size_t headerBytes{0};     // 0: a pre-header file, or one too short for its header
+        bool   isV3{true};         // v1-v3 or pre-header: records without term and index
+        bool   headerValid{true};  // v4: its CRC checks
+        size_t recordBytes() const { return isV3 ? JOURNAL_V3_RECORD_BYTES : sizeof(JournalEntry); }
+        LogPosition covered() const {
+            return isV3 ? LogPosition{} : LogPosition{header.coveredIndex, header.coveredTerm};
+        }
+    };
+
+    static Framing framingOf(FILE* f) {
+        Framing out;
         JournalFileHeader h{};
-        if (std::fread(&h, sizeof(h), 1, f) != 1) return 0;
-        return std::memcmp(h.magic, JOURNAL_MAGIC, sizeof(h.magic)) == 0
-                   ? sizeof(JournalFileHeader) : 0;
+        if (std::fseek(f, 0, SEEK_SET) != 0) return out;
+        const size_t got = std::fread(&h, 1, sizeof(h), f);
+        if (got < JOURNAL_V3_HEADER_BYTES ||
+            std::memcmp(h.magic, JOURNAL_MAGIC, sizeof(h.magic)) != 0)
+            return out;
+        const bool isV3 = h.formatVersion <= JOURNAL_FORMAT_V3;
+        if (h.formatVersion == JOURNAL_FORMAT_V4 && got < sizeof(h))
+            return out;   // torn in its first write: holds nothing
+        out.header = h;
+        out.isV3 = isV3;
+        out.headerBytes = isV3 ? JOURNAL_V3_HEADER_BYTES : sizeof(h);
+        out.headerValid = isV3 ||
+            h.headerCrc == computeCRC32(&h, offsetof(JournalFileHeader, headerCrc));
+        return out;
     }
 
-    // The record loop behind readEntriesFromPath. Reads whole
-    // records from an already-positioned handle and stops at the first one that
-    // is short, CRC-invalid or out of sequence; that record is not appended.
-    // `expectedSequence` is the number the NEXT record must carry.
-    //
-    // Returns the number of whole records pulled off the disk, the rejected one
-    // included — it cost a read whether or not it was kept.
-    static size_t readRecords(FILE* file, bool validateCRC,
-                              bool validateSequence, uint64_t expectedSequence,
-                              std::vector<JournalEntry>& out) {
-        size_t recordsRead = 0;
-        JournalEntry entry{};
-        while (std::fread(&entry, sizeof(JournalEntry), 1, file) == 1) {
-            ++recordsRead;
-            if (validateCRC) {
-                uint32_t expected = computeCRC32(&entry, offsetof(JournalEntry, checksum));
-                if (entry.checksum != expected) {
-                    break;
-                }
-            }
-
-            if (validateSequence) {
-                if (entry.sequenceNumber != expectedSequence) {
-                    break;
-                }
-                ++expectedSequence;
-            }
-
-            out.push_back(entry);
+    // One record off the disk into the current layout. False when its CRC does
+    // not check. A v3 record reads as term 0 with its index its position, and
+    // gets the CRC of the layout it is now in.
+    static bool decodeRecord(const char* raw, bool isV3, JournalEntry& e) {
+        if (!isV3) {
+            std::memcpy(&e, raw, sizeof(e));
+            return e.checksum == computeCRC32(&e, offsetof(JournalEntry, checksum));
         }
-        return recordsRead;
+        e = JournalEntry{};
+        std::memcpy(&e, raw, JOURNAL_V3_BODY_BYTES);
+        uint32_t stored = 0;
+        std::memcpy(&stored, raw + JOURNAL_V3_BODY_BYTES, sizeof(stored));
+        e.logIndex = e.sequenceNumber;
+        const bool valid = stored == computeCRC32(raw, JOURNAL_V3_BODY_BYTES);
+        e.checksum = computeCRC32(&e, offsetof(JournalEntry, checksum));
+        if (!valid) e.checksum = ~e.checksum;   // still wrong in the new layout
+        return valid;
     }
 
+    // Whole records, up to the first one that is short, or CRC-invalid, or
+    // (validateSequence) out of order; that record is not returned.
     static std::vector<JournalEntry> readEntriesFromPath(const std::string& path,
                                                          bool validateCRC,
                                                          bool validateSequence) {
@@ -2143,11 +2480,26 @@ private:
         if (!file) {
             return entries;
         }
-        // Skip the file header if there is one. A pre-header journal reports 0
-        // and is read exactly as before. Probed on THIS handle — see
-        // headerBytesOfStream for the window that closes.
-        std::fseek(file, static_cast<long>(headerBytesOfStream(file)), SEEK_SET);
-        readRecords(file, validateCRC, validateSequence, 1, entries);
+        // The framing comes off THIS handle, not a second fopen: a rename(2)
+        // landing between the two paired the old inode's bytes with the new
+        // file's framing, misframed every record and read back as empty — a
+        // phantom "the journal is empty" for any reader tailing a journal
+        // across a checkpoint.
+        const Framing framing = framingOf(file);
+        std::fseek(file, static_cast<long>(framing.headerBytes), SEEK_SET);
+        // A damaged header cannot say where the log continues from.
+        LogOrder order(framing.covered());
+        if (validateSequence && !framing.headerValid) {
+            std::fclose(file);
+            return entries;
+        }
+        char raw[sizeof(JournalEntry)];
+        JournalEntry entry{};
+        while (std::fread(raw, framing.recordBytes(), 1, file) == 1) {
+            if (!decodeRecord(raw, framing.isV3, entry) && validateCRC) break;
+            if (validateSequence && !order.accept(entry)) break;
+            entries.push_back(entry);
+        }
         std::fclose(file);
         return entries;
     }
@@ -2176,6 +2528,13 @@ private:
     size_t writtenUnsynced_{0};      // written under fsync_fail, not yet acked (DA-7)
     // The existing header is v1 or v2; upgradeOldHeader() marks it before a write.
     bool   headerIsOld_{false};
+    bool   isV3_{false};             // the file takes v3 records (see JOURNAL_FORMAT_V4)
+    LogPosition covered_{};          // what the file's checkpoint covers, from its header
+    // logIndex - sequenceNumber of this file's log records (see lastIndex).
+    uint64_t indexOffset_{0};
+    uint64_t term_{1};               // stamped on every append; see setTerm()
+    uint64_t lastTerm_{0};           // of the last entry appended, or covered
+    bool   checkpointRecords_{false};  // a replacement being built: its records have no index
     // A torn final write still to cut: tornBytes_ bytes from offset tornFrom_.
     // See cutTornTail().
     size_t tornFrom_{0};
@@ -2184,8 +2543,12 @@ private:
     // Bytes of whole entries on disk. See bytesOnDisk().
     std::atomic<size_t> bytesOnDisk_{0};
     std::atomic<size_t> persistedEntries_{0};
+    std::atomic<uint64_t> durableIndex_{0};   // see durableIndex()
+    std::mutex gateMu_;                       // held while the gate runs
+    std::function<bool(uint64_t)> rewriteGate_;
     // Set by halt(), on the writer or the io_uring reaper; never cleared.
     std::atomic<bool>   halted_{false};
+    uint64_t            lastTimestamp_{0};   // see lastTimestamp()
     uint64_t            entriesAppended_{0};
     std::vector<JournalEntry> batch_;
     // CONTRACT: onDurable_ fires on the reaper thread — must be lock-free and
@@ -2202,6 +2565,7 @@ private:
     size_t maxSizeMb_{0};
     // Records in the replacement the last prepareRewrite() built.
     uint64_t preparedRecords_{0};
+    uint64_t preparedCovers_{0};     // and the log index it covers
     // In steady_clock ticks, the unit of JournalEntry::timestamp. See
     // setMaxCommitDelay().
     uint64_t maxCommitDelay_{static_cast<uint64_t>(
@@ -2228,6 +2592,7 @@ private:
         std::vector<JournalEntry> buf;   // copy submitted in this chain
         uint64_t firstSeq{0};            // sequenceNumber of buf.front()
         uint32_t count{0};               // entries submitted
+        uint64_t lastIndex{0};           // log index of the last of them
         size_t   startBytes{0};          // file size before this chain: a failure cuts back to it
         int32_t  writeRes{INT32_MIN};    // write CQE res (bytes, or -errno)
         int32_t  fsyncRes{INT32_MIN};    // fdatasync CQE res (0, or -errno)

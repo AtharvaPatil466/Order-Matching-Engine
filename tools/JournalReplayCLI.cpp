@@ -46,6 +46,12 @@ void printStats(const std::string& journalPath) {
 
     std::printf("=== Journal Statistics ===\n");
     std::printf("Path:            %s\n", journalPath.c_str());
+    std::printf("Format:          v%u%s\n", journal.formatVersion(),
+                journal.formatVersion() < JOURNAL_FORMAT_CURRENT
+                    ? " (the next checkpoint rewrites it as the current format)" : "");
+    std::printf("Log index:       %llu, term %llu\n",
+                (unsigned long long)journal.lastPosition().index,
+                (unsigned long long)journal.lastPosition().term);
     std::printf("Total entries:   %zu\n", entries.size());
     std::printf("  Add orders:    %llu\n", (unsigned long long)addOrders);
     std::printf("  Cancels:       %llu\n", (unsigned long long)cancels);
@@ -80,11 +86,15 @@ void printTail(const std::string& journalPath, size_t count) {
         case JournalEntry::Type::Uncross:        typeName = "Uncross"; break;
         case JournalEntry::Type::Counters:       typeName = "Counters"; break;
         case JournalEntry::Type::Position:       typeName = "Position"; break;
+        case JournalEntry::Type::Outcome:        typeName = "Outcome"; break;
         default: break;
         }
 
-        std::printf("[%zu] %-14s sym=%llu oid=%llu pid=%llu %s p=%llu q=%llu\n",
+        // index 0: the checkpoint's own record, not one in the log.
+        std::printf("[%zu] index=%llu term=%llu %-14s sym=%llu oid=%llu pid=%llu %s p=%llu q=%llu\n",
                     i + 1,
+                    (unsigned long long)e.logIndex,
+                    (unsigned long long)e.term,
                     typeName,
                     (unsigned long long)e.symbolId,
                     (unsigned long long)e.orderId,

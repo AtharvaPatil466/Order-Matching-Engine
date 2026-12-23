@@ -192,8 +192,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # stunnel and openssl: GatewayTlsSidecarTest runs OrderEngine behind the
-      # TLS sidecar (deploy/tls) here, and skips on a lane without them.
+      # stunnel and openssl: GatewayTlsSidecarTest and ReplicationSidecarMtlsTest
+      # run the sidecars of deploy/tls here, and skip on a lane without them.
       - name: Install liburing, and stunnel for the TLS sidecar test
         run: sudo apt-get update && sudo apt-get install -y liburing-dev stunnel4 openssl
 
@@ -224,7 +224,9 @@ jobs:
       # ctest counts a skip as a pass; run it directly so a lost stunnel
       # (exit 77) fails the lane instead of skipping the only TLS test.
       - name: The TLS sidecar end to end, run rather than skipped
-        run: build/tests/GatewayTlsSidecarTest build/OrderEngine deploy/tls
+        run: |
+          build/tests/GatewayTlsSidecarTest build/OrderEngine deploy/tls
+          build/tests/ReplicationSidecarMtlsTest deploy/tls
 
   fault-injection:
     name: Ubuntu Fault Injection
@@ -311,7 +313,7 @@ jobs:
           -DBUILD_TOOLS=OFF
 
       - name: Build
-        run: cmake --build build-fuzz --parallel 4 --target fuzz_gateway_engine
+        run: cmake --build build-fuzz --parallel 4 --target fuzz_gateway_engine fuzz_replication_frames
 
       - name: Fuzz for 10 minutes
         run: |
@@ -320,6 +322,14 @@ jobs:
           ./build-fuzz/fuzz/fuzz_gateway_engine -max_total_time=600 -timeout=10 \
             -rss_limit_mb=4096 -print_final_stats=1 \
             -artifact_prefix=fuzz-artifacts/ fuzz-corpus
+
+      - name: Fuzz the replication frames for 1 minute
+        run: |
+          python3 fuzz/gen_replication_seeds.py fuzz-corpus-replication
+          mkdir -p fuzz-artifacts
+          ./build-fuzz/fuzz/fuzz_replication_frames -max_total_time=60 -timeout=10 \
+            -rss_limit_mb=4096 -print_final_stats=1 \
+            -artifact_prefix=fuzz-artifacts/ fuzz-corpus-replication
 
       - name: Upload reproducers
         if: failure()
@@ -363,6 +373,58 @@ jobs:
             -e OB_ADMIN_TOKEN=ci -e OB_NO_PARTICIPANT_AUTH=1 ob-engine:ci
           for _ in $(seq 1 30); do curl -sf localhost:8080/health && exit 0; sleep 1; done
           docker logs ob; exit 1
+
+  compose:
+    name: Docker compose end to end
+    # The shipped docker-compose.yml with a throwaway certificate and
+    # credentials: an order through TLS, the plaintext ports out of reach, the
+    # admin port over TLS, the sidecar's user, a certificate rotation.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start it, trade through it, look at it from outside
+        run: scripts/compose_smoke.sh
+
+      - name: The standby profile, promoted
+        run: scripts/compose_standby_smoke.sh
+
+  standby-failover:
+    name: Standby failover
+    # Real binaries under the soak harness's flow: the primary is kill -9ed, the
+    # standby promoted, and what was acknowledged and lost must be exactly what
+    # was past the last shipped record. The script's self-test then takes one
+    # record out of the standby's journal and must see the checks fail.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the compiler and liburing
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-13 cmake liburing-dev
+
+      - name: Build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DBUILD_BENCHMARKS=OFF \
+                -DCMAKE_CXX_COMPILER=g++-13
+          cmake --build build --parallel 4 --target OrderEngine FailoverHarness
+
+      - name: Kill the primary, promote the standby
+        run: OUT="$PWD/failover_results/ci" scripts/standby_failover.sh all
+
+      - name: Keep the run's logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: standby-failover
+          path: |
+            failover_results/ci/*/summary.txt
+            failover_results/ci/*/events.log
+            failover_results/ci/*/*.log
+          if-no-files-found: ignore
 
   runbook-smoke:
     name: Runbook smoke

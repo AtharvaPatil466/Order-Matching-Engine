@@ -12,7 +12,8 @@
 //      past every timeout while another is promoted, the primary cut off from
 //      both others (both ways, or one way only) with and without a promotion, a
 //      disk that stops syncing, a promotion with nothing wrong, slow links, and
-//      an old primary killed with records nobody else has. After each, all is
+//      an old primary killed with records nobody else has; at the end, two
+//      promotions at once, and a node whose disk is lost. After each, all is
 //      healed and the nodes must settle.
 //   3. The load ends, the nodes converge, are killed, and ChaosChecker.h holds
 //      what was heard against what they hold.
@@ -402,6 +403,8 @@ void Run::followed() {
 
 int Run::finish() {
     venue_.load = false;
+    // What still expires writes records: not while the nodes are compared.
+    if (!o_.cluster.phase1) sleepSec(Client::kMaxLifeMs / 1000.0 + 0.5);
     if (!o_.cluster.phase1 && fail_.counts().empty() && cluster_.settle(60) && cluster_.converge(60))
         followed();
     sleepSec(1);

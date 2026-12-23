@@ -268,7 +268,8 @@ public:
                               "journal.wal.promotions", "reports.store"})
             std::filesystem::remove(n.file(f));
         std::ofstream(n.file("trace.jsonl"), std::ios::app)
-            << "{\"ts\":" << uint64_t(monoSec() * 1e9) << ",\"a\":\"Lose\",\"n\":\"" << n.name << "\",\"t\":1}\n";
+            << "{\"ts\":" << std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(1)   // the nodes' clock
+            << ",\"a\":\"Lose\",\"n\":\"" << n.name << "\",\"t\":1}\n";
         n.leftBehind.clear();
     }
     // What `i` holds before the others make it cut anything.

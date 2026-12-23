@@ -68,6 +68,7 @@ def complete(events):
     A Lose is the harness's line: the dead node has an empty disk.
     """
     out, role, length, step_down, term, copied = [], "Replica", 0, None, 1, None
+    unsynced = False      # it wrote, and was killed before it said that it synced
     for e in events:
         a = e["a"]
         if a == "Copy":
@@ -91,6 +92,8 @@ def complete(events):
                 # after the vote that deposed it, which had not seen them.
                 out.insert(step_down, dict(extra, ts=out[step_down]["ts"], a="Write", t=out[step_down]["t"], i=e["len"]))
                 out.append(dict(extra, a="Sync", t=e["t"]))
+            elif unsynced and role == "Primary" and e["len"] == length:
+                out.append(dict(extra, a="Sync", t=out[-1]["t"], i=length))
             elif e["len"] != length:
                 out.append(dict(extra, a="Lost", t=e["t"], i=e["len"], cut=e["len"] < length))
             role, length = "Replica", e["len"]
@@ -104,6 +107,7 @@ def complete(events):
             length = e["i"]
         if a == "Receive":
             length = e["dur"]
+        unsynced = a == "Write" or unsynced and a not in ("Sync", "Restart", "Receive")
         term = max(term, e["t"])
         out.append(e)
     return out
@@ -122,7 +126,7 @@ def order(nodes):
         waits[b] += 1
 
     at = {}
-    primaries, campaigns, grants, acks = {}, {}, {}, {}
+    primaries, campaigns, grants, acks, losses = {}, {}, {}, {}, {}
     k = 0
     for n in sorted(nodes):
         known = 0          # what this node knows to be committed
@@ -140,6 +144,8 @@ def order(nodes):
                 mine = acks.setdefault(e["t"], {}).setdefault(n, [])
                 if not mine or e["i"] >= mine[-1][0]:   # less again after a lost disk
                     mine.append((e["i"], k))
+            elif e["a"] == "Lose":
+                losses.setdefault(n, []).append(k)
             elif e["a"] == "Elect":
                 # What it has and knows already needs no other cause.
                 primaries[e["t"]] = {"node": n, "first": k, "end": None, "from": j,
@@ -195,6 +201,9 @@ def order(nodes):
                 raise Refused(f"{e['where']}: commits record {e['i']} on {len(theirs)} acknowledgements")
             for _, c in theirs[:len(nodes) // 2]:
                 edge(c, k)
+                # The spec counts disks as they are, not answers: before this one goes.
+                if gone := next((g for g in losses.get(events[c]["n"], ()) if g > c), None):
+                    edge(k, gone)
 
     ready = [(events[k]["ts"], k) for k in range(len(events)) if waits[k] == 0]
     heapq.heapify(ready)
@@ -262,6 +271,7 @@ class State:
         self.requests, self.grants, self.elected = [], [], 1
         self.writer = {}
         self.lost = False      # some node lost its disk
+        self.oldest = 1        # every node has left the terms below; one that lost its disk does not bring them back
 
     def copy(self):
         s = State(self.nodes, self.witnesses)
@@ -436,7 +446,7 @@ def window(first, last, ops):
     marks = {0}
     # What was acknowledged in a term counts for as long as someone is in it.
     def acks(s, n):
-        return {t: i for (m, t), i in s.acks.items() if m == n and i > 0 and t >= min(s.term.values())}
+        return {t: i for (m, t), i in s.acks.items() if m == n and i > 0 and t >= s.oldest}
 
     for s in (first, last):
         for n in s.nodes:
@@ -453,7 +463,6 @@ def window(first, last, ops):
         return "(" + " @@ ".join(f'"{n}" :> {of(n)}' for n in first.nodes) + ")"
 
     def state(s):
-        oldest = min(s.term.values())
         log = lambda n: "<<" + ", ".join(
             f'E({t}, "{s.writer.get(t, "nobody")}")' for t in
             (s.log[n].term(i) for i in index_of[1:] if i <= len(s.log[n]))) + ">>"
@@ -466,9 +475,9 @@ def window(first, last, ops):
         fields += [("voted", per_node(lambda n: text(s.voted[n]))), ("cand", per_node(lambda n: text(s.cand[n]))),
                    ("requests", "{" + ", ".join(sorted({
                        f'[c |-> "{c}", t |-> {t}, lt |-> {lt}, len |-> {rank[length]}]'
-                       for c, t, lt, length in s.requests if t >= oldest})) + "}"),
+                       for c, t, lt, length in s.requests if t >= s.oldest})) + "}"),
                    ("grants", "{" + ", ".join(sorted({
-                       f'[v |-> "{v}", c |-> "{c}", t |-> {t}]' for v, c, t in s.grants if t >= oldest})) + "}"),
+                       f'[v |-> "{v}", c |-> "{c}", t |-> {t}]' for v, c, t in s.grants if t >= s.oldest})) + "}"),
                    ("elected", s.elected)]
         return "[" + ", ".join(f"{k} |-> {v}" for k, v in fields) + "]"
 
@@ -502,6 +511,7 @@ def build(traces, witnesses):
         if not ops:
             where.append(e["where"])
         ops += steps(e, state)
+        state.oldest = max(state.oldest, min(state.term.values()))
         if (k + 1) % WINDOW_STEPS == 0 or k + 1 == len(lines):
             w, width = window(first, state, ops)
             windows.append(w)
@@ -541,7 +551,7 @@ def run_tlc(jar, out_dir, where):
     w, i = last("w"), last("i")
     if w is None:
         return reason + "\n" + "\n".join(said[-15:])
-    return f"{reason} At step {i} of window {w}, which starts at {where[w - 1]}"
+    return f"{reason} At step {i} of the window that starts at {where[w - 1]}"
 
 
 def check(traces, keep=None, witnesses=()):
@@ -637,6 +647,12 @@ def story():
     say("b", "Hear", 6)
     say("b", "Copy", 6, **{"from": "a"})      # three of its own are gone with its journal
     say("b", "Restart", 6, len=903)
+    take("c", "a", 6, 902, 5, 903, 903, 901)
+    say("a", "Commit", 6, i=903)
+    say("c", "Lose", 1)                       # its disk, and with it all it said
+    say("c", "Restart", 1, len=0)
+    say("c", "Hear", 6)
+    take("c", "a", 6, 0, 0, 903, 903, 903)
     return out
 
 
@@ -661,7 +677,18 @@ def self_test():
             return lines[:k] + [dict(line, ts=lines[k]["ts"] - 0.5)] + lines[k:]
         return apply
 
+    def empty_voter(lines):       # b's copy ends before the last record, which a and c had
+        lines = change(dict(a="Restart", n="b", len=903), len=902)(lines)
+        k = next(k for k, e in enumerate(lines) if e["a"] == "Lose")
+        said = [dict(a="Campaign", n="b", t=7, li=902, lt=5),
+                {"a": "Vote", "n": "c", "t": 7, "for": "b", "rq": 7, "granted": True, "li": 902, "lt": 5},
+                dict(a="Elect", n="b", t=7, voters=["b", "c"], len=902)]
+        return lines[:k + 2] + [dict(e, ts=900 + i) for i, e in enumerate(said)]
+
     falsified = {
+        "a node with an empty disk elects one that lacks a record": empty_voter,
+        "a node with an empty disk that still has records":
+            insert(dict(a="Hear", n="c", t=6), dict(a="Restart", n="c", t=1, len=903)),
         "a commit nobody acknowledged": drop(a="Ack", n="b", i=900),
         "a commit past what a quorum has": change(dict(a="Commit", n="a", i=900), i=950),
         "a commit by the deposed primary": insert(dict(a="Restart", n="a", t=3), dict(a="Commit", n="a", t=2, i=950)),
@@ -697,6 +724,9 @@ def self_test():
             failed += bool(why)
         why = verdict(drop(a="Hear", n="a", t=3)(story()))
         print(f"  {'ok ' if not why else 'BAD'} the run without the line a deposed primary had no time for {why}")
+        failed += bool(why)
+        why = verdict(insert(dict(a="Restart", n="b", len=905), dict(a="Write", n="b", t=3, i=905, rt=3))(story()))
+        print(f"  {'ok ' if not why else 'BAD'} the run with a kill between a write and the line about its sync {why}")
         failed += bool(why)
         globals()["WINDOWS_A_RUN"] = 1            # and below, TLC runs again for each window
         for name, falsify in falsified.items():

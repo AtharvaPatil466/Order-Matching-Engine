@@ -1694,7 +1694,8 @@ replaced witness and a hung primary on one machine in about ten seconds.
 stops, cuts off and slows them, and stalls their disks, in an order given by
 `SEED`; then it checks all that any client was told against every node's files, and
 every node's own trace against the protocol's specification. CI runs both on
-every push, and an hour of new seeds each night. `scripts/chaos_ha.sh regress`
+every push, with two more minutes on journals so small that nodes need the primary's
+files, and an hour of new seeds each night. `scripts/chaos_ha.sh regress`
 reruns the seeds that found a bug. The second line of each summary, `WITNESS
 AHEAD`, says how many failovers needed the two promotions of "The witness has the
 longest journal". A failover that promotes nobody fails the run.

@@ -63,6 +63,8 @@ The old `Replication.tla` passed only because its backup could never promote und
 
 **Recommended: three nodes, one primary.** A quorum is two, so the primary plus the faster of two replicas acks an order, and one node can be lost without stopping. The third node can be a **journal-only witness**: it stores and syncs the journal and votes, but runs no engine and never becomes primary. That costs a disk and a modest host, not a second matching server.
 
+> **With a witness, losing the primary can stop the venue** (found by the chaos suite, 2026-12-23). A record acked by the primary and the witness may not be on the other engine yet. If the primary dies then, the vote refuses that engine, as it must, and nobody can be promoted until the old primary's journal is back. No acked order is lost. Three engines do not have this. Whether a witness may be elected just to pass its journal on is open (Overview §9, lane protocol).
+
 **Alternatives.**
 - *Two nodes, synchronous, operator fencing*: every ack waits for the standby, and the standby promotes itself when the operator says so. Safe (the old primary needs the standby for every ack, and the standby refuses it once promoted), but the new primary then has no replica and must either stop acking or be switched to "alone", which is a membership change that must itself be fenced. Two nodes are where every "semi-synchronous with fallback" design has lost data; this design does not offer an automatic fallback.
 - *Two nodes, asynchronous*: phase 1 (§11). Useful (a warm standby instead of a restore), but an acked order inside the replication lag is lost at a failover, and the operator must kill the old primary before promoting.

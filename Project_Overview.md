@@ -412,6 +412,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 5. A term is believed only from a node that names this cluster and is one of this node's peers. Its certificate is the sidecar's to check; nothing ties the certificate to the node id.
 6. A witness's journal is never checkpointed, since it has no book to write one from, and grows until it is replaced by a copy (phase 4).
 7. A checkpoint waits for the commit index without exception, and for connected replicas until the journal reaches the size at which phase 1 stops waiting too. A replica behind the checkpoint needs a copy until phase 4.
+8. **Open:** with two engines and a witness, a primary that dies may leave the witness ahead of the other engine, and then nobody can be promoted until the old primary's journal is back (`docs/HighAvailability.md` §4.1). Either run three engines, or let a witness be elected only to pass its journal on; the second is not built.
 
 ---
 

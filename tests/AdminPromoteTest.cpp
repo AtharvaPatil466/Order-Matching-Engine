@@ -243,18 +243,20 @@ int main() {
     FakeNode voter;
     ReplicationStatus follows = deadPrimary();
     follows.connected = true;
+    follows.durableIndex = 117;
+    follows.committedIndex = 115;
+    follows.peers = {{"node-b", true, 116}, {"node-c", false, 0}};
     voter.set(follows);
     ReplicationControl q = voter.control();
     q.quorum = true;
-    q.lastIndex = [] { return uint64_t{117}; };
-    q.committedIndex = [] { return uint64_t{115}; };
     AdminServer member(engine, 0);
     member.setAdminToken(kToken);
     member.setReplication(q);
     require(member.start(), "admin start");
     const std::string membership = get(member.port(), "/replication");
-    require(has(membership, "\"role\":\"replica\"") && has(membership, "\"lastIndex\":117") &&
-                has(membership, "\"committedIndex\":115"), "/replication in a quorum: " + membership);
+    require(has(membership, "\"role\":\"replica\"") && has(membership, "\"durableIndex\":117") &&
+                has(membership, "\"committedIndex\":115") &&
+                has(membership, "{\"nodeId\":\"node-b\",\"connected\":true,\"ackedIndex\":116}"), "/replication in a quorum: " + membership);
     require(has(post(member.port(), "", "wrong-token-here"), "HTTP/1.1 401") && voter.promotions == 0,
             "a quorum node was promoted without the token");
     voter.failWith = "no quorum granted term 2";
@@ -264,13 +266,19 @@ int main() {
     require(has(ask(member.port(), "POST /promote HTTP/1.1\r\n" + bearer(kToken) + "\r\n"),
                 "\"promoted\":true") && voter.promotions == 2, "a vote won, asked for without a body");
     require(has(post(member.port(), ""), "HTTP/1.1 409") && voter.promotions == 2, "the primary, again");
+    // Until its disk has the newer term it is still here, and primary of nothing.
+    follows.role = ReplicationStatus::Role::Primary;
+    follows.higherTermSeen = true;
+    voter.set(follows);
+    require(has(get(member.port(), "/replication"), "\"role\":\"deposed\""), "a deposed primary's role");
     member.stop();
 
     FakeNode third;
-    third.set(deadPrimary());
+    ReplicationStatus keeps = deadPrimary();
+    keeps.journalOnly = true;
+    third.set(keeps);
     q = third.control();
-    q.quorum = q.witness = true;
-    q.lastIndex = q.committedIndex = [] { return uint64_t{0}; };
+    q.quorum = true;
     AdminServer witness(engine, 0);
     witness.setAdminToken(kToken);
     witness.setReplication(q);

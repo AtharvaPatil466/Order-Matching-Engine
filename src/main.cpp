@@ -14,7 +14,9 @@
 #include "ReplicationNode.h"
 #include "ReportRebuild.h"
 #include "SessionScheduler.h"
+#include "QuorumGate.h"
 #include "Standby.h"
+#include "WitnessJournal.h"
 #include "TcpGateway.h"
 
 #include <atomic>
@@ -436,15 +438,13 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
-    // Fails closed until the quorum is wired: without it this node would acknowledge alone.
-    if (replicationSettings.hasQuorum()) {
-        std::cerr << "[Replication] FATAL: refusing to start:\n  - --peers: this build has no quorum yet\n";
-        return 1;
-    }
     // Follows a primary: recovers like one, then takes its journal and opens no
     // feed, worker, timer, scheduler or order port until it is promoted
-    // (Standby.h, docs/HighAvailability.md §5.3).
-    const bool isStandby = replicationSettings.isStandby();
+    // (Standby.h, docs/HighAvailability.md §5.3). A node of a quorum starts as
+    // one whatever it was before: only a vote makes a primary. A witness never is.
+    const bool hasQuorum = replicationSettings.hasQuorum();
+    const bool isWitness = replicationSettings.journalOnly;
+    const bool isStandby = replicationSettings.isStandby() || hasQuorum;
     ParticipantAuth participantAuth;
     if (!loadParticipantAuth(setting("--participant-credentials", "participant_credentials", ""),
                              flagOrEnvBool(argc, argv, "--no-participant-auth",
@@ -485,7 +485,9 @@ int main(int argc, char* argv[]) {
     std::vector<std::unique_ptr<MarketDataPublisher::MdListener>> mdListeners;
     std::unique_ptr<ItchVenueFeed> itchFeed;
     std::vector<MultiplexListener> bookFeeds(numSymbols);
+    CommitPoint commit;   // with --peers: outlives all that waits on it (QuorumGate.h)
     MatchingEngine engine;
+    if (hasQuorum && !isWitness) engine.setCommitPoint(&commit);
     for (size_t s = 0; s < numSymbols; ++s) {
         engine.addSymbol(static_cast<SymbolId>(s));
     }
@@ -549,8 +551,17 @@ int main(int argc, char* argv[]) {
         }
         engine.setReplayListener(&rebuild);
     }
-    if (const int rc = bootJournal(engine, argc, argv, syncPolicy, /*follow=*/isStandby); rc != 0)
+    if (isWitness) {
+        std::string err;
+        if (!openWitnessJournal(engine, flagOrEnv(argc, argv, "--journal", "OB_JOURNAL_PATH"),
+                                syncPolicy, err)) {
+            std::cerr << "[Witness] FATAL: " << err << " — refusing to start.\n";
+            return 1;
+        }
+    } else if (const int rc = bootJournal(engine, argc, argv, syncPolicy, /*follow=*/isStandby);
+               rc != 0) {
         return rc;
+    }
     if (!isStandby) engine.setReplayListener(nullptr);
     if (std::string err; !isStandby && !reportStore.empty() && !rebuild.finish(err)) {
         std::cerr << "[Gateway] FATAL: " << err << " — refusing to start.\n";
@@ -817,15 +828,32 @@ int main(int argc, char* argv[]) {
     }
 
     // Declared before the admin server, which promotes, and in this order: the
-    // receiver hands records to the standby.
+    // receiver hands records to the standby, and a quorum's node to its sink.
     std::optional<Standby> standby;
     std::optional<ReplicationReceiver> receiver;
+    std::optional<JournalOnlySink> witness;
+    // On every way out: its threads call into the sink, and into the gateway.
+    struct StopsFirst {
+        ReplicationNode& node;
+        ~StopsFirst() { node.stopShipping(); }
+    } stopsFirst{replication};
 
     // ── Admin HTTP server ────────────────────────────────────────────
     AdminServer admin(engine, adminPort);
     const std::string promotionLog =
         flagOrEnv(argc, argv, "--journal", "OB_JOURNAL_PATH") + ".promotions";
-    if (isStandby)
+    if (hasQuorum) {
+        admin.setReplication({[&] { return replication.identity(); },
+                              [&] {
+                                  return isWitness ? replication.quorum()->status()
+                                                   : standby->status();
+                              },
+                              [&](uint64_t& term, std::string& err) {
+                                  return standby->promote(term, err);
+                              },
+                              promotionLog, /*quorum=*/true});
+        showQuorum(admin, gateway, commit);
+    } else if (isStandby)
         admin.setReplication({[&] { return replication.identity(); },
                               [&] {   // this thread promotes, so it sees the shipper whole
                                   return standby->promoted() && replication.shipper()
@@ -958,7 +986,34 @@ int main(int argc, char* argv[]) {
         return true;
     };
 
-    if (isStandby) {
+    if (hasQuorum) {
+        std::string err;
+        const auto follow = [&] {
+            if (isWitness)
+                return replication.joinQuorum(engine, witness.emplace(*engine.getJournal()), commit, err);
+            standby.emplace(engine, &rebuild);
+            return standby->start({.stopLink = [&] { replication.stopShipping(); },
+                                   .linkStatus = [&] { return replication.quorum()->status(); },
+                                   .open = [&](std::string& why) {
+                                       return startTrading(why) && openOrderPort(why);
+                                   },
+                                   .vote = requestPromotion},
+                                  err) &&
+                   replication.joinQuorum(engine, *standby, commit, err);
+        };
+        if (!follow()) {
+            std::cerr << "[Replication] FATAL: " << err << " — refusing to start.\n";
+            return 1;
+        }
+        std::cout << "[Replication] " << (isWitness ? "Witness" : "Replica") << " in a quorum of "
+                  << replicationSettings.peers.size() + 1 << ", on " << replicationSettings.listenIp
+                  << ":" << replication.quorum()->boundPort() << ", in term "
+                  << replication.quorum()->status().term << " with "
+                  << engine.getJournal()->lastIndex() << " records. "
+                  << (isWitness ? "It votes and keeps the journal, and is never promoted"
+                                : "No order port, timer or session schedule until POST /promote")
+                  << "\n              (docs/Runbook.md §10).\n";
+    } else if (isStandby) {
         standby.emplace(engine, reportStore.empty() ? nullptr : &rebuild);
         receiver.emplace(*standby, replication.identity(),
                          ReplicationReceiverOptions{.host = replicationSettings.primaryIp,
@@ -998,6 +1053,7 @@ int main(int argc, char* argv[]) {
     bool itchHaltReported = false;
     bool deposedReported = false;
     while (g_running.load(std::memory_order_acquire)) {
+        exitIfDeposed(commit);
         if (standby) standby->stopLinkIfFaulted();
         const bool isServing = serving.load(std::memory_order_acquire);
         // A feed whose sequence reservation could not be made durable sends
@@ -1063,6 +1119,7 @@ int main(int argc, char* argv[]) {
     // not the end of a session, and this used to cancel every client's DAY
     // orders on each one. Nothing here knows when a session ends, so nothing
     // here cancels them.
+    exitIfDeposed(commit);
     std::cout << "\n[Engine] Shutting down — draining queues...\n";
     // Waits out a promotion, and no other can begin. One that never got its
     // workers has nothing to drain and writes nothing: its journal is the
@@ -1070,8 +1127,10 @@ int main(int argc, char* argv[]) {
     if (standby) standby->close();
     if (!workersOn) {
         admin.stop();
-        std::cout << "[Standby] Stopped at record " << engine.getJournal()->lastIndex()
-                  << " of term " << standby->term() << ". Shutdown complete.\n";
+        replication.stopShipping();
+        std::cout << (isWitness ? "[Witness]" : "[Standby]") << " Stopped at record "
+                  << engine.getJournal()->lastIndex() << " of term " << engine.getJournal()->term()
+                  << ". Shutdown complete.\n";
         return 0;
     }
     gateway.stop();

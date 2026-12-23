@@ -68,8 +68,10 @@ std::string AdminServer::generateReplicationResponse() const {
     const ReplicationIdentity self = replication_.identity();
     std::ostringstream o;
     const bool primary = s.role == ReplicationStatus::Role::Primary;
-    o << "{\"role\":\"" << (!replication_.quorum || primary ? roleName(s.role)
-                             : replication_.witness        ? "witness"
+    // A deposed primary has the newer term already and exits once that is on its disk.
+    o << "{\"role\":\"" << (replication_.quorum && s.higherTermSeen ? "deposed"
+                             : !replication_.quorum || primary ? roleName(s.role)
+                             : s.journalOnly                ? "witness"
                                                            : "replica") << "\",\"clusterId\":" << quoted(self.clusterId)
       << ",\"nodeId\":" << quoted(self.nodeId) << ",\"configHash\":\"" << hex64(self.configHash)
       << "\",\"term\":" << s.term << ",\"connected\":" << (s.connected ? "true" : "false")
@@ -80,9 +82,15 @@ std::string AdminServer::generateReplicationResponse() const {
     else o << s.secondsSinceAck;
     o << ",\"higherTermSeen\":" << (s.higherTermSeen ? "true" : "false")
       << ",\"lastRefusal\":" << quoted(s.lastRefusal);
-    if (replication_.quorum)
-        o << ",\"lastIndex\":" << replication_.lastIndex()
-          << ",\"committedIndex\":" << replication_.committedIndex();
+    if (replication_.quorum) {
+        o << ",\"durableIndex\":" << s.durableIndex << ",\"committedIndex\":" << s.committedIndex
+          << ",\"peers\":[";
+        for (size_t i = 0; i < s.peers.size(); ++i)
+            o << (i ? "," : "") << "{\"nodeId\":" << quoted(s.peers[i].nodeId)
+              << ",\"connected\":" << (s.peers[i].connected ? "true" : "false")
+              << ",\"ackedIndex\":" << s.peers[i].ackedIndex << "}";
+        o << "]";
+    }
     o << "}";
     return o.str();
 }
@@ -124,7 +132,7 @@ std::string AdminServer::handlePromote(const std::string& body, const std::strin
                        std::string("kill or power off the old primary first, then send the body: ") +
                            kPromoteConfirmation);
     const ReplicationStatus s = replication_.status();
-    if (replication_.witness)
+    if (s.journalOnly)
         return audited("409 Conflict", "this node is a witness: it holds no book and is never promoted");
     if (s.role != ReplicationStatus::Role::Standby || !replication_.promote)
         return audited("409 Conflict", "this node is not a standby");
@@ -137,7 +145,7 @@ std::string AdminServer::handlePromote(const std::string& body, const std::strin
     // The term file is in the same directory: if this cannot be written, a
     // promotion could not have been made durable either.
     if (!auditPromotion("promote_requested", from,
-                        "last record " + std::to_string(s.ackedIndex) + " of term " +
+                        "last record " + std::to_string(replication_.quorum ? s.durableIndex : s.ackedIndex) + " of term " +
                             std::to_string(s.term) + ", old primary " + s.peer +
                             "; known lag " + std::to_string(s.lagRecords) + " records"))
         return refuse("500 Internal Server Error",

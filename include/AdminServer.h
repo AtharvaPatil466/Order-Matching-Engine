@@ -24,10 +24,8 @@ struct ReplicationControl {
     // outcome, synced before it is acted on.
     std::string auditPath;
     // A node of a quorum (--peers): the vote decides a promotion, not the
-    // operator's word. The last record on this disk, and the last one a quorum
-    // is known to have.
-    bool quorum{false}, witness{false};
-    std::function<uint64_t()> lastIndex{}, committedIndex{};
+    // operator's word.
+    bool quorum{false};
 };
 
 class AdminServer {

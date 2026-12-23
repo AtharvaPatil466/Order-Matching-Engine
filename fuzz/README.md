@@ -5,7 +5,7 @@ Two targets, on the bytes other processes send:
 | Target | Source | Exercises |
 |---|---|---|
 | `fuzz_gateway_engine` | `fuzz_gateway_engine.cpp` | A client's byte stream through `TcpGateway`'s framer and `decodeFrame` into `MatchingEngine::submitOrder` (synchronous engine, symbols 0 and 1), then `OrderBook::validateIntegrity` on every book, before and after an expiry sweep. Engine asserts armed, UBSan halting. CI runs it for 10 minutes (`gateway-engine-fuzz`). |
-| `fuzz_replication_frames` | `fuzz_replication_frames.cpp` | A peer's bytes on the replication port through the frame reader and every payload decoder (`include/ReplicationWire.h`): what decodes must encode back to the same bytes, and no batch that skips a record may count as continuing the log. |
+| `fuzz_replication_frames` | `fuzz_replication_frames.cpp` | A peer's bytes on the replication port through the frame reader and every payload decoder (`include/ReplicationWire.h`): what decodes must encode back to the same bytes, and no batch or append that skips a record may count as continuing the log. |
 
 It is compiled together with the engine sources (not linked against
 `OrderMatcher`) so libFuzzer's coverage and the sanitizers reach the engine.

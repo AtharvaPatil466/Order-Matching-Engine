@@ -24,6 +24,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace OrderMatcher {
 
@@ -48,6 +49,26 @@ struct ReplicationSink {
     // Journal::lastDigest(): the content of the record at last(), so that two
     // journals written apart in one term are told apart. 0: not known, not checked.
     virtual uint32_t lastDigest() { return 0; }
+
+    // With a quorum only (ReplicationQuorum.h). There append() writes and syncs
+    // and applies nothing: a record may still be cut until it is committed.
+    // Never two calls at once, on whichever thread.
+    //
+    // Drop every record after `index`, durably (Journal::truncateTo). Never one
+    // that commit() has covered.
+    virtual bool truncateTo(uint64_t, std::string& err) { return notHere(err); }
+    // Every record through `index`, which is durable here, is committed: apply.
+    // It only rises. False, `err` saying why, when this node cannot go on.
+    virtual bool commit(uint64_t, std::string& err) { return notHere(err); }
+    // This node was elected: put the term on the journal (Journal::setTerm) and
+    // make a TermStart record durable. No call follows a true return.
+    virtual bool beginTerm(uint64_t, std::string& err) { return notHere(err); }
+
+private:
+    static bool notHere(std::string& err) {
+        err = "this node keeps no journal for a quorum";
+        return false;
+    }
 };
 
 struct ReplicationStatus {
@@ -69,6 +90,17 @@ struct ReplicationStatus {
     // A peer holds a higher term than this node: another primary was promoted,
     // and this one must be stopped. Never cleared.
     bool        higherTermSeen{false};
+
+    // With a quorum only.
+    struct Peer {
+        std::string nodeId;
+        bool        connected{false};   // a replica of this primary, or the primary followed
+        uint64_t    ackedIndex{0};      // on a primary: durable there, in this term
+    };
+    std::vector<Peer> peers;
+    uint64_t    durableIndex{0};
+    uint64_t    committedIndex{0};
+    bool        journalOnly{false};
 };
 
 struct ReplicationShipperOptions {

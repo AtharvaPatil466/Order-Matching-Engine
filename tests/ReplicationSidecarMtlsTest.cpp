@@ -18,6 +18,9 @@
 //   3. The standby's side: a primary with another CA's certificate, or one that
 //      names another node, is not believed.
 //   4. TLS 1.2 is refused.
+//   5. The three-node file (stunnel-replication-quorum.conf), both ends in one:
+//      node-b and node-c reach node-a and each other's listeners are told apart;
+//      the cluster's own certificate for a fourth node gets nothing.
 //
 // Needs stunnel4 (or stunnel) and openssl; without them it exits 77 and ctest
 // reports a skip. CI's "Ubuntu io_uring Journal" lane installs both and runs it
@@ -232,6 +235,51 @@ int main(int argc, char** argv) {
     require(protocol("") == "TLSv1.3", "node-b's certificate did not get TLS 1.3");
     require(protocol("-tls1_2").empty(), "TLS 1.2 was accepted");
     std::printf("  ok  TLS 1.3 only\n");
+
+    // 5. The quorum's file. `listen` stands for port 9444 of the node `cert` names.
+    issue("cluster-ca", "node-d", "node-d");
+    const auto quorumConf = [&](const std::string& cert, uint16_t listen, const FakeShipper& behind,
+                                uint16_t toB, uint16_t nodeB, uint16_t toC, uint16_t nodeC) {
+        std::string text = readFile(deploy + "/stunnel-replication-quorum.conf");
+        const auto put = [&](const std::string& what, const std::string& with) {
+            const size_t at = text.find("\n" + what);
+            require(at != std::string::npos, "stunnel-replication-quorum.conf lacks '" + what + "'");
+            text.replace(at + 1, what.size(), with);
+        };
+        put("cert = /etc/stunnel/certs/node.crt", "cert = " + g_dir + "/" + cert + ".crt");
+        put("key = /etc/stunnel/certs/node.key", "key = " + g_dir + "/" + cert + ".key");
+        put("CAfile = /etc/stunnel/certs/cluster-ca.crt", "CAfile = " + g_dir + "/cluster-ca.crt");
+        put("accept = 0.0.0.0:9444", "accept = 0.0.0.0:" + std::to_string(listen));
+        put("connect = 127.0.0.1:9100", "connect = " + loopback(behind.port()));
+        put("accept = 127.0.0.1:9101", "accept = " + loopback(toB));
+        put("connect = node-b:9444", "connect = " + loopback(nodeB));
+        put("accept = 127.0.0.1:9102", "accept = " + loopback(toC));
+        put("connect = node-c:9444", "connect = " + loopback(nodeC));
+        return text;
+    };
+    // node-b listens; node-a dials it by the name node-b, and once by the name node-c.
+    FakeShipper b;
+    const uint16_t bListens = freePort(), aToB = freePort(), aToC = freePort();
+    // node-b's own file names node-a and node-c; here it only has to let node-a in.
+    std::string bConf = quorumConf("node-b", bListens, b, freePort(), bListens, freePort(), bListens);
+    const std::string second = "checkHost = node-b\ncheckHost = node-c";
+    if (const size_t at = bConf.find(second); at != std::string::npos)   // else it lets in anyone: below
+        bConf.replace(at, second.size(), "checkHost = node-a\ncheckHost = node-c");
+    startStunnel("quorum-b", bConf, bListens);
+    startStunnel("quorum-a", quorumConf("node-a", freePort(), shipper, aToB, bListens, aToC, bListens), aToB);
+    require(dial(aToB) == kGreeting, "node-a did not reach node-b through the quorum's files");
+    require(dial(aToC).empty(), "node-a took node-b for node-c");
+    // Into node-a: node-c gets in, node-d with a certificate of the same CA does not.
+    FakeShipper a;
+    const uint16_t aListens = freePort();
+    startStunnel("quorum-a-in", quorumConf("node-a", aListens, a, freePort(), aListens, freePort(), aListens), aListens);
+    const uint16_t fromC = freePort(), fromD = freePort();
+    startStunnel("from-c", standbyConf(fromC, aListens, "node-c"), fromC);
+    startStunnel("from-d", standbyConf(fromD, aListens, "node-d"), fromD);
+    require(dial(fromC) == kGreeting, "node-c did not reach node-a");
+    const int seen = a.connections();
+    require(dial(fromD).empty() && a.connections() == seen, "a fourth node of the CA got in");
+    std::printf("  ok  the quorum's file: node-b and node-c, each by name, and no fourth node\n");
 
     stopChildren();
     if (sh("rm -rf '" + g_dir + "'") != 0) std::fprintf(stderr, "could not remove %s\n", g_dir.c_str());

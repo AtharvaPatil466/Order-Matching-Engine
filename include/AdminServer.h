@@ -23,6 +23,9 @@ struct ReplicationControl {
     // One JSON line for each promotion asked for with the token and for its
     // outcome, synced before it is acted on.
     std::string auditPath;
+    // A node of a quorum (--peers): the vote decides a promotion, not the
+    // operator's word.
+    bool quorum{false};
 };
 
 class AdminServer {
@@ -78,6 +81,8 @@ public:
     // exactly kPromoteConfirmation, because two nodes cannot tell a dead primary
     // from an unreachable one and phase 1 has no quorum to fence it; a node
     // that is a standby; and one whose primary is not still connected to it.
+    // In a quorum the last two are not asked for: the vote moves a majority to
+    // the new term first, and the old primary can acknowledge nothing after it.
     static constexpr const char* kPromoteConfirmation = "old primary is dead";
     void setReplication(ReplicationControl control);
 
@@ -86,6 +91,13 @@ public:
     // (journal replay, risk-limit load, peer handshake, etc.).
     // /readyz returns 200 when ready, 503 otherwise.
     void setReady(bool r) { ready_.store(r, std::memory_order_release); }
+
+    // Asked once the node is ready: null to say so, else the status /readyz
+    // answers 503 with ("no_quorum"). Admin thread. Call before start().
+    void setReadyCheck(std::function<const char*()> check) { readyCheck_ = std::move(check); }
+    // A deposed primary's books may hold records a newer primary cuts, so the
+    // views of them (/book, /auction, /audit) answer 503 once this says so.
+    void setDeposedCheck(std::function<bool()> deposed) { deposedCheck_ = std::move(deposed); }
 
     // One more counter or gauge on /metrics, as "name":value, and on
     // /prometheus as an untyped sample of the same name, read on every
@@ -165,6 +177,8 @@ private:
     // Readiness flag — starts false. Set via setReady(true) once the
     // engine has completed start-up (journal replay, warm-up, etc.).
     std::atomic<bool> ready_{false};
+    std::function<const char*()> readyCheck_;
+    std::function<bool()> deposedCheck_;
 };
 
 } // namespace OrderMatcher

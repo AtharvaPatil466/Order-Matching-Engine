@@ -1,6 +1,6 @@
 # High availability with a replicated journal: design
 
-**Status.** Phases 0 and 1 are built (§11): a node can have one warm standby, asynchronous and promoted by hand. Nothing after them is: no quorum, no vote, no ack that waits for a second node. This document chooses how a second and third node would take over without losing an acknowledged order, says what each choice costs, and splits the work into phases a lane can each finish. The protocol it recommends is specified in `spec/ReplicatedJournal.tla` and checked by TLC in `.github/workflows/tla.yml` (§10). Written 2026-12-14 against `main` at `e9ac5e2` (PR #7 merged); the model was re-run on 2026-12-22, still against `e9ac5e2`.
+**Status.** Phases 0, 1 and 2 are built (§11): a pair with one asynchronous standby, or a quorum of three that acknowledges an order once two disks have it. Both are promoted by hand. This document chooses how a second and third node would take over without losing an acknowledged order, says what each choice costs, and splits the work into phases a lane can each finish. The protocol it recommends is specified in `spec/ReplicatedJournal.tla` and checked by TLC in `.github/workflows/tla.yml` (§10). Written 2026-12-14 against `main` at `e9ac5e2` (PR #7 merged); the model was re-run on 2026-12-22, still against `e9ac5e2`.
 
 Each section gives a recommendation and the alternatives. Where a choice is the author's, it is listed in §13 and in Project_Overview.md §9 ("Lane ha").
 
@@ -61,7 +61,9 @@ The old `Replication.tla` passed only because its backup could never promote und
 
 ### 4.1 Nodes
 
-**Recommended: three nodes, one primary.** A quorum is two, so the primary plus the faster of two replicas acks an order, and one node can be lost without stopping. The third node can be a **journal-only witness**: it stores and syncs the journal and votes, but runs no engine and never becomes primary. That costs a disk and a modest host, not a second matching server.
+**Recommended: three nodes, one primary.** A quorum is two, so the primary plus the faster of two replicas acks an order, and one node can be lost without stopping. The third node can be a **journal-only witness**: it stores and syncs the journal and votes, but runs no engine and never trades. That costs a disk and a modest host, not a second matching server.
+
+> **With a witness, losing the primary can take two promotions** (found by the chaos suite, 2026-12-23; the author's decision of that day). A record acked by the primary and the witness may not be on the other engine yet. If the primary dies then, the vote refuses that engine, as it must. The operator then promotes the witness, by the ordinary vote: it adds nothing but its term's start record, opens no port, and ships what the engine lacks. Once the engine has every record, the operator promotes the engine; the witness votes for it and is a witness again, without a restart. No acked order is lost, and nothing trades in between. Promoting the engine too early is refused, and costs the witness its lead: promote the witness again. Three engines need none of this.
 
 **Alternatives.**
 - *Two nodes, synchronous, operator fencing*: every ack waits for the standby, and the standby promotes itself when the operator says so. Safe (the old primary needs the standby for every ack, and the standby refuses it once promoted), but the new primary then has no replica and must either stop acking or be switched to "alone", which is a membership change that must itself be fenced. Two nodes are where every "semi-synchronous with fallback" design has lost data; this design does not offer an automatic fallback.
@@ -124,6 +126,15 @@ Alternatives: ship book snapshots (large, and the old add-only resync shows how 
 4. The primary's **commit index** is the highest index of its own term that is durable on itself and acknowledged by enough replicas to make a quorum; everything up to it is committed. Records of an earlier term are committed by committing a later one of the primary's own term (Raft §5.4.2), which is why a new primary first writes a term-start record.
 5. The order port releases the ack for a request, and its reports and market data, once the commit index passes the request's last record. This is the pipeline lane's durable point with one variable changed: "durable locally" becomes "committed".
 
+**How the node holds it back** (built, lane gate of phase 2; `TcpGateway::releasePoint`). Answers, execution reports, drop copies and every market-data feed already left through one place, the order port's event thread, in journal order. That place now reads min(durable here, committed) where it read "durable here".
+
+- *What holds it:* the queues of that thread, per worker, in memory. The books are not held: workers go on, and the admin port's view of a book shows what is not yet committed.
+- *What bounds it:* a session is not read past 256 requests that wait for their answer, as with a stalled disk; and once 2^18 events and answers wait in all (sessions that leave and come back), new requests are refused with `QueueBackpressure`.
+- *What a market-data subscriber sees without a quorum:* a quiet feed. No message leaves and no sequence number is used; the heartbeats go on with the same next number, so it is neither a gap nor a dead line. Retransmission and snapshots hold only what was sent. Once a quorum is back the messages follow, in order.
+- *A checkpoint* waits up to 5 s for the commit index to pass what it covers, and is skipped if it does not (§5.5). A stop waits as long, twice, then answers nobody who still waits.
+- *A refusal that has no record* (a field that is wrong, a limit, a kill switch) is answered at once, as it promises nothing. Its reason can rest on orders that are not committed yet.
+- *A replica* writes and syncs what it is sent, and applies, stores the reports of, and checkpoints only what is committed, reading it back from its own journal. After a restart that is the checkpoint alone, until a primary says more.
+
 **The rule: an order is acked only once its record is durable on the primary and on k replicas, with k + 1 a majority.** With three nodes, k = 1.
 
 | Ack rule | Lost on a failover | Stops acking when | Latency |
@@ -137,7 +148,7 @@ A primary that cannot reach a quorum **stops acking**; it does not fall back to 
 ### 5.3 Fencing: a durable term, no clocks
 
 - Each node keeps its **term** in its own small file, changed only by write, sync, rename and directory sync (the `ItchVenueFeed` sequence-file pattern). A term is used only after it is durable; a restart reads it back and never derives it from the journal (deriving it is the broken variant `volatile_term`: a restarted node votes twice in one term and two primaries ack in it).
-- A node refuses any append, and any vote request, from a lower term, and answers with its own. A primary that hears a higher term **stops**: its order port refuses every request (as a halted journal does), and the process restarts as a replica, because its book may hold records that will be cut.
+- A node refuses any append, and any vote request, from a lower term, and answers with its own. A primary that hears a higher term **stops**: its order port refuses every request (as a halted journal does), answers nothing that was waiting, and the process ends at once with exit code 75 for its supervisor to restart it as a replica, because its book may hold records that will be cut. It takes no last checkpoint and stores no last report, for the same reason.
 - Why that stops a deposed primary without any clock: to ack, it needs a quorum to hold its record in its term; the promotion that replaced it moved a quorum to a higher term before the new primary did anything; two quorums share a node; that node refuses. So once a newer term exists, nothing the old primary writes can be acked. It may still apply orders to its own book in memory, but nothing leaves it: no ack, no report, no market data (they wait for the commit index). The spec checks exactly this (`DeposedCannotAck`) with promotions allowed while the old primary runs.
 - STONITH (power off the old host) remains good practice, not a requirement, from phase 2 on. In phase 1 (asynchronous, two nodes) it **is** required.
 
@@ -308,6 +319,17 @@ Each phase is one lane. Every phase keeps existing clients working unchanged and
 - **What the operator gets:** recovery from a lost host in minutes, without restoring a journal from backup, with a measured and monitored loss window.
 
 ### Phase 2: the quorum protocol (the design of §5; RPO 0)
+
+> **Built, the protocol** (lane protocol, 2026-12-23): `include/QuorumCore.h` is §5 one message at a time, with no socket or thread; `include/ReplicationQuorum.h` and `src/ReplicationQuorum.cpp` are a node's sockets and threads around it; `Journal::truncateTo`, the `TermStart` record and the vote in `<journal>.term` are its durable parts. Where it differs from §5, or §5 left it open:
+> - A primary ships a record once it is durable on the primary, as phase 1 does, so the primary's sync and the replica's follow each other instead of overlapping (§9 assumed they could overlap).
+> - Every node starts as a replica, the last primary and a new cluster's first one too: an operator promotes one.
+> - A primary tells each peer that does not follow it its term, once a second. Without that a primary cut off and replaced would never learn of it: it and its successor dial nobody.
+> - A replica tells the primary where its journal could agree (the last index not above the question's and of a term not above it), and the primary answers with its own such position, so a divergent suffix costs a question a term, not one a record.
+> - The vote is modelled in steps, with a term heard without a vote, in `spec/ReplicatedJournalVote.tla`, which extends the model of §10.
+>
+> `QuorumModelTest` (three nodes, a network that loses, delays, repeats and reorders, crashes, and the model's properties after every step), `QuorumCommitTest` (sockets), `VoteDurabilityTest`, `ReplicaTruncatesDivergentSuffixTest`.
+
+> **Built, the chaos suite and trace validation** (lane chaos, 2026-12-23): `scripts/chaos_ha.sh`, `tools/ChaosHarness.cpp`, `tools/chaos/`, `spec/TraceReplicatedJournal.tla` with `spec/replication_trace.py`. It differs from the text below in this: the nodes are processes on one host behind the proxy, not containers in `deploy/chaos-ha/`; nothing is reordered inside a TCP stream; clock jumps are not injected; five minutes run on every push and an hour every night. The traces are held to `ReplicatedJournalVote.tla`.
 
 - **What:** acknowledgements from replicas, the commit index, release of acks, reports and market data at the commit index (the pipeline lane's durable point), the consistency check and durable suffix truncation, the vote, the term-start record, step-down and restart of a deposed primary, a journal-only witness mode.
 - **Files:** `src/Replication.cpp`, `include/ReplicationLink.h`, `include/Journal.h` (`truncateTo(index)`, durable), `src/TcpGateway.cpp` (the release gate reads the commit index), `src/MatchingEngine.cpp` (a primary that steps down halts), `src/main.cpp` (`--peers`, `--journal-only`), `src/AdminServer.cpp` (`POST /promote` runs the vote).

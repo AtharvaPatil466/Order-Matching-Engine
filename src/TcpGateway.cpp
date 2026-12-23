@@ -70,6 +70,7 @@ TcpGateway::TcpGateway(MatchingEngine& engine)
 TcpGateway::~TcpGateway() {
     stop();
     if (ordered_) engine_.setCheckpointGate(nullptr);
+    if (commit_) commit_->onAdvance(nullptr);
     for (int& fd : wakePipe_) {
         if (fd >= 0) close(fd);
         fd = -1;
@@ -93,6 +94,8 @@ bool TcpGateway::adoptReportStore(std::unique_ptr<ReportStore> store, std::strin
         releasedThrough_ = engine_.durableIndex();
         storedThrough_.store(releasedThrough_, std::memory_order_release);
         engine_.setCheckpointGate([this](uint64_t index) { return storeReportsThrough(index); });
+        commit_ = engine_.commitPoint();
+        if (commit_) commit_->onAdvance([this] { wakeForWork(); });
     }
     return true;
 }
@@ -113,6 +116,12 @@ bool TcpGateway::isIPAllowed(uint32_t ip) const {
 
 bool TcpGateway::start(uint16_t port, int backlog) {
     if (running_) return false;
+    if (engine_.commitPoint() && (!commit_ || !engine_.isAsync())) {
+        std::cerr << "TcpGateway: a replicated engine needs its workers, a journal and a report "
+                     "store before the order port opens: without them answers and reports could "
+                     "leave before a quorum has them\n";
+        return false;
+    }
 
     listenFd_ = socket(AF_INET, SOCK_STREAM, 0);
     if (listenFd_ < 0) {
@@ -613,7 +622,9 @@ bool TcpGateway::feedBytes(int fd, ClientState& state) {
             removeClient(fd);
             return false;
         }
-        if (frame.kind == DecodedFrame::Kind::Login) {
+        if (deposed()) [[unlikely]] {
+            refuseDeposed(fd, frame);
+        } else if (frame.kind == DecodedFrame::Kind::Login) {
             if (!handleLogin(fd, state, frame.login)) {
                 removeClient(fd);
                 return false;
@@ -815,6 +826,21 @@ void TcpGateway::handleHeartbeat(int fd, const ClientState& state) {
     sendResponse(fd, resp);
 }
 
+// A newer primary exists. An answer still waiting here is never given, and this
+// one takes its place behind it, so a client that matches answers by order does
+// not read it as an earlier request's.
+void TcpGateway::refuseDeposed(int fd, const DecodedFrame& frame) {
+    GatewayResponse resp{};
+    resp.type = GatewayResponse::Type::Error;
+    if (frame.kind == DecodedFrame::Kind::Order) {
+        resp.orderId = frame.order.orderId;
+        resp.rejectReason = RejectReason::EngineStopped;
+    }
+    std::snprintf(resp.errorMessage, sizeof(resp.errorMessage),
+                  "this node is no longer the primary; reconnect");
+    sendResponse(fd, resp);
+}
+
 // A resume is answered at once; the reports it asks for follow from
 // pumpReplays(), so the Ack always comes first. The end it reads is the stored
 // one: reports released and not yet synced (released_, syncing_) are past it,
@@ -956,6 +982,14 @@ void TcpGateway::processMessage(int fd, ClientState& state, const OrderRequest& 
         return;
     }
 
+    // Without a quorum requests wait, and a session that leaves gives up its place
+    // under kMaxWaitingAnswers but not what it had the book do.
+    if (commit_ && heldItems_ >= maxHeld_) [[unlikely]] {
+        sendResponse(fd, answerTo(wireReq.orderId,
+                                  SubmitResult::rejected(RejectReason::QueueBackpressure)));
+        return;
+    }
+
     SubmitResult result = SubmitResult::rejected(RejectReason::EngineStopped);
 
     // Ownership enforcement is only meaningful once the identity is verified.
@@ -1009,15 +1043,9 @@ void TcpGateway::processMessage(int fd, ClientState& state, const OrderRequest& 
     // answered once the journal is synced, from this thread (rare).
     // The halt check runs on a sync engine too: its kill switch has no result
     // of its own, and on a halted journal it cancels nothing (DA-1).
-    const bool deferred = engine_.isAsync() && reports_ && result.isAccepted() &&
-                          req.type != OrderRequest::Type::KillSwitch;
-    if (deferred) {
-        const size_t worker = engine_.workerOf(req.symbolId);
-        if (worker >= awaited_.size()) {
-            awaited_.resize(worker + 1);
-            syncedThrough_.resize(worker + 1, 0);
-            syncedDurable_.resize(worker + 1, 1);
-        }
+    const bool kill = req.type == OrderRequest::Type::KillSwitch;
+    const bool deferred = engine_.isAsync() && reports_ && result.isAccepted() && !kill;
+    const auto owe = [&] {
         ClientState::Owed answer;
         answer.waiting = true;
         answer.answerNo = ++state.answersOwed;
@@ -1026,10 +1054,20 @@ void TcpGateway::processMessage(int fd, ClientState& state, const OrderRequest& 
         answer.version = state.protocolVersion;
         state.owed.push_back(answer);
         ++state.waiting;
+        return answer.answerNo;
+    };
+    if (deferred) {
+        const size_t worker = engine_.workerOf(req.symbolId);
+        if (worker >= awaited_.size()) {
+            awaited_.resize(worker + 1);
+            syncedThrough_.resize(worker + 1, 0);
+            syncedDurable_.resize(worker + 1, 1);
+        }
+        const uint64_t answerNo = owe();
         // Its exact position: a report of it may pass this session's later
         // answers (sendResponse), so its own must be out by its step end.
         awaited_[worker].push_back(
-            {fd, state.connId, answer.answerNo, MatchingEngine::lastQueuedEnd()});
+            {fd, state.connId, answerNo, MatchingEngine::lastQueuedEnd()});
         // Already covered: a step end this thread has seen ran it (it cannot
         // have, as the event thread pumps no step end in between, but nothing
         // must wait for a step end that has been).
@@ -1042,13 +1080,20 @@ void TcpGateway::processMessage(int fd, ClientState& state, const OrderRequest& 
     if (result.isAccepted()) {
         if (engine_.isAsync()) {
             engine_.waitForDrain();
-            if (req.type == OrderRequest::Type::KillSwitch && reports_ &&
-                !engine_.syncJournalForReports())
+            if (kill && reports_ && !engine_.syncJournalForReports())
                 result = SubmitResult::rejected(RejectReason::JournalHalted);
         }
         if (const Journal* j = engine_.getJournal(); j && j->halted()) {
             result = SubmitResult::rejected(RejectReason::JournalHalted);
         }
+    }
+    if (commit_ && result.isAccepted()) {   // the kill, synced: a quorum has yet to take it
+        const uint64_t answerNo = owe();
+        awaitedCommit_.push_back({fd, state.connId, answerNo, engine_.durableIndex()});
+        if (state.waiting >= kMaxWaitingAnswers && !state.readsPaused)
+            setReadInterest(fd, state, false);
+        pumpReports();
+        return;
     }
     sendResponse(fd, answerTo(wireReq.orderId, result));
     // The request has run (waitForDrain above): its reports follow its answer.
@@ -1322,12 +1367,19 @@ void TcpGateway::takeOrdered() {
 // which another worker's sync can make it. The last worker to close a step wakes
 // this thread, so what an open step held never waits for further traffic.
 //
+// With a commit point "durable" above is "committed": releasePoint, the one place
+// that decides what may be told (setCommitPoint). A step the disk refused is still
+// told by the local disk alone, after every step before it that the disk took.
+// A deposed node releases nothing more; what it holds dies with the process.
+//
 // Once the journal halts, the watermark stops at the first step it refused:
 // what is durable past that is told by the restart that replays it.
 void TcpGateway::releaseInJournalOrder() {
     constexpr uint64_t kNever = MatchingEngine::kNeverDurable;
+    if (deposed()) return;
     const uint64_t durable = engine_.durableIndex();
-    uint64_t watermark = durable + 1;
+    const uint64_t point = releasePoint(durable);
+    uint64_t watermark = point + 1;
     for (size_t w = 0; w < laneCount_; ++w) {
         const Lane& l = lanes_[w];
         if (const uint64_t open = engine_.openRecord(w)) watermark = std::min(watermark, open);
@@ -1337,13 +1389,17 @@ void TcpGateway::releaseInJournalOrder() {
     }
     for (size_t w = 0; w < laneCount_; ++w) {
         Lane& l = lanes_[w];
-        while (!l.steps.empty() && l.steps.front().last <= durable) {
+        while (!l.steps.empty() && l.steps.front().last <= point) {
             releaseAnswers(w, l.steps.front().taken, true);
             l.steps.pop_front();
         }
-        // A refused sync answers for every step it covers.
-        const auto refused = std::find_if(l.steps.rbegin(), l.steps.rend(),
-                                          [](const Mark& m) { return m.synced && !m.durable; });
+        // A refused sync answers for every step it covers, once none before it
+        // is on disk and waiting for a quorum.
+        const auto refused =
+            !l.steps.empty() && l.steps.front().last <= durable
+                ? l.steps.rend()
+                : std::find_if(l.steps.rbegin(), l.steps.rend(),
+                               [](const Mark& m) { return m.synced && !m.durable; });
         if (refused != l.steps.rend()) {
             const uint64_t through = refused->taken;
             releaseAnswers(w, through, false);
@@ -1379,6 +1435,14 @@ void TcpGateway::releaseInJournalOrder() {
         }
     }
     if (watermark != 0) releasedThrough_ = std::max(releasedThrough_, watermark - 1);
+    if (commit_) {
+        while (!awaitedCommit_.empty() && awaitedCommit_.front().target <= point) {
+            const Awaited a = awaitedCommit_.front();
+            awaitedCommit_.pop_front();
+            settleAnswer(a.fd, a.connId, a.answerNo, RejectReason::None);
+        }
+        noteCommitState(durable, point);
+    }
     if (haltedAt_ == kNever) return;
     for (size_t w = 0; w < laneCount_; ++w)
         while (!lanes_[w].events.empty() && lanes_[w].events.back().index >= haltedAt_) {
@@ -1387,12 +1451,31 @@ void TcpGateway::releaseInJournalOrder() {
         }
 }
 
-// The checkpoint's thread, before it drops the records through `index`.
+// What a node without a quorum shows of itself, and what it holds.
+void TcpGateway::noteCommitState(uint64_t durable, uint64_t point) {
+    heldItems_ = 0;
+    size_t answers = awaitedCommit_.size();
+    for (size_t w = 0; w < laneCount_; ++w) heldItems_ += lanes_[w].events.size() + lanes_[w].steps.size();
+    for (const auto& q : awaited_) answers += q.size();
+    const auto now = std::chrono::steady_clock::now();
+    if (point != lastPoint_ || durable <= point) {
+        lastPoint_ = point;
+        pointMovedAt_ = now;
+    }
+    uncommitted_.store(durable - point, std::memory_order_relaxed);
+    answersWaiting_.store(answers, std::memory_order_relaxed);
+    commitStalledMs_.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                     now - pointMovedAt_).count()),
+                           std::memory_order_relaxed);
+}
+
+// The checkpoint's thread, before it drops the records through `index`, which a
+// quorum has (MatchingEngine::checkpointInternal).
 bool TcpGateway::storeReportsThrough(uint64_t index) {
     engine_.syncDurableIndex();
     while (storedThrough_.load(std::memory_order_acquire) < index) {
         const Journal* j = engine_.getJournal();
-        if (store_->failed() || !j || j->halted()) return false;
+        if (store_->failed() || !j || j->halted() || deposed()) return false;
         if (std::unique_lock<std::mutex> standIn(standInMu_, std::try_to_lock);
             standIn && !running_) {
             // No event thread. Before start(), skip this checkpoint. After
@@ -1452,19 +1535,24 @@ void TcpGateway::releaseAnswers(size_t worker, uint64_t taken, bool durable) {
     while (!q.empty() && q.front().target <= taken) {
         const Awaited a = q.front();
         q.pop_front();
-        auto it = clients_.find(a.fd);
-        if (it == clients_.end() || it->second.connId != a.connId) continue;   // gone
-        ClientState& state = it->second;
-        for (ClientState::Owed& o : state.owed) {
-            if (!o.waiting || o.answerNo != a.answerNo) continue;
-            o.waiting = false;
-            --state.waiting;
-            if (!durable) o.resp = answerTo(o.resp.orderId,
-                                            SubmitResult::rejected(RejectReason::JournalHalted));
-            break;
-        }
-        flushOwed(a.fd, state);
+        settleAnswer(a.fd, a.connId, a.answerNo,
+                     durable ? RejectReason::None : RejectReason::JournalHalted);
     }
+}
+
+void TcpGateway::settleAnswer(int fd, uint64_t connId, uint64_t answerNo, RejectReason refused) {
+    auto it = clients_.find(fd);
+    if (it == clients_.end() || it->second.connId != connId) return;   // gone
+    ClientState& state = it->second;
+    for (ClientState::Owed& o : state.owed) {
+        if (!o.waiting || o.answerNo != answerNo) continue;
+        o.waiting = false;
+        --state.waiting;
+        if (refused != RejectReason::None)
+            o.resp = answerTo(o.resp.orderId, SubmitResult::rejected(refused));
+        break;
+    }
+    flushOwed(fd, state);
 }
 
 void TcpGateway::flushOwed(int fd, ClientState& state) {
@@ -1489,6 +1577,13 @@ void TcpGateway::answerWhatWasRead() {
     pumpReports();
     releaseLostStepEnds();
     const bool durable = engine_.syncJournalForReports();
+    if (commit_) {
+        // Whatever a quorum does not take in time is not answered: its client
+        // asks the next primary (docs/HighAvailability.md 7).
+        (void)engine_.awaitCommitted(engine_.durableIndex());
+        pumpReports();
+        return;
+    }
     for (size_t w = 0; w < awaited_.size(); ++w)
         releaseAnswers(w, engine_.requestsTaken(w), durable);
     if (ordered_) pumpReports();   // what that sync made durable
@@ -1716,6 +1811,7 @@ void TcpGateway::drainReportStore() {
 // ponytail: a scan of every session per report; index sessions by
 // participant if a deployment runs enough sessions for it to show.
 void TcpGateway::sendReport(ParticipantId p, const GatewayResponse& resp, uint64_t streamSeq) {
+    if (deposed()) return;   // stored, and the new primary has it too
     const GatewayReportStream stream{p, streamSeq};
     bool sent = false;
     for (auto& [fd, state] : clients_) {
@@ -1743,7 +1839,7 @@ void TcpGateway::sendReport(ParticipantId p, const GatewayResponse& resp, uint64
 // caught up. Every report of that participant past it is waiting for its sync
 // and is sent to everyone when that ends, this session included, live.
 void TcpGateway::pumpReplays() {
-    if (!store_) return;
+    if (!store_ || deposed()) return;
     for (auto& [fd, state] : clients_) {
         size_t budget = kReplayPerPass;
         while (!state.replays.empty() && !state.writeBufOverflowed && budget > 0 &&

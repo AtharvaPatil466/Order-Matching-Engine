@@ -34,8 +34,15 @@ std::string quoted(const std::string& s) {
     return out + "\"";
 }
 
-const char* roleName(ReplicationStatus::Role role) {
-    return role == ReplicationStatus::Role::Primary ? "primary" : "standby";
+// A node of a quorum has names of its own. A witness that was elected ships and
+// commits like a primary and serves no client, so it is never called one.
+const char* roleName(const ReplicationStatus& s, bool quorum) {
+    const bool primary = s.role == ReplicationStatus::Role::Primary;
+    if (!quorum) return primary ? "primary" : "standby";
+    // It has the newer term already, and exits once that is on its disk.
+    if (s.higherTermSeen) return "deposed";
+    if (s.journalOnly) return primary ? "leading-witness" : "witness";
+    return primary ? "primary" : "replica";
 }
 
 }  // namespace
@@ -45,8 +52,8 @@ void AdminServer::setReplication(ReplicationControl control) {
     const auto gauge = [this](const char* name, auto read) {
         addMetric(name, [this, read] { return static_cast<uint64_t>(read(replication_.status())); });
     };
-    gauge("replicationRole", [](const ReplicationStatus& s) {   // 1 primary, 2 standby
-        return s.role == ReplicationStatus::Role::Primary ? 1 : 2;
+    gauge("replicationRole", [](const ReplicationStatus& s) {   // 1 primary, 2 standby, 3 leading witness
+        return s.role != ReplicationStatus::Role::Primary ? 2 : s.journalOnly ? 3 : 1;
     });
     gauge("replicationConnected", [](const ReplicationStatus& s) { return s.connected; });
     gauge("replicationLagRecords", [](const ReplicationStatus& s) { return s.lagRecords; });
@@ -67,7 +74,7 @@ std::string AdminServer::generateReplicationResponse() const {
     const ReplicationStatus s = replication_.status();
     const ReplicationIdentity self = replication_.identity();
     std::ostringstream o;
-    o << "{\"role\":\"" << roleName(s.role) << "\",\"clusterId\":" << quoted(self.clusterId)
+    o << "{\"role\":\"" << roleName(s, replication_.quorum) << "\",\"clusterId\":" << quoted(self.clusterId)
       << ",\"nodeId\":" << quoted(self.nodeId) << ",\"configHash\":\"" << hex64(self.configHash)
       << "\",\"term\":" << s.term << ",\"connected\":" << (s.connected ? "true" : "false")
       << ",\"peer\":" << quoted(s.peer) << ",\"shippedIndex\":" << s.shippedIndex
@@ -76,7 +83,17 @@ std::string AdminServer::generateReplicationResponse() const {
     if (s.secondsSinceAck < 0) o << "null";
     else o << s.secondsSinceAck;
     o << ",\"higherTermSeen\":" << (s.higherTermSeen ? "true" : "false")
-      << ",\"lastRefusal\":" << quoted(s.lastRefusal) << "}";
+      << ",\"lastRefusal\":" << quoted(s.lastRefusal);
+    if (replication_.quorum) {
+        o << ",\"durableIndex\":" << s.durableIndex << ",\"committedIndex\":" << s.committedIndex
+          << ",\"peers\":[";
+        for (size_t i = 0; i < s.peers.size(); ++i)
+            o << (i ? "," : "") << "{\"nodeId\":" << quoted(s.peers[i].nodeId)
+              << ",\"connected\":" << (s.peers[i].connected ? "true" : "false")
+              << ",\"ackedIndex\":" << s.peers[i].ackedIndex << "}";
+        o << "]";
+    }
+    o << "}";
     return o.str();
 }
 
@@ -112,15 +129,16 @@ std::string AdminServer::handlePromote(const std::string& body, const std::strin
         return refuse(status, why);
     };
     const size_t end = body.find_last_not_of(" \t\r\n");
-    if (body.substr(0, end == std::string::npos ? 0 : end + 1) != kPromoteConfirmation)
+    if (!replication_.quorum && body.substr(0, end == std::string::npos ? 0 : end + 1) != kPromoteConfirmation)
         return audited("400 Bad Request",
                        std::string("kill or power off the old primary first, then send the body: ") +
                            kPromoteConfirmation);
     const ReplicationStatus s = replication_.status();
     if (s.role != ReplicationStatus::Role::Standby || !replication_.promote)
-        return audited("409 Conflict", "this node is not a standby");
+        return audited("409 Conflict", s.journalOnly ? "this witness leads already: promote an engine now"
+                                                     : "this node is not a standby");
     // The confirmation is about a process this node is still hearing from.
-    if (s.connected)
+    if (!replication_.quorum && s.connected)
         return audited("409 Conflict", "the old primary is alive: " +
                                            (s.peer.empty() ? "it" : s.peer) +
                                            " is still connected to this standby. Kill it or power it "
@@ -128,7 +146,7 @@ std::string AdminServer::handlePromote(const std::string& body, const std::strin
     // The term file is in the same directory: if this cannot be written, a
     // promotion could not have been made durable either.
     if (!auditPromotion("promote_requested", from,
-                        "last record " + std::to_string(s.ackedIndex) + " of term " +
+                        "last record " + std::to_string(replication_.quorum ? s.durableIndex : s.ackedIndex) + " of term " +
                             std::to_string(s.term) + ", old primary " + s.peer +
                             "; known lag " + std::to_string(s.lagRecords) + " records"))
         return refuse("500 Internal Server Error",
@@ -139,8 +157,12 @@ std::string AdminServer::handlePromote(const std::string& body, const std::strin
         auditPromotion("promote_failed", from, err);
         return refuse("500 Internal Server Error", err);
     }
-    auditPromotion("promoted", from, "term " + std::to_string(term));
-    return httpResponse("200 OK", "{\"promoted\":true,\"term\":" + std::to_string(term) + "}");
+    auditPromotion(s.journalOnly ? "witness_leads" : "promoted", from, "term " + std::to_string(term));
+    return httpResponse("200 OK", "{\"promoted\":true,\"term\":" + std::to_string(term) +
+                                      (s.journalOnly ? ",\"trading\":false,\"next\":\"nobody trades until an "
+                                                       "engine is promoted: ask one once its durableIndex is "
+                                                       "this node's\"}"
+                                                     : "}"));
 }
 
 }  // namespace OrderMatcher

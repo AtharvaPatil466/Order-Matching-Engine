@@ -14,12 +14,17 @@ name: TLA+ Model Checking
 #                        position ledger: LIBRARY ONLY. OrderEngine never calls
 #                        registerOco, mapParticipant, setRiskTierLimits or
 #                        setPositionLimit, so it never executes this code.
-#   - ReplicatedJournal: the replicated journal of docs/HighAvailability.md:
-#                        a DESIGN, no engine code implements it yet. Six broken
-#                        cfgs (one per finding of the deleted replication's
-#                        audit, one for Raft's own-term commit rule) and three
-#                        witnesses (promotion, a deposed primary writing, a
-#                        resync cutting a suffix) must fail.
+#   - ReplicatedJournal: the replicated journal of docs/HighAvailability.md
+#                        (runs with --peers). Six broken cfgs (one per finding
+#                        of the deleted replication's audit, one for Raft's
+#                        own-term commit rule) and three witnesses (promotion,
+#                        a deposed primary writing, a resync cutting a suffix)
+#                        must fail.
+#   - ReplicatedJournalVote: the same with the vote in the engine's steps. Four
+#                        broken votes and one witness must fail.
+#     Real nodes' traces are held to it by spec/replication_trace.py, in the
+#     chaos runs (scripts/chaos_ha.sh); here its self-test runs: a hand-written
+#     run passes and each falsified copy is refused.
 #
 # MatchingEngine.tla is checked at MatchingEngine.cfg (about a minute) and at
 # MatchingEngineDeep.cfg (one price, four orders: a fill reaches a level
@@ -95,20 +100,29 @@ jobs:
         working-directory: spec
         run: ./check.sh MatchingEngine MatchingEngineDeep.cfg
 
-      - name: Check ReplicatedJournal (HA design, no engine code; two bounds, seconds each)
+      - name: Check ReplicatedJournal (two bounds, seconds each) and the vote (two, a minute or two)
         working-directory: spec
         run: |
           set -e
           ./check.sh ReplicatedJournal
           ./check.sh ReplicatedJournal ReplicatedJournalTerms.cfg
+          ./check.sh ReplicatedJournalVote
+          ./check.sh ReplicatedJournalVote ReplicatedJournalVoteTerms.cfg
+          ./check.sh ReplicatedJournalVote ReplicatedJournalVoteHandover.cfg
+          ./check.sh ReplicatedJournalVote ReplicatedJournalVoteHandover2.cfg
 
-      - name: Non-vacuity checks (ReplicatedJournal; each audit finding and each witness must fail)
+      - name: Replication trace validation refuses what the spec does not allow
+        working-directory: spec
+        run: python3 replication_trace.py --self-test
+
+      - name: Non-vacuity checks (the replicated journal; each broken variant and each witness must fail)
         working-directory: spec
         run: |
           fail=0
           while read -r cfg expect; do
             set +e
-            ./check.sh ReplicatedJournal "$cfg" > "$cfg.log" 2>&1
+            case "$cfg" in ReplicatedJournalVote*) module=ReplicatedJournalVote ;; *) module=ReplicatedJournal ;; esac
+            ./check.sh "$module" "$cfg" > "$cfg.log" 2>&1
             status=$?
             set -e
             if [ "$status" -eq 0 ]; then
@@ -131,6 +145,13 @@ jobs:
           ReplicatedJournalWitnessFailover.cfg Invariant NoAckAfterFailover is violated
           ReplicatedJournalWitnessDeposed.cfg Invariant NoLateWrite is violated
           ReplicatedJournalWitnessResync.cfg Invariant NoDivergentSuffixCut is violated
+          ReplicatedJournalVoteBrokenTwice.cfg Invariant OnePrimaryPerTerm is violated
+          ReplicatedJournalVoteBrokenForgotten.cfg Invariant OnePrimaryPerTerm is violated
+          ReplicatedJournalVoteBrokenAnyLog.cfg Invariant AckedSurvives is violated
+          ReplicatedJournalVoteBrokenLate.cfg Invariant AckedSurvives is violated
+          ReplicatedJournalVoteWitness.cfg Invariant NoAckAfterFailover is violated
+          ReplicatedJournalVoteBrokenWitnessTrades.cfg Invariant WitnessNeverTrades is violated
+          ReplicatedJournalVoteHandoverReached.cfg Invariant NoHandover is violated
           EOF
           exit "$fail"
 

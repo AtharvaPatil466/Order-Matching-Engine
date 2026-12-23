@@ -33,85 +33,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-struct Files {
-    std::string journal, store;
-    explicit Files(const std::string& name)
-        : journal(uniqueTempPath("standby_" + name + ".wal")), store(journal + ".reports") {
-        clear();
-    }
-    ~Files() { clear(); }
-    void clear() const {
-        for (const char* end : {"", ".term", ".standby", ".reports", ".tmp", ".torn"})
-            fs::remove(journal + end);
-    }
-};
-
-// Runs the venue over `f`, and returns the state it ends in.
-std::string livePrimary(const Files& f, uint32_t seed, int requests, bool cleanStop) {
-    MatchingEngine engine;
-    configureNode(engine);
-    auto store = std::make_unique<ReportStore>();
-    std::string err;
-    CHECK(store->open(f.store, err), err.c_str());
-    ReportRebuild rebuild(*store);
-    engine.setReplayListener(&rebuild);
-    CHECK(boot(engine, f.journal, false) == 0, "the primary boots");
-    engine.setReplayListener(nullptr);
-    CHECK(rebuild.finish(err), err.c_str());
-    TcpGateway gateway(engine);
-    gateway.enableExecutionReports();
-    CHECK(gateway.adoptReportStore(std::move(store), err), err.c_str());
-    engine.startAsync(3);
-    engine.startExpiryTimer(3);
-    CHECK(gateway.start(0), "gateway start");
-    std::vector<std::thread> flow;
-    for (SymbolId s = 0; s < kSymbols; ++s)
-        flow.emplace_back(trade, std::ref(engine), s, seed * 17 + s, requests);
-    std::vector<SymbolId> all;
-    for (SymbolId s = 0; s < kSymbols; ++s) all.push_back(s);
-    for (int round = 0; round < 3; ++round) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        engine.setTradingStateBatch(all, TradingState::AuctionOpen);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        engine.setTradingStateBatch(all, TradingState::Continuous);
-        engine.killSwitch(1 + static_cast<ParticipantId>(round) % kParticipants);
-        engine.getKillSwitch().throttle(4, 0.5);
-        engine.getKillSwitch().haltSymbol(2);
-        engine.setKillSwitch(true);
-        engine.setKillSwitch(false);
-        engine.getKillSwitch().reset();
-    }
-    for (auto& t : flow) t.join();
-    engine.getKillSwitch().throttle(5, 0.25);
-    engine.getKillSwitch().haltSymbol(1);
-    engine.stopExpiryTimer();
-    engine.waitForDrain();
-    gateway.stop();
-    const std::string state = stateOf(engine);
-    if (cleanStop) (void)engine.gracefulShutdown();
-    engine.stopAsync();
-    CHECK(gateway.reportsDropped() == 0, "a report was dropped: its number is gone");
-    return state;
-}
-
-// The primary cut at `through`: its journal ends there, and it boots.
-struct CutPrimary {
-    Files f;
-    MatchingEngine engine;
-    ReportStore store;
-    CutPrimary(const std::string& journal, uint64_t through) : f("cut") {
-        fs::copy_file(journal, f.journal);
-        fs::resize_file(f.journal, sizeof(JournalFileHeader) + through * sizeof(JournalEntry));
-        configureNode(engine);
-        std::string err;
-        CHECK(store.open(f.store, err), err.c_str());
-        ReportRebuild rebuild(store);
-        engine.setReplayListener(&rebuild);
-        CHECK(boot(engine, f.journal, false) == 0, "the cut primary boots");
-        engine.setReplayListener(nullptr);
-        CHECK(rebuild.finish(err), err.c_str());
-    }
-};
+using Files = NodeFiles;
 
 // The standby's log is the primary's, record for record, as far as both hold.
 void samePrefix(const std::vector<JournalEntry>& primary, const std::string& standby) {
@@ -124,13 +46,6 @@ void samePrefix(const std::vector<JournalEntry>& primary, const std::string& sta
                   Journal::recordDigest(p) == Journal::recordDigest(e),
               "a record differs");
     }
-}
-
-std::string stateNow(StandbyNode& n) {
-    n.engine.finishReplay();   // positions are worked out here
-    std::string s = stateOf(n.engine);
-    n.engine.beginReplay();
-    return s;
 }
 
 void follows(const char* name, uint32_t seed, bool restarts, size_t checkpointAt) {

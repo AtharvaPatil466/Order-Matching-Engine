@@ -239,6 +239,65 @@ int main() {
             "promoted without an audit line");
     unaudited.stop();
 
+    // In a quorum the vote fences the old primary: no phrase, and it may be alive.
+    FakeNode voter;
+    ReplicationStatus follows = deadPrimary();
+    follows.connected = true;
+    follows.durableIndex = 117;
+    follows.committedIndex = 115;
+    follows.peers = {{"node-b", true, 116}, {"node-c", false, 0}};
+    voter.set(follows);
+    ReplicationControl q = voter.control();
+    q.quorum = true;
+    AdminServer member(engine, 0);
+    member.setAdminToken(kToken);
+    member.setReplication(q);
+    require(member.start(), "admin start");
+    const std::string membership = get(member.port(), "/replication");
+    require(has(membership, "\"role\":\"replica\"") && has(membership, "\"durableIndex\":117") &&
+                has(membership, "\"committedIndex\":115") &&
+                has(membership, "{\"nodeId\":\"node-b\",\"connected\":true,\"ackedIndex\":116}"), "/replication in a quorum: " + membership);
+    require(has(post(member.port(), "", "wrong-token-here"), "HTTP/1.1 401") && voter.promotions == 0,
+            "a quorum node was promoted without the token");
+    voter.failWith = "no quorum granted term 2";
+    require(has(post(member.port(), ""), "no quorum granted term 2") && voter.promotions == 1,
+            "a lost vote is not told");
+    voter.failWith.clear();
+    require(has(ask(member.port(), "POST /promote HTTP/1.1\r\n" + bearer(kToken) + "\r\n"),
+                "\"promoted\":true") && voter.promotions == 2, "a vote won, asked for without a body");
+    require(has(post(member.port(), ""), "HTTP/1.1 409") && voter.promotions == 2, "the primary, again");
+    // Until its disk has the newer term it is still here, and primary of nothing.
+    follows.role = ReplicationStatus::Role::Primary;
+    follows.higherTermSeen = true;
+    voter.set(follows);
+    require(has(get(member.port(), "/replication"), "\"role\":\"deposed\""), "a deposed primary's role");
+    member.stop();
+
+    FakeNode third;
+    ReplicationStatus keeps = deadPrimary();
+    keeps.journalOnly = true;
+    third.set(keeps);
+    q = third.control();
+    q.quorum = true;
+    AdminServer witness(engine, 0);
+    witness.setAdminToken(kToken);
+    witness.setReplication(q);
+    require(witness.start(), "admin start");
+    require(has(get(witness.port(), "/replication"), "\"role\":\"witness\""), "/replication on a witness");
+    // It leads to hand its records on, and nothing may take it for a primary that trades.
+    const std::string leads = post(witness.port(), "");
+    require(has(leads, "HTTP/1.1 200") && has(leads, "\"trading\":false") && third.promotions == 1,
+            "a witness asked to lead: " + leads);
+    keeps.role = ReplicationStatus::Role::Primary;
+    third.set(keeps);
+    witness.setReady(true);
+    require(has(get(witness.port(), "/replication"), "\"role\":\"leading-witness\""), "/replication on a leading witness");
+    const std::string ready = get(witness.port(), "/readyz");
+    require(has(ready, "HTTP/1.1 503") && has(ready, "witness_leads_nobody_trades"), "/readyz on a leading witness: " + ready);
+    require(has(get(witness.port(), "/metrics"), "\"replicationRole\":3"), "the gauge of a leading witness");
+    require(has(post(witness.port(), ""), "promote an engine now") && third.promotions == 1, "a leading witness, again");
+    witness.stop();
+
     // A node that replicates nothing.
     AdminServer single(engine, 0);
     single.setAdminToken(kToken);

@@ -72,20 +72,6 @@ bool parseArgs(int argc, char** argv, Config& c) {
            c.participants < 900 && c.loadSec >= 1 && c.behindSec >= 0;
 }
 
-// A copy of `journal`'s log records: a live file must not be opened by a tool.
-std::vector<JournalEntry> logRecords(const std::string& journal, const std::string& scratch) {
-    const std::string copy = scratch + "/records.wal";
-    std::filesystem::copy_file(journal, copy, std::filesystem::copy_options::overwrite_existing);
-    std::vector<JournalEntry> out;
-    {
-        Journal j(copy);
-        for (const JournalEntry& e : j.readAll(true, false))
-            if (e.logIndex != 0) out.push_back(e);
-    }
-    std::filesystem::remove(copy);
-    return out;
-}
-
 // The same record in two journals: all but its place in the file and the CRC over that.
 bool sameRecord(JournalEntry a, JournalEntry b) {
     a.sequenceNumber = b.sequenceNumber = 0;

@@ -236,7 +236,9 @@ grep -F "Order Gateway listening on 127.0.0.1:9001" /var/lib/orderengine/engine.
 | `--node-id S` | `OB_NODE_ID` | — | This node's name in the pair; required with replication. Also `node_id` |
 | `--replicate-listen IPV4:PORT` | `OB_REPLICATE_LISTEN` | off | Ship the journal to a standby that connects here (§10); port 0 picks a free one. Also `replicate_listen` |
 | `--standby-of IPV4:PORT` | `OB_STANDBY_OF` | off | Run as the standby of the primary shipping there: no order port until `POST /promote` (§10). Also `standby_of` |
-| `--replicate-allow-plaintext` | `OB_REPLICATE_ALLOW_PLAINTEXT=1` | off | Let either of the two addresses leave loopback: every order crosses the network unencrypted and unauthenticated, on purpose |
+| `--peers ID=IPV4:PORT,...` | `OB_PEERS` | off | Run as a node of a quorum with these others (§10): an order is acknowledged once two of three disks have it. Needs `--replicate-listen` and, but on a witness, `--report-store`; excludes `--standby-of`. Also `peers` |
+| `--journal-only` | `OB_JOURNAL_ONLY=1` | off | With `--peers`: a witness, which votes and keeps the journal, has no books and never trades; promoted, it only hands its records to an engine (§10) |
+| `--replicate-allow-plaintext` | `OB_REPLICATE_ALLOW_PLAINTEXT=1` | off | Let any of these addresses leave loopback: every order crosses the network unencrypted and unauthenticated, on purpose |
 | `--role ROLE` | `OB_NODE_ROLE` | — | Removed; any value refuses to boot (§10) |
 | `--help` | — | — | Print the flags and exit |
 
@@ -297,8 +299,8 @@ Other environment variables `OrderEngine` reads: `OB_CHAOS_INJECT` and
 10. `[Engine] Ready for traffic.` `/readyz` answers 200 from here on.
 
 With `--replicate-listen` the replication port opens just before step 8, once
-the journal has its term. With `--standby-of` steps 7 and 9 wait for a promotion
-(§10): `/readyz` answers 503 `{"status":"standby"}` until then.
+the journal has its term. With `--standby-of` or `--peers` steps 7 and 9 wait for
+a promotion (§10): `/readyz` answers 503 `{"status":"standby"}` until then.
 
 Because the admin port opens only at step 8, and the order port at step 9,
 a probe during replay gets
@@ -312,7 +314,7 @@ for your replay time.
 | Endpoint | Auth | Returns |
 |---|---|---|
 | `GET /health` | none | `{"status":"ok"}` |
-| `GET /readyz` | none | 200 `{"status":"ready"}`, or 503 before the engine is ready and on a standby (`{"status":"standby"}`) |
+| `GET /readyz` | none | 200 `{"status":"ready"}`, or 503 before the engine is ready, on a standby or replica (`{"status":"standby"}`), and in a quorum on a primary that has none (`no_quorum`) or was replaced (`deposed`) and on a witness that leads (`witness_leads_nobody_trades`) (§10) |
 | `GET /metrics` | token | JSON: `submitted`, `processed`, `rateLimited`, `backpressureRejected`, `queueDropped`, `pendingOrders`, the order port's `gatewayReportsDropped`, `gatewayReportsWithheld`, `gatewayReportsUndelivered`, `gatewaySnapshotsQueued`, `gatewayBooksAwaitingResync`, the report streams' counters (§8, "Report streams"), with `--itch-dest` the ITCH feed's counters (§8), and `e2eLatency` percentiles in ns |
 | `GET /prometheus` | token | Text exposition of the metrics registry, then every counter `/metrics` lists by name (the order port's and the ITCH feed's), untyped, under the same name |
 | `GET /book?symbolId=N` | token | 10 levels per side and the last trade; 503 `journal_halted` while the journal is halted (§7) |
@@ -322,7 +324,7 @@ for your replay time.
 | `GET /journal/head` | token | Whether a journal is on and its sequence number |
 | `GET /version` | token | Git SHA and build time |
 | `GET /replication` | token | This node's role, term, configuration hash, peer, last shipped and acknowledged record, lag and last refusal (§10); `{"role":"none"}` on a node that does not replicate |
-| `POST /promote` | token | Makes a standby the primary (§10). Every other endpoint is `GET` only |
+| `POST /promote` | token | Makes a standby or a replica the primary (§10). Every other endpoint is `GET` only |
 | `GET /chaos/order?...` | token + `X-Chaos-Token` | Submits an order. `{"enabled":false}` unless `OB_CHAOS_INJECT=1` and `OB_CHAOS_TOKEN` are set |
 
 Any other path returns the endpoint list. The token goes in an
@@ -1235,6 +1237,8 @@ record; so does a store written by a build with another report layout.
 | Every request answered "report store failed; restart required", `gatewayReportStoreFailed` 1 | `report_store_failed` in the log, the `--report-store` disk | Free space and restart; the boot makes the reports withheld meanwhile again from the journal (§8, "Report streams") |
 | A client's resume answered "beyond the end of participant N's stream" | Whether the store was rotated or replaced | Streams restart at 1 after a rotation: the client resumes from 0 (§8) |
 | The primary's host is gone and there is a standby | — | §10, "Failover": make sure the old primary is dead first |
+| `/readyz` 503 `no_quorum` | Two of three nodes are gone or cut off | §10, "A lost quorum": bring one back |
+| Exit code 75 | An old primary heard of a newer one | Start it again (§10) |
 | `replicationConnected` 0, or `replicationLastAckAgeSeconds` climbing | `lastRefusal` on `GET /replication`, both ends' logs, the replication sidecars | §10, "Watching the lag" |
 | `[Replication] DEPOSED:` on stderr, `replicationHigherTermSeen` 1 | Which node was promoted | Stop this process at once: what it acknowledges is lost (§10) |
 
@@ -1246,9 +1250,16 @@ Trading behaviour (STP, the circuit breaker, auctions, order types) is in
 ## 10. Replication
 
 A node runs alone unless it is told otherwise, and then recovers by restarting
-on its journal (§7). With a warm standby, a second node holds the same journal
-and the same books and can take over when an operator says so. Read these three
-limits first ([HighAvailability.md](HighAvailability.md) §5.1, §11):
+on its journal (§7). There are two ways to have more:
+
+- **Three nodes, a quorum** (`--peers`): an acknowledged order is on two disks,
+  and a promotion is safe whatever the old primary is doing. See "Three nodes: a
+  quorum" below.
+- **A pair** (`--standby-of`), which the rest of this section is about: a warm
+  standby holds the same journal and the same books and can take over when an
+  operator says so.
+
+Three limits of the pair ([HighAvailability.md](HighAvailability.md) §5.1, §11):
 
 - **It is asynchronous.** The primary acknowledges an order once its own disk
   has it. An order acknowledged and not yet shipped when the primary dies is
@@ -1464,7 +1475,172 @@ restart policy), the `POST` above to `https://localhost:8543/promote`, and then
 `OB_STANDBY_OF=` (empty) in `.env`.
 `scripts/compose_standby_smoke.sh` does this with throwaway certificates; CI runs it.
 
-### Rehearsing it
+### Three nodes: a quorum
+
+With `--peers` an order is acknowledged once it is on the disks of two nodes of
+three. Losing any one disk then loses no acknowledged order, and a primary that
+is only cut off or stuck cannot go on acknowledging: a promotion wins a vote, and
+the vote takes the old primary's quorum away. Answers, execution reports, drop
+copies and market data all wait for the second disk. A person still promotes.
+
+Every node lists the **other** two, and where it reaches them:
+
+<!-- runbook-smoke: skip — three nodes; scripts/quorum_rehearsal.py and scripts/chaos_ha.sh start them with these flags -->
+```bash
+# node-a; the others differ in --node-id and --peers. $REST: §3's flags.
+OrderEngine $REST --journal /var/lib/orderengine/journal.wal \
+    --report-store /var/lib/orderengine/reports.store \
+    --cluster-id venue-1 --node-id node-a --replicate-listen 127.0.0.1:9100 \
+    --peers node-b=127.0.0.1:9101,node-c=127.0.0.1:9102
+# node-c, if it is a witness: --journal-only in place of --report-store
+```
+
+- **Every start is a replica's**, the last primary's too and a new cluster's
+  first. Nothing trades until one node is promoted. `<journal>.standby` marks the
+  journal for good: a node of a quorum does not start without `--peers`.
+- **The third node is an engine or a witness.** A witness (`--journal-only`)
+  keeps the journal and votes. It has no books and no order port and never trades,
+  but takes the same configuration, for the hash. With one, a failover can take
+  two promotions ("The witness has the longest journal" below). Its journal is never
+  checkpointed and grows until you replace the node.
+- **`--peers` needs `--report-store`** (but on a witness), an even number of
+  peers, and excludes `--standby-of`.
+- **Start it again on exit code 75.** That is an old primary that heard of a
+  newer one: it ends at once and comes back as a replica. Under systemd,
+  `Restart=on-failure` does it.
+- **Links.** The addresses must be loopback, with
+  `deploy/tls/stunnel-replication-quorum.conf` on each host: one sidecar that
+  takes the two peers in on 9444 and dials each by name. Make a third
+  certificate, for `node-c`, as in "TLS between the nodes".
+
+`GET /replication` says `"role"` (`primary`, `replica`, `witness`, `leading-witness` while
+nobody trades, or `deposed` in the moment before exit 75), `term`, `durableIndex` (on this disk),
+`committedIndex` (on a quorum's), and each peer with `connected` and, on the
+primary, `ackedIndex`. The gauges below are there too. `replicationConnected` is 1
+with either peer, so alert on `peers` when one is missing: the next loss stops
+the venue.
+
+#### Promotion
+
+`POST /promote` with the token and no body. The old primary may be dead, alive,
+stuck or cut off; you need not know which.
+
+<!-- runbook-smoke: skip — three nodes; scripts/quorum_rehearsal.py sends this -->
+```bash
+curl -s -X POST -H "Authorization: Bearer $OB_ADMIN_TOKEN" http://127.0.0.1:8080/promote
+```
+
+| Answer | Do |
+|---|---|
+| 200 | It is the primary of the term it names, and its order port is open |
+| 500 `elected in term T, but no quorum has record N yet ... ask again` | It won and waits for a second disk. Ask again |
+| 500 `not elected in term T; ...` with `its journal ends at ...: what it lacks may be committed` | Another node has more. Promote that one. If that is the witness, see "The witness has the longest journal" |
+| 500 `not elected in term T; ...` with `said nothing`, or no node named | It did not hear from a second node: "A lost quorum" |
+| 409 | It is the primary already, or a witness that leads already |
+
+**A promotion that fails still deposes a running primary**, which hears of the
+newer term and exits 75. So promote to replace a primary, never to try it out. To
+move it on purpose, stop the primary with `SIGTERM`, then promote another engine,
+then start the first again. Asking a replica under load instead mostly fails: it
+is always a few records behind the one it wants to replace.
+
+#### A lost quorum
+
+With two of three nodes gone or cut off, `/readyz` on the primary answers 503
+`{"status":"no_quorum"}`, `gatewayCommitStalledMs` rises, and orders are taken and
+not answered (256 for each session, then the port stops reading it). Nothing is
+lost and nothing is told. **Bring one node back.** The waiting orders are then
+acknowledged and nobody has to be promoted.
+
+Do not take `--peers` away to go on alone, and do not start a node on an empty
+disk to make up the number: either one can lose acknowledged orders. If two disks
+are gone for good, what the third has is all there is; it may lack the last
+orders the other two acknowledged. Going on from it is a new cluster: copy its
+files, start all three on the copies under another `--cluster-id`, and tell the
+participants.
+
+#### The witness has the longest journal
+
+An order is acknowledged once the primary and the **faster** of the other two have
+it, and that is often the witness. If the primary is then lost, the other engine
+lacks that order and is refused: `node-c: its journal ends at ...: what it lacks
+may be committed`, where node-c is the witness. Two promotions then take the place
+of one. The old primary is not needed, nor its disk.
+
+1. **Promote the witness**, and only after that refusal: beside a primary that
+   trades, it would take over and stop the venue. `POST /promote` on its admin port answers
+   `{"promoted":true,"term":T,"trading":false,...}`. It now leads only to hand its
+   records on. **Nobody trades yet**: it has no order port, `/replication` says
+   `"role":"leading-witness"` and its `/readyz` stays 503
+   `{"status":"witness_leads_nobody_trades"}`.
+2. **Wait** until the engine's `durableIndex` is the witness's, on `/replication` of
+   both. That takes as long as sending what it lacks.
+3. **Promote the engine**, as in "Promotion". The witness votes for it and is a
+   replica again, without a restart. The venue trades once this answers 200.
+
+Asked too early, the engine is refused again and the witness gives way all the
+same: start over at step 1. Do not leave it at step 1: a witness that leads is a
+venue that is down.
+
+If the old primary is back before you began, promoting it is one step, and as
+good. Three engines do not have this case: the one with the longest journal can
+itself be promoted.
+
+#### Replacing a node by hand
+
+For a lost disk, a new host, or `lastRefusal` saying `a copy of the primary's
+journal is needed`:
+
+1. **Make sure the old process is stopped and stays so.** Two processes with one
+   node id could vote twice.
+2. **Copy from the running primary while its `/readyz` is 200**, in this order:
+   the journal, `<journal>.term` and, for an engine, the report store; then
+   `sync`. The new node keeps the old node id, certificate name and address.
+   **If the old disk is whole** (the `lastRefusal` case), leave the node's own
+   `<journal>.term` in place: it says whom the node voted for, and the primary's
+   does not.
+3. Start it with the flags the old one had. `connected` turns true and
+   `durableIndex` catches up.
+
+**Never start a replaced node on an empty disk.** It has forgotten what it
+acknowledged and whom it voted for, so its vote can elect a node that lacks
+acknowledged orders. An empty disk is for all three nodes of a new cluster only.
+
+#### From a phase 1 pair to a quorum
+
+This takes the venue down once, for as long as a restart and a promotion take.
+
+1. Wait for `"lagRecords":0`, stop the primary with `SIGTERM`, then the standby.
+2. Copy the primary's journal, then `.term`, to both other hosts, and its report
+   store to the other engine. Move the standby's own files away first.
+3. Install the sidecar file above on all three. Replace `--standby-of` with
+   `--peers` on both engines, and start all three.
+4. Promote the old primary. Clients log in and resume as after any restart.
+
+The way back: stop all three, and on the last primary remove `<journal>.standby`
+before a start without `--peers`. Do it on one node only.
+
+#### Rehearsing the quorum
+
+`scripts/quorum_rehearsal.py` does the move, a planned promotion, a lost quorum, a
+replaced witness and a hung primary on one machine in about ten seconds.
+`scripts/chaos_ha.sh` puts three nodes under load for five minutes and kills,
+stops, cuts off and slows them, and stalls their disks, in an order given by
+`SEED`; then it checks all that any client was told against every node's files, and
+every node's own trace against the protocol's specification. CI runs both on
+every push, and an hour of new seeds each night. `scripts/chaos_ha.sh regress`
+reruns the seeds that found a bug. The second line of each summary, `WITNESS
+AHEAD`, says how many failovers needed the two promotions of "The witness has the
+longest journal". A failover that promotes nobody fails the run.
+
+<!-- runbook-smoke: skip — minutes of load, and needs ChaosHarness, which the smoke does not build -->
+```bash
+scripts/quorum_rehearsal.py build/OrderEngine
+scripts/chaos_ha.sh                              # the checker's self-test, a pair that must fail, five minutes
+SEED=7 scripts/chaos_ha.sh run --engines 3       # another order of faults, no witness
+```
+
+### Rehearsing the pair
 
 `scripts/standby_failover.sh` does all of this on one machine with real binaries
 under load: a standby made from a copy of a running primary, `kill -9`, promotion,

@@ -39,10 +39,24 @@ bool roundTrip(const Frame& f, T& out, Encode encodeAgain) {
     return true;
 }
 
+// A Batch's records or an Append's.
+template <typename Records>
+void continues(const Records& b) {
+    LogPosition at = b.previous;
+    std::string err;
+    if (Journal::continuesLog(at, b.term, b.records, err))
+        require(at.index == b.previous.index + b.records.size(), "a gap was taken");
+    else
+        require(!err.empty() && at.index == b.previous.index, "refused without a reason");
+}
+
 void check(const Frame& f) {
     require(f.payload.size() <= maxPayload(static_cast<uint16_t>(f.type)), "an oversized frame");
-    switch (f.type) {
+    switch (f.type) {   // no default: a new type is a compile error under -Wswitch
     case FrameType::Hello:
+    case FrameType::Join:
+    case FrameType::VoteRequest:
+    case FrameType::VoteGrant:
     case FrameType::Welcome: {
         Hello h;
         roundTrip(f, h, [&](const Hello& x) { return encode(f.type, x); });
@@ -61,12 +75,17 @@ void check(const Frame& f) {
     case FrameType::Batch: {
         Batch b;
         if (!roundTrip(f, b, [](const Batch& x) { return encode(x); })) break;
-        LogPosition at = b.previous;
-        std::string err;
-        if (Journal::continuesLog(at, b.term, b.records, err))
-            require(at.index == b.previous.index + b.records.size(), "a gap was taken");
-        else
-            require(!err.empty() && at.index == b.previous.index, "refused without a reason");
+        continues(b);
+        break;
+    }
+    case FrameType::Append: {
+        Append a;
+        if (roundTrip(f, a, [](const Append& x) { return encode(x); })) continues(a);
+        break;
+    }
+    case FrameType::AppendReply: {
+        AppendReply r;
+        roundTrip(f, r, [](const AppendReply& x) { return encode(x); });
         break;
     }
     }
@@ -101,7 +120,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         }
         return 0;
     }
-    auto frame = newFrame(static_cast<FrameType>(data[0] % 7), size - 1);
+    auto frame = newFrame(static_cast<FrameType>(data[0] % 12), size - 1);
     std::copy(data + 1, data + size, frame.begin() + static_cast<std::ptrdiff_t>(kFrameHeaderBytes));
     sealFrame(frame);
     in.feed(frame.data(), frame.size());

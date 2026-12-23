@@ -30,7 +30,27 @@
 // or, once the mark is gone, as a primary of the new term. With --standby-of it
 // is always a standby, a promoted one too: whoever promotes a node takes the
 // flag away before it is started again.
+//
+// ── As a replica of a quorum (docs/HighAvailability.md 5; phase 2) ──────────
+// The same node on an engine held to a commit point (MatchingEngine::
+// setCommitPoint, before bootJournal). What changes:
+//   Durable is not applied. append() only writes and syncs, so the journal may
+//   hold records that are cut again (truncateTo, never into what is applied);
+//   commit() brings the books, the reports and the store's mark to the commit
+//   index, reading the records back
+//   from the journal file, which is therefore the only buffer. A boot applies
+//   the checkpoint alone and waits for the commit index: nothing on this disk
+//   says which records after it are committed.
+//   Its checkpoints cover what is applied and keep every record after it.
+//   Promotion: the vote first (Owner::vote), which on failure leaves it
+//   following and, won, ends in beginTerm(); then the new term's first record
+//   must be committed, and every record before it with it. Only then is the
+//   rest of the journal applied, its reports stored, and the feeds and the
+//   order port opened, so nobody hears of a record that could still be cut.
+//   The link is not stopped: it ships now. The term file is QuorumNode's.
+//   The standby mark is never removed: such a node always starts as a replica.
 
+#include "JournalTail.h"
 #include "ReplicationLink.h"
 #include "ReportRebuild.h"
 #include "TermStore.h"
@@ -41,6 +61,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace OrderMatcher {
 
@@ -54,6 +75,10 @@ public:
         // Everything a primary runs and a standby does not. False, `err` saying
         // why, when a part did not open; it is then called again.
         std::function<bool(std::string& err)> open;
+        // A quorum's, and required there: requestPromotion. True once this node
+        // is primary of `newTerm`, beginTerm() done and no other call of the
+        // sink to come. False leaves it a replica, following.
+        std::function<bool(uint64_t& newTerm, std::string& err)> vote{};
     };
 
     // After bootJournal(..., follow = true). `reports` follows the journal into
@@ -70,6 +95,12 @@ public:
     bool append(std::span<const JournalEntry> entries, std::string& err) override;
     uint64_t term() override { return term_.load(std::memory_order_acquire); }
     uint32_t lastDigest() override;
+
+    // A quorum's.
+    bool truncateTo(uint64_t index, std::string& err) override;
+    bool commit(uint64_t index, std::string& err) override;
+    bool beginTerm(uint64_t term, std::string& err) override;
+    uint64_t applied() const { return applied_.load(std::memory_order_acquire); }
 
     // Makes this node the primary of a new term. True once its order port is
     // open (again true, with the same term, if it already was). False with why
@@ -97,11 +128,19 @@ private:
     enum class Step { Follow, LinkStopped, TermDurable, MarkGone, ReplayDone, Open };
 
     bool stop(const std::string& why, std::string& err);   // sets fault_; false
+    bool following(std::string& err) const;
     bool advance(std::string& err);
+    bool advanceByVote(std::string& err);    // Follow to MarkGone, in a quorum
+    bool apply(const JournalEntry& e, std::string& err);
+    bool applyThrough(uint64_t index, std::string& err);
     void reached(Step step, const char* name);
 
     MatchingEngine& engine_;
     ReportRebuild* reports_;
+    CommitPoint* const commitPoint_;     // null: phase 1's pair
+    JournalTail tail_;                   // a quorum's: records to apply
+    std::vector<JournalEntry> read_;
+    uint64_t appliedTerm_{0};            // of the record at applied_
     Owner owner_;
     TermStore terms_;                    // promote() alone, after start()
     std::atomic<uint64_t> term_{0};

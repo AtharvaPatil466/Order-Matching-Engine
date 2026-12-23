@@ -1146,9 +1146,10 @@ void MatchingEngine::syncDurableIndex() {
     std::lock_guard<std::mutex> lock(journalMutex_);
     if (!journal_) return;
     journal_->flush();
+    // The journal's own word: a record written whose sync has not happened (the
+    // journal.commit.fsync_fail fault) is not pending, and not durable either.
     if (!journal_->halted())
-        durableIndex_.store(journal_->lastIndex() - journal_->pendingEntries(),
-                            std::memory_order_release);
+        durableIndex_.store(journal_->durableIndex(), std::memory_order_release);
 }
 
 void MatchingEngine::processRequest(size_t threadIndex, const OrderRequest& req) {
@@ -3091,10 +3092,15 @@ size_t MatchingEngine::replayJournal(bool finish) {
         std::lock_guard<std::mutex> lock(journalMutex_);
         entries = journal_->readAll(true, true);
     }
+    uint64_t last = journal_->lastIndex();
+    if (!finish && commitPoint_) {
+        // Any of these may yet be cut, and a book cannot give one back.
+        const size_t after = std::erase_if(entries, [](const JournalEntry& e) { return e.logIndex != 0; });
+        last -= after;
+    }
     replayScansAllBooks_ = journal_->contentEpoch() == JOURNAL_EPOCH_LEGACY;
     // Counted back from the end: a checkpoint's own records, at the front, may
     // have no index, and cause no report.
-    const uint64_t last = journal_->lastIndex();
     replayBase_ = static_cast<int64_t>(last) - static_cast<int64_t>(entries.size());
     if (replayListener_) {
         // A checkpoint's own records have no index. A v3 file keeps none, so
@@ -3262,6 +3268,8 @@ bool MatchingEngine::applyRecord(uint64_t index, const JournalEntry& entry) {
             book->replayOutcome(journaledOutcome(entry));
         break;
     }
+    case JournalEntry::Type::TermStart:
+        break;   // a new primary's first record: it changes no book
     case JournalEntry::Type::Snapshot: {
         auto* book = getOrderBook(entry.symbolId);
         if (!book) {
@@ -3324,6 +3332,37 @@ bool MatchingEngine::appendReplicated(std::span<const JournalEntry> entries, std
     if (!journal_->halted())
         durableIndex_.store(journal_->durableIndex(), std::memory_order_release);
     return taken;
+}
+
+bool MatchingEngine::truncateReplicated(uint64_t index, std::string& err) {
+    std::lock_guard<std::mutex> lock(journalMutex_);
+    if (async_ || !journal_) {
+        err = "this engine cuts no records";
+        return false;
+    }
+    const bool cut = journal_->truncateTo(index, err);
+    durableIndex_.store(journal_->durableIndex(), std::memory_order_release);
+    return cut;
+}
+
+bool MatchingEngine::beginTerm(uint64_t term, std::string& err) {
+    std::lock_guard<std::mutex> lock(journalMutex_);
+    if (async_ || !journal_) {
+        err = "this engine is no replica's";
+        return false;
+    }
+    if (!journal_->setTerm(term)) {
+        err = "the journal holds a record of a term above " + std::to_string(term);
+        return false;
+    }
+    journal_->logTermStart();
+    journal_->flush();
+    if (journal_->halted() || journal_->durableIndex() < journal_->lastIndex()) {
+        err = "the first record of term " + std::to_string(term) + " could not be made durable";
+        return false;
+    }
+    durableIndex_.store(journal_->durableIndex(), std::memory_order_release);
+    return true;
 }
 
 void MatchingEngine::beginReplay(OrderBook& book) {
@@ -3409,6 +3448,17 @@ void MatchingEngine::rebuildPositionsLocked() {
             riskManager_.reserve(o.participantId, o.side, o.remainingQty);
         });
     }
+}
+
+// Polls: a checkpoint's thread, or a stop. The clock decides only when to give up.
+bool MatchingEngine::awaitCommitted(uint64_t index) const {
+    if (!commitPoint_) return true;
+    const auto giveUp = std::chrono::steady_clock::now() + commitWait_;
+    while (commitPoint_->committed() < index) {
+        if (commitPoint_->deposed() || std::chrono::steady_clock::now() >= giveUp) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return !commitPoint_->deposed();
 }
 
 void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
@@ -3498,7 +3548,8 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
 
     for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
         uint64_t appendsBefore = 0;
-        LogPosition covered;   // the journal's last entry at the same moment
+        LogPosition covered;   // the last entry in the books at the same moment
+        uint64_t unapplied = 0;   // and how many the journal holds after it (a follower's)
 
         // Phase 1: a point-in-time copy of every resting order, under each
         // book's own lock and never holding journalMutex_. The lock order is
@@ -3544,7 +3595,8 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
                     return;
                 }
                 appendsBefore = journal_->entriesAppended();
-                covered = journal_->lastPosition();
+                covered = appliedThrough_.value_or(journal_->lastPosition());
+                unapplied = journal_->lastIndex() - covered.index;
                 lease = sequenceLease_.load(std::memory_order_acquire);
                 killed = killSwitchActive_.load(std::memory_order_acquire);
             }
@@ -3585,6 +3637,15 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
                     positions.emplace_back(symbolId, p);
                 });
             }
+        }
+
+        // A record a checkpoint covers can never be cut again (5.5).
+        if (!awaitCommitted(covered.index)) {
+            obSink().log(obEvent("checkpoint_refused_uncommitted", LogSeverity::Warn)
+                             .kv("through", (unsigned long long)covered.index)
+                             .kv("committed", (unsigned long long)commitPoint_->committed())
+                             .kv("deposed", (long long)commitPoint_->deposed()));
+            return;
         }
 
         // A report not yet stored can be made again only from its record.
@@ -3673,7 +3734,7 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
             }
             const uint64_t tail = journal_->entriesAppended() - appendsBefore;
             if (cut || tail == 0) {
-                if (!journal_->commitRewrite(tail)) {
+                if (!journal_->commitRewrite(tail + unapplied)) {
                     // Previously discarded. A failed rename leaves the old
                     // journal in place, which is safe — but it means the
                     // checkpoint silently did not happen, and the journal goes

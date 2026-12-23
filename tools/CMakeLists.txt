@@ -36,7 +36,19 @@ target_link_libraries(SoakHarness PRIVATE OrderMatcher)
 add_executable(FailoverHarness FailoverHarness.cpp)
 target_include_directories(FailoverHarness PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(FailoverHarness PRIVATE OrderMatcher)
+# Three nodes in a quorum under faults (scripts/chaos_ha.sh, docs/Runbook.md §10).
+# SlowDisk is loaded into the engines it runs, never linked into one.
+add_library(SlowDisk SHARED chaos/SlowDisk.cpp)
+target_link_libraries(SlowDisk PRIVATE ${CMAKE_DL_LIBS})
+add_executable(ChaosHarness ChaosHarness.cpp)
+target_include_directories(ChaosHarness PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(ChaosHarness PRIVATE OrderMatcher)
+add_dependencies(ChaosHarness SlowDisk)
 if(BUILD_TESTS)
+    # The checker's rules on histories with one thing wrong in each, and the
+    # fault proxy on real sockets: seconds, so every lane runs it. Ports 30460-30461.
+    add_test(NAME ChaosHarnessSelfTest COMMAND ChaosHarness --self-test)
+    set_tests_properties(ChaosHarnessSelfTest PROPERTIES TIMEOUT 120 LABELS "project;tools")
     # The short soak (scripts/soak_test.sh short): six minutes, two kill -9
     # restarts, through a session's close. Label `soak` only, so `-L project`
     # (CI and the default suite) never runs it: `ctest -L soak`. Ports 30220-30223.

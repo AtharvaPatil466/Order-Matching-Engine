@@ -290,6 +290,20 @@ public:
     }
 };
 
+// A copy of `journal`'s log records: a live file must not be opened by a tool.
+inline std::vector<JournalEntry> logRecords(const std::string& journal, const std::string& scratch) {
+    const std::string copy = scratch + "/records.wal";
+    std::filesystem::copy_file(journal, copy, std::filesystem::copy_options::overwrite_existing);
+    std::vector<JournalEntry> out;
+    {
+        Journal j(copy);
+        for (const JournalEntry& e : j.readAll(true, false))
+            if (e.logIndex != 0) out.push_back(e);
+    }
+    std::filesystem::remove(copy);
+    return out;
+}
+
 // ── What survived a kill -9 ─────────────────────────────────────────────────
 struct DurableOrder {
     SymbolId symbol{0};

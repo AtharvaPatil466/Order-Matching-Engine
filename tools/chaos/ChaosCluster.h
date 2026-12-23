@@ -33,7 +33,7 @@ struct ClusterConfig {
 struct View {   // GET /replication
     bool up{false}, primary{false}, replica{false}, connected{false};
     bool leadingWitness{false};   // elected, and nobody trades
-    bool needsCopy{false};        // the primary has checkpointed past what it holds
+    bool needsCopy{false};        // the primary has checkpointed past what it holds; a witness too
     long long term{-1}, last{-1}, committed{-1};
 };
 
@@ -136,7 +136,7 @@ public:
         v.primary = body.find("\"role\":\"primary\"") != std::string::npos;
         v.replica = body.find("\"role\":\"replica\"") != std::string::npos;
         v.leadingWitness = body.find("\"role\":\"leading-witness\"") != std::string::npos;
-        v.needsCopy = v.replica && body.find("a copy of the primary's journal is needed") != std::string::npos;
+        v.needsCopy = !v.primary && body.find("a copy of the primary's journal is needed") != std::string::npos;
         v.connected = body.find("\"connected\":true") != std::string::npos;
         v.term = soak::jsonNum(body, "term");
         v.last = soak::jsonNum(body, "durableIndex");

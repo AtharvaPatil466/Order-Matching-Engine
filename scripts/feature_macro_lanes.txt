@@ -16,3 +16,4 @@ OB_ENFORCE_LATENCY_THRESHOLD lane latency-gate    -DENABLE_FAULT_INJECTION=OFF
 
 OB_GIT_SHA    always build metadata for /version, defined unconditionally
 OB_BUILD_TIME always build metadata for /version, defined unconditionally
+OB_JOURNAL_V3_FIXTURE always path of the v3 journal that JournalFormatV4Test reads, defined unconditionally

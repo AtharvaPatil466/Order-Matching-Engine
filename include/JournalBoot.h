@@ -54,7 +54,8 @@ inline int bootJournal(MatchingEngine& engine, int argc, char** argv,
         std::cerr << "[Engine] FATAL: " << journalPath << " is a standby's (" << standbyMark
                   << " exists).\n"
                   << "        Started as a primary it would write under the old primary's term, and\n"
-                  << "        two nodes could then take orders in one term. Refusing to start. Start\n"
+                  << "        two nodes could then take orders in one term. Refusing to start. A\n"
+                  << "        node of a quorum always starts with --peers. For a pair, start\n"
                   << "        it with --standby-of and promote it (POST /promote), which writes a new\n"
                   << "        term first and removes the mark.\n";
         return 1;
@@ -232,6 +233,12 @@ inline int bootJournal(MatchingEngine& engine, int argc, char** argv,
         }
     }
 
+    if (follow && engine.commitPoint()) {
+        std::cout << "[Engine] Replica of a quorum: the journal's checkpoint is applied; its last\n"
+                     "         record is " << engine.getJournal()->lastIndex()
+                  << ", and what is committed of the rest follows.\n";
+        return 0;
+    }
     if (recoverable > 0 && replayed == 0) {
         std::cerr << "[Engine] FATAL: journal holds " << recoverable
                   << " recoverable entries but replay applied none.\n"

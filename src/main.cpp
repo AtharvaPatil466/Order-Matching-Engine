@@ -187,8 +187,14 @@ int main(int argc, char* argv[]) {
         {"--standby-of", "IPV4:PORT",
          "run as the standby of the primary shipping there: no order port until POST /promote "
          "[OB_STANDBY_OF]"},
+        {"--peers", "ID=IPV4:PORT,...",
+         "the other voting nodes of a quorum and where to dial each; this node listens on "
+         "--replicate-listen and starts as a replica until POST /promote [OB_PEERS]"},
+        {"--journal-only", nullptr,
+         "with --peers: a witness, which votes and keeps the journal, runs no book and is never "
+         "promoted [OB_JOURNAL_ONLY=1]"},
         {"--replicate-allow-plaintext", nullptr,
-         "let --replicate-listen or --standby-of leave loopback: every order crosses the network "
+         "let --replicate-listen, --standby-of or --peers leave loopback: every order crosses the network "
          "unencrypted, unauthenticated [OB_REPLICATE_ALLOW_PLAINTEXT=1]"},
         {"--role", "ROLE",
          "removed: any value refuses to boot; see --replicate-listen, --standby-of [OB_NODE_ROLE]"},
@@ -303,8 +309,8 @@ int main(int argc, char* argv[]) {
         const std::string requestedRole = flagOrEnv(argc, argv, "--role", "OB_NODE_ROLE");
         if (!requestedRole.empty()) {
             vr.fail("--role / OB_NODE_ROLE = '" + requestedRole + "': the role flag was removed. "
-                    "Unset it; a primary with a standby sets --replicate-listen, and a standby "
-                    "--standby-of (docs/Runbook.md §10)");
+                    "Unset it; a primary with a standby sets --replicate-listen, a standby "
+                    "--standby-of, and a node of a quorum --peers (docs/Runbook.md §10)");
         }
 
         workerCores = validateWorkerCores(cfg, numThreads > 0 ? numThreads : 1,
@@ -414,17 +420,25 @@ int main(int argc, char* argv[]) {
              .nodeId = setting("--node-id", "node_id", ""),
              .listen = setting("--replicate-listen", "replicate_listen", ""),
              .standbyOf = setting("--standby-of", "standby_of", ""),
+             .peers = setting("--peers", "peers", ""),
+             .journalOnly = flagOrEnvBool(argc, argv, "--journal-only", "OB_JOURNAL_ONLY"),
              .allowPlaintext = flagOrEnvBool(argc, argv, "--replicate-allow-plaintext",
                                              "OB_REPLICATE_ALLOW_PLAINTEXT"),
              .journalWaived = flagOrEnv(argc, argv, "--journal", "OB_JOURNAL_PATH").empty(),
              .adminAuthDisabled = flagOrEnv(argc, argv, "--admin-token", "OB_ADMIN_TOKEN").empty() &&
-                                  flagOrEnvBool(argc, argv, "--admin-no-auth", "OB_ADMIN_NO_AUTH")},
+                                  flagOrEnvBool(argc, argv, "--admin-no-auth", "OB_ADMIN_NO_AUTH"),
+             .hasOutputs = itch.enabled || !reportStore.empty()},
             vr);
         if (!vr.ok) {
             std::cerr << "[Replication] FATAL: refusing to start:\n";
             for (const auto& e : vr.errors) std::cerr << "  - " << e << "\n";
             return 1;
         }
+    }
+    // Fails closed until the quorum is wired: without it this node would acknowledge alone.
+    if (replicationSettings.hasQuorum()) {
+        std::cerr << "[Replication] FATAL: refusing to start:\n  - --peers: this build has no quorum yet\n";
+        return 1;
     }
     // Follows a primary: recovers like one, then takes its journal and opens no
     // feed, worker, timer, scheduler or order port until it is promoted

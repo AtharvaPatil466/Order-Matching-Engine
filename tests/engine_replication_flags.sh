@@ -11,7 +11,7 @@
 
 set -u
 
-unset OB_NODE_ROLE OB_CLUSTER_ID OB_NODE_ID OB_REPLICATE_LISTEN OB_STANDBY_OF \
+unset OB_NODE_ROLE OB_CLUSTER_ID OB_NODE_ID OB_REPLICATE_LISTEN OB_STANDBY_OF OB_PEERS OB_JOURNAL_ONLY \
       OB_REPLICATE_ALLOW_PLAINTEXT OB_JOURNAL_PATH OB_CONFIG_PATH OB_ADMIN_NO_AUTH OB_NO_JOURNAL
 export OB_NO_PARTICIPANT_AUTH=1 OB_GATEWAY_PORT=0 OB_NO_PRICE_BAND=1 OB_NO_RISK_LIMITS=1
 export OB_ADMIN_TOKEN=test-token-of-this-run
@@ -56,6 +56,12 @@ refuses "--replicate-allow-plaintext"  OB_STANDBY_OF=192.0.2.1:9100 "$ENGINE" --
 refuses "IPV4:PORT"                    "$ENGINE" --journal "$J" $IDS --replicate-listen 9100
 refuses "journal"                      OB_NO_JOURNAL=1 "$ENGINE" $IDS --replicate-listen 127.0.0.1:0
 refuses "admin-no-auth"                OB_ADMIN_TOKEN= "$ENGINE" --admin-no-auth --journal "$J" $IDS --standby-of 127.0.0.1:9100
+P="n2=127.0.0.1:30401,n3=127.0.0.1:30402"
+refuses "exclude each other"           "$ENGINE" --journal "$J" $IDS --replicate-listen 127.0.0.1:0 --peers $P --standby-of 127.0.0.1:9100
+refuses "needs --replicate-listen"     OB_PEERS=$P "$ENGINE" --journal "$J" $IDS
+refuses "an even number"               "$ENGINE" --journal "$J" $IDS --replicate-listen 127.0.0.1:0 --peers n2=127.0.0.1:30401
+refuses "--journal-only"               OB_JOURNAL_ONLY=1 "$ENGINE" --journal "$J" $IDS --replicate-listen 127.0.0.1:0
+refuses "a witness has no book"        "$ENGINE" --journal "$J" $IDS --replicate-listen 127.0.0.1:0 --peers $P --journal-only --report-store "$TMP/r.store"
 printf 'cluster_id = c1\nnode_id = n1\nreplicate_listen = 0.0.0.0:0\n' > "$TMP/engine.conf"
 refuses "--replicate-allow-plaintext"  "$ENGINE" --journal "$J" --config "$TMP/engine.conf"
 }

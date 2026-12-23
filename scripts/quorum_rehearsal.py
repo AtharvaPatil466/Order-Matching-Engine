@@ -253,10 +253,20 @@ def rehearse(nodes: list) -> None:
     with socket.socket() as s:
         if s.connect_ex(("127.0.0.1", c.gateway)) == 0:
             fail("a leading witness has an order port")
+    # A kill at each step costs that step again, and no record.
+    c.stop(signal.SIGKILL)
+    c.start(*quorum(c))
+    if c.view()["role"] != "witness":
+        fail(f"a witness killed while it led came back as {c.view()['role']}")
+    until("the witness leads again", lambda: c.ask("/promote", b"")[0] == 200)
+    b.stop(signal.SIGKILL)
+    b.start(*quorum(b))
     until("the engine has the witness's records", lambda: level(b, c))
     b.promote()
     if c.view()["role"] != "witness" or c.process.poll() is not None:
         fail(f"the witness did not give way: {c.view()['role']}")
+    c.stop(signal.SIGKILL)
+    c.start(*quorum(c))
     place(b, 10)
     if b.bids() != 10:
         fail(f"after the witness's records the book holds {b.bids()} of 10")
@@ -264,7 +274,7 @@ def rehearse(nodes: list) -> None:
     copy(b, a, "journal.wal", "journal.wal.term", "reports.store")
     a.start(*quorum(a))
     until("the new node level", lambda: level(a, b, c))
-    print("  ok  6. the engine was refused; the witness led, traded nothing and handed on; all 10 orders", flush=True)
+    print("  ok  6. the engine was refused; the witness led, traded nothing and handed on, killed at every step; all 10 orders", flush=True)
 
     # 7. Back to one node.
     a.stop()

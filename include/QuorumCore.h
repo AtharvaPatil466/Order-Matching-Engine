@@ -127,6 +127,7 @@ private:
     uint64_t              applied_{0};     // what the sink has had of commit_
     uint64_t              termStart_{0};   // a primary's first record of term_
     uint64_t              traced_{0};      // its journal, through here
+    bool                  unvoted_{false}; // it learned of term_ in this process and voted for nobody in it
     std::set<std::string> votes_;
     std::map<std::string, uint64_t> acked_;   // in term_
     std::string           fault_;

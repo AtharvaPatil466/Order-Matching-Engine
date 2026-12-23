@@ -8,7 +8,7 @@
 
 > **ReplicatedJournal.tla** (the replicated journal of [HighAvailability.md](HighAvailability.md) §5; the code is `QuorumCore`): zero violations at `ReplicatedJournal.cfg` (265,440 distinct states) and `ReplicatedJournalTerms.cfg` (579,685), and, run by hand, `ReplicatedJournalDeep.cfg` (13,469,529) · each of six broken cfgs, one per finding of the deleted replication's audit and one that commits an older term's record by count, fails on its property, and each of three witnesses fails, so promotion, acks after it, a deposed primary's writes and a resync that cuts a suffix are all reached · checked by CI on every push <!-- claim:tla-replicated-journal -->
 
-> **ReplicatedJournalVote.tla** (the same model with the vote taken in steps: asked for, granted one node at a time, counted late, and terms heard without a vote): zero violations at `ReplicatedJournalVote.cfg` (850,841 distinct states) and `ReplicatedJournalVoteTerms.cfg` (1,067,917) · its four broken cfgs (two votes in a term, a vote forgotten by a restart, a vote for any journal, a vote counted after its term) and its witness each fail on their property · run by hand on 2026-12-23
+> **ReplicatedJournalVote.tla** (the same model with the vote taken in steps: asked for, granted one node at a time, counted late, and terms heard without a vote): zero violations at `ReplicatedJournalVote.cfg` (1,009,392 distinct states) and `ReplicatedJournalVoteTerms.cfg` (1,370,749) · its four broken cfgs (two votes in a term, a vote forgotten by a restart, a vote for any journal, a vote counted after its term) and its witness each fail on their property · run by hand on 2026-12-23
 
 ## Scope: what each spec models, and whether OrderEngine runs it
 

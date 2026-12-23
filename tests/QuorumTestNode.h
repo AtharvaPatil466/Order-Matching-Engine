@@ -151,6 +151,8 @@ public:
         QuorumTestNode& n = nodes_[at(i)];
         n.journal = std::make_unique<Journal>(n.path, Journal::SyncPolicy::GroupCommit, 1u << 20);
         assert(!n.journal->recoveryFailed());
+        // A sync when write() asks for one: on a slow disk one a record takes minutes.
+        n.journal->setMaxCommitDelay(std::chrono::nanoseconds::max());
         n.sink = std::make_unique<QuorumSink>(*n.journal);
         n.commit = std::make_unique<CommitPoint>();
         QuorumOptions o = options;

@@ -24,6 +24,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace OrderMatcher {
 
@@ -89,6 +90,17 @@ struct ReplicationStatus {
     // A peer holds a higher term than this node: another primary was promoted,
     // and this one must be stopped. Never cleared.
     bool        higherTermSeen{false};
+
+    // With a quorum only.
+    struct Peer {
+        std::string nodeId;
+        bool        connected{false};   // a replica of this primary, or the primary followed
+        uint64_t    ackedIndex{0};      // on a primary: durable there, in this term
+    };
+    std::vector<Peer> peers;
+    uint64_t    durableIndex{0};
+    uint64_t    committedIndex{0};
+    bool        journalOnly{false};
 };
 
 struct ReplicationShipperOptions {

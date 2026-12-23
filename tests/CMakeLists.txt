@@ -1141,6 +1141,14 @@ enable_assertions(ReplicaTruncatesDivergentSuffixTest)
 add_test(NAME ReplicaTruncatesDivergentSuffixTest COMMAND ReplicaTruncatesDivergentSuffixTest)
 set_tests_properties(ReplicaTruncatesDivergentSuffixTest PROPERTIES TIMEOUT 300 LABELS "project;recovery;concurrency")
 
+# The quorum protocol without sockets: three nodes, a hostile network, and the
+# model's properties after every step.
+add_executable(QuorumModelTest QuorumModelTest.cpp)
+target_link_libraries(QuorumModelTest PRIVATE OrderMatcher ${CMAKE_DL_LIBS})
+enable_assertions(QuorumModelTest)
+add_test(NAME QuorumModelTest COMMAND QuorumModelTest)
+set_tests_properties(QuorumModelTest PROPERTIES TIMEOUT 600 LABELS "project;property;recovery")
+
 # The node's durable term: never lower after a crash, and a damaged file stops
 # the boot.
 add_executable(TermStoreTest TermStoreTest.cpp)

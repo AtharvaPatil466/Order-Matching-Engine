@@ -10,6 +10,11 @@
 // standby answers with Acks. Either may Refuse at any time, which ends the
 // connection.
 //
+// With a quorum (ReplicationQuorum.h) the replica says Join instead of Hello,
+// and is sent Appends, which carry the commit index, and answers each with an
+// AppendReply. A candidate says VoteRequest and hears VoteGrant or Refuse. A
+// phase 1 build drops all of these as unknown types.
+//
 // A Batch carries journal records as the 150 bytes they are on disk
 // (JournalEntry), in host order like the file: the handshake compares the
 // journal format, and both ends are little-endian (asserted below).
@@ -43,8 +48,16 @@ inline constexpr size_t   kMaxReasonBytes   = 512;
 inline constexpr size_t   kMaxBatchRecords  = 1024;
 inline constexpr size_t   kHelloFixedBytes  = 46;
 inline constexpr size_t   kBatchFixedBytes  = 36;
+inline constexpr size_t   kAppendFixedBytes = 48;
+inline constexpr size_t   kAppendReplyBytes = 28;
 
-enum class FrameType : uint16_t { Hello = 1, Welcome = 2, Refuse = 3, Batch = 4, Ack = 5 };
+enum class FrameType : uint16_t {
+    Hello = 1, Welcome = 2, Refuse = 3, Batch = 4, Ack = 5,
+    // These three say what a Hello says. VoteRequest: `term` is the one asked
+    // for, `last` the candidate's. VoteGrant: `term` is the one voted in.
+    Join = 6, VoteRequest = 7, VoteGrant = 8,
+    Append = 9, AppendReply = 10
+};
 
 struct Frame {
     FrameType            type{};
@@ -80,14 +93,37 @@ struct Ack {
     uint64_t index{0};   // durable and applied on the standby
 };
 
+struct Append {
+    uint64_t    term{0};          // the primary's
+    LogPosition previous{};       // the record before the first of these
+    uint32_t    previousDigest{0};   // Journal::recordDigest of it; 0: not known, not checked
+    uint64_t    commitIndex{0};
+    uint64_t    durableIndex{0};  // the primary's, for the replica to know its lag
+    std::vector<JournalEntry> records;
+};
+
+struct AppendReply {
+    uint64_t    term{0};
+    bool        matched{false};
+    // matched: durable here and the primary's, through this index (its term is
+    // 0). Not: this node lacks `previous`, and the primary may try again from
+    // this position or before it.
+    LogPosition at{};
+};
+
 // The longest payload a frame of this type can have; 0: no such type.
 inline constexpr size_t maxPayload(uint16_t type) {
     switch (static_cast<FrameType>(type)) {
     case FrameType::Hello:
+    case FrameType::Join:
+    case FrameType::VoteRequest:
+    case FrameType::VoteGrant:
     case FrameType::Welcome: return kHelloFixedBytes + 2 * kMaxIdBytes;
     case FrameType::Refuse:  return 8 + kMaxReasonBytes;
     case FrameType::Batch:   return kBatchFixedBytes + kMaxBatchRecords * sizeof(JournalEntry);
     case FrameType::Ack:     return 16;
+    case FrameType::Append:  return kAppendFixedBytes + kMaxBatchRecords * sizeof(JournalEntry);
+    case FrameType::AppendReply: return kAppendReplyBytes;
     }
     return 0;
 }
@@ -177,6 +213,33 @@ inline std::vector<uint8_t> encode(const Ack& a) {
     return f;
 }
 
+inline std::vector<uint8_t> encode(const Append& a) {
+    auto f = newFrame(FrameType::Append, kAppendFixedBytes + a.records.size() * sizeof(JournalEntry));
+    uint8_t* p = f.data() + kFrameHeaderBytes;
+    writeU64BE(p, a.term);
+    writeU64BE(p + 8, a.previous.index);
+    writeU64BE(p + 16, a.previous.term);
+    writeU64BE(p + 24, a.commitIndex);
+    writeU64BE(p + 32, a.durableIndex);
+    writeU32BE(p + 40, a.previousDigest);
+    writeU32BE(p + 44, static_cast<uint32_t>(a.records.size()));
+    if (!a.records.empty())
+        std::memcpy(p + kAppendFixedBytes, a.records.data(), a.records.size() * sizeof(JournalEntry));
+    sealFrame(f);
+    return f;
+}
+
+inline std::vector<uint8_t> encode(const AppendReply& r) {
+    auto f = newFrame(FrameType::AppendReply, kAppendReplyBytes);
+    uint8_t* p = f.data() + kFrameHeaderBytes;
+    writeU64BE(p, r.term);
+    writeU64BE(p + 8, r.at.index);
+    writeU64BE(p + 16, r.at.term);
+    writeU32BE(p + 24, r.matched ? 1 : 0);
+    sealFrame(f);
+    return f;
+}
+
 // ── Decoding: false for a payload no encoder above would have written ───────
 
 inline bool decode(const std::vector<uint8_t>& in, Hello& h) {
@@ -205,6 +268,18 @@ inline bool decode(const std::vector<uint8_t>& in, Refuse& r) {
     return printable(r.reason);
 }
 
+// `count` records from `p`. False when one could not have been written.
+inline bool decodeRecords(const uint8_t* p, size_t count, std::vector<JournalEntry>& out) {
+    out.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t* rec = p + i * sizeof(JournalEntry);
+        // A bool may hold only 0 or 1; reading any other is undefined.
+        if (rec[offsetof(JournalEntry, hidden)] > 1) return false;
+        std::memcpy(&out[i], rec, sizeof(JournalEntry));
+    }
+    return true;
+}
+
 // The records' own CRCs, indexes and terms are the receiver's to check
 // (Journal::continuesLog).
 inline bool decode(const std::vector<uint8_t>& in, Batch& b) {
@@ -217,13 +292,28 @@ inline bool decode(const std::vector<uint8_t>& in, Batch& b) {
     b.term         = readU64BE(p);
     b.previous     = {readU64BE(p + 8), readU64BE(p + 16)};
     b.durableIndex = readU64BE(p + 24);
-    b.records.resize(count);
-    for (size_t i = 0; i < count; ++i) {
-        const uint8_t* rec = p + kBatchFixedBytes + i * sizeof(JournalEntry);
-        // A bool may hold only 0 or 1; reading any other is undefined.
-        if (rec[offsetof(JournalEntry, hidden)] > 1) return false;
-        std::memcpy(&b.records[i], rec, sizeof(JournalEntry));
-    }
+    return decodeRecords(p + kBatchFixedBytes, count, b.records);
+}
+
+inline bool decode(const std::vector<uint8_t>& in, Append& a) {
+    if (in.size() < kAppendFixedBytes) return false;
+    const uint8_t* p = in.data();
+    const size_t count = readU32BE(p + 44);
+    if (count > kMaxBatchRecords ||
+        in.size() != kAppendFixedBytes + count * sizeof(JournalEntry))
+        return false;
+    a.term           = readU64BE(p);
+    a.previous       = {readU64BE(p + 8), readU64BE(p + 16)};
+    a.commitIndex    = readU64BE(p + 24);
+    a.durableIndex   = readU64BE(p + 32);
+    a.previousDigest = readU32BE(p + 40);
+    return decodeRecords(p + kAppendFixedBytes, count, a.records);
+}
+
+inline bool decode(const std::vector<uint8_t>& in, AppendReply& r) {
+    if (in.size() != kAppendReplyBytes || readU32BE(in.data() + 24) > 1) return false;
+    r = {readU64BE(in.data()), readU32BE(in.data() + 24) == 1,
+         {readU64BE(in.data() + 8), readU64BE(in.data() + 16)}};
     return true;
 }
 

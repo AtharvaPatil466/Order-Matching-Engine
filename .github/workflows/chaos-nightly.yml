@@ -1,0 +1,59 @@
+name: Quorum chaos, nightly
+
+# scripts/chaos_ha.sh nightly: rounds of five minutes, each with a new random
+# seed, by turns with a witness and with three engines, every third with small
+# checkpoints. ci.yml runs one round on every push. Each round prints its seed
+# and how to run it again: SEED=N scripts/chaos_ha.sh run FLAGS.
+
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: How many rounds
+        default: '12'
+
+jobs:
+  chaos:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install the compiler and liburing
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-13 cmake liburing-dev
+
+      - name: Fetch TLC and check its hash
+        run: spec/check.sh MpscQueue
+
+      - name: Build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DBUILD_BENCHMARKS=OFF \
+                -DCMAKE_CXX_COMPILER=g++-13
+          cmake --build build --parallel 4 --target OrderEngine ChaosHarness SlowDisk
+
+      - name: Rounds of faults
+        env:
+          TRACE_CHECK: required
+          ROUNDS: ${{ inputs.rounds || '12' }}
+        run: OUT="$PWD/chaos_results/nightly" scripts/chaos_ha.sh nightly
+
+      - name: Keep the runs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-nightly
+          path: |
+            chaos_results/nightly/*/*.txt
+            chaos_results/nightly/*/*.log
+            chaos_results/nightly/*/node-*/trace.jsonl
+            chaos_results/nightly/*/tlc/tlc.log
+          if-no-files-found: ignore

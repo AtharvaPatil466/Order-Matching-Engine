@@ -30,6 +30,16 @@ constexpr bool kFaults = true;
 constexpr bool kFaults = false;
 #endif
 
+// Both points are named before any thread asks for one; from then on only their
+// probability changes.
+FaultInjector& healthyDisks() {
+    auto& faults = FaultInjector::instance();
+    faults.reset();
+    faults.seed(0xC0FFEE);
+    CHECK(faults.arm("journal.commit.short_write", 0) && faults.arm("journal.commit.fsync_fail", 0), "arm");
+    return faults;
+}
+
 struct Replica {
     NodeFiles files;
     CommitPoint commit;
@@ -68,13 +78,12 @@ struct Cluster {
 void waitsForOneReplica() {
     Cluster c("one");
     Venue& v = c.primary;
+    auto& faults = healthyDisks();
     v.start();
     Session maker(v.port(), "maker", "m-secret");
     CHECK(maker.c.sendOrderV2(limit(kMaker, 1, Side::Buy, 900, 5), 1), "send");
     const uint64_t last = v.settle();
     CHECK(quiet(maker), "an Ack left with the record on this disk alone");
-    auto& faults = FaultInjector::instance();
-    faults.reset();
     CHECK(faults.arm("journal.commit.short_write", 1.0), "arm");
     if (kFaults) {
         CHECK(!c.ship(c.a) && c.a.synced < last, "the replica's disk took it all the same");
@@ -92,8 +101,7 @@ void waitsForOneReplica() {
 void waitsForThisDiskToo() {
     Cluster c("here");
     Venue& v = c.primary;
-    auto& faults = FaultInjector::instance();
-    faults.reset();
+    auto& faults = healthyDisks();
     v.start();
     Session maker(v.port(), "maker", "m-secret");
     CHECK(faults.arm("journal.commit.fsync_fail", 1.0), "arm");
@@ -101,22 +109,24 @@ void waitsForThisDiskToo() {
     until([&] { return faults.activations("journal.commit.fsync_fail") > 0; });
     v.engine.waitForDrain();
     CHECK(v.engine.getJournal()->durableIndex() == 0, "it is durable here after all");
-    v.commit.advanceTo(1);
+    v.commit.advanceTo(1'000);
     const uint64_t from = v.passes;
     until([&] { return v.passes >= from + 12; });
     CHECK(quiet(maker), "an Ack left for a record a power cut here would lose");
-    faults.disarm();
-    CHECK(maker.answer().r.type == kAck, "it leaves with the sync");
+    faults.disarm();   // the next commit's sync covers it too
+    CHECK(maker.c.sendOrderV2(limit(kMaker, 2, Side::Buy, 901, 5), 2), "send");
+    for (uint64_t id = 1; id <= 2; ++id) {
+        const Frame f = maker.answer();
+        CHECK(f.r.type == kAck && f.header.clientRequestId == id, "it leaves with the sync");
+    }
     std::puts("PASS waits for this disk too");
 }
 
 void flow() {
     Cluster c("flow");
     Venue& v = c.primary;
+    auto& faults = healthyDisks();
     v.start();
-    auto& faults = FaultInjector::instance();
-    faults.reset();
-    faults.seed(0xC0FFEE);
     std::atomic<bool> done{false};
     std::thread shipping([&] {
         std::mt19937 rng(3);

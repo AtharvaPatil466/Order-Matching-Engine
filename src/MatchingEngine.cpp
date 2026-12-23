@@ -1146,9 +1146,10 @@ void MatchingEngine::syncDurableIndex() {
     std::lock_guard<std::mutex> lock(journalMutex_);
     if (!journal_) return;
     journal_->flush();
+    // The journal's own word: a record written whose sync has not happened (the
+    // journal.commit.fsync_fail fault) is not pending, and not durable either.
     if (!journal_->halted())
-        durableIndex_.store(journal_->lastIndex() - journal_->pendingEntries(),
-                            std::memory_order_release);
+        durableIndex_.store(journal_->durableIndex(), std::memory_order_release);
 }
 
 void MatchingEngine::processRequest(size_t threadIndex, const OrderRequest& req) {

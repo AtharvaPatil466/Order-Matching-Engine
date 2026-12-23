@@ -164,11 +164,8 @@ void Run::primaryKilled() {
     const int p = primary();
     cluster_.event("kill -9 " + cluster_.node(p).name + ", the primary");
     cluster_.kill(p);
-    // With a witness the only other book may be behind it, and then it must not
-    // win; the old primary back on its journal can. promote() asks both in turn.
     if (pick(0, 1)) cluster_.spawn(p);
     hold(0.5);
-    if (cluster_.node(p).engine.pid <= 0 && !cluster_.node(2).hasBook) cluster_.spawn(p);
     cluster_.promote(otherWithBook(p), 60);
     hold(2);
 }
@@ -354,6 +351,7 @@ int Run::finish() {
         << "\nacknowledged: " << h.acks.size() << "\nunanswered: " << unanswered
         << "\nreports heard: " << h.reports.size() << "\nfeed messages naming an order: " << h.md.size()
         << "\npromotions: " << cluster_.promotions << "\nstep-downs: " << cluster_.stepDowns
+        << "\nno other node electable without the old primary (witness ahead): " << cluster_.blockedByWitness
         << "\nrecords an old primary had to cut: " << cutRecords_ << "\n";
     for (const NodeEnd& n : nodes)
         out << n.name << ": records " << (n.log.empty() ? 0 : n.log.front().index) << " to "

@@ -31,7 +31,7 @@ struct ClusterConfig {
 };
 
 struct View {   // GET /replication
-    bool up{false}, primary{false}, connected{false};
+    bool up{false}, primary{false}, replica{false}, connected{false};
     long long term{-1}, last{-1}, committed{-1};
 };
 
@@ -83,7 +83,7 @@ public:
         for (int i = 0; i < size_; ++i)
             if (!spawn(i)) return false;
         poll();
-        return promote(0, 60);
+        return promote(0, 60, false);
     }
 
     bool spawn(int i) {
@@ -132,9 +132,10 @@ public:
         const std::string body = soak::httpGet(n.engine.adminPort, "/replication", n.engine.token, &code);
         v.up = code == 200;
         v.primary = body.find("\"role\":\"primary\"") != std::string::npos;
+        v.replica = body.find("\"role\":\"replica\"") != std::string::npos;
         v.connected = body.find("\"connected\":true") != std::string::npos;
         v.term = soak::jsonNum(body, "term");
-        v.last = soak::jsonNum(body, "lastIndex");
+        v.last = soak::jsonNum(body, "durableIndex");
         v.committed = soak::jsonNum(body, "committedIndex");
         return v;
     }
@@ -165,14 +166,25 @@ public:
         return code == 200;
     }
     // Ask `first`, then every other node with a book, until one is promoted.
-    bool promote(int first, double limit) {
+    //
+    // With a witness that can be impossible while the old primary is away: an
+    // order needs the primary and one more disk, and when that was the witness's,
+    // the only other book lacks it and must not win (docs/Runbook.md §10). So
+    // `during` a fault it is counted, once the two journals say it is so, and
+    // the fault ends; with every node back it is a failure like any other.
+    bool promote(int first, double limit, bool during = true) {
         std::string said;
         int i = first;
         for (const double end = monoSec() + limit; monoSec() < end; sleepSec(0.3)) {
             tend();
-            if (node(i).hasBook && node(i).engine.pid > 0 && !node(i).stopped && view(i).up &&
-                askPromote(i, said))
-                return true;
+            if (node(i).hasBook && node(i).engine.pid > 0 && !node(i).stopped && view(i).replica) {
+                if (askPromote(i, said)) return true;
+                if (during && lacksWhatTheWitnessHas(i)) {
+                    event(node(i).name + " lacks records that only the witness and the old primary have");
+                    ++blockedByWitness;
+                    return false;
+                }
+            }
             i = (i + 1) % size_;
         }
         return fail("no_promotion", "none within " + std::to_string(int(limit)) + " s; last: " + said);
@@ -213,7 +225,7 @@ public:
             tend();
             if (primary() >= 0) noPrimarySince = monoSec();
             if (monoSec() - noPrimarySince > 1) {
-                if (!promote(int(cfg_.seed + promotions) % size_, end - monoSec())) return false;
+                if (!promote(int(cfg_.seed + promotions) % size_, end - monoSec(), false)) return false;
                 noPrimarySince = monoSec();
             }
             if (level(seen)) return true;
@@ -277,9 +289,17 @@ public:
         return out;
     }
 
-    std::atomic<uint64_t> promotions{0}, stepDowns{0};
+    std::atomic<uint64_t> promotions{0}, stepDowns{0}, blockedByWitness{0};
 
 private:
+    bool lacksWhatTheWitnessHas(int i) {
+        if (!cfg_.witness) return false;
+        const std::vector<LogRecord> theirs = log(i), kept = log(2);
+        if (kept.empty()) return false;
+        if (theirs.empty()) return true;
+        const LogRecord &a = theirs.back(), &b = kept.back();
+        return b.term != a.term ? b.term > a.term : b.index > a.index;
+    }
     bool fail(const std::string& kind, const std::string& what) {
         event("FAIL " + kind + ": " + what);
         fail_.add(kind, what);

@@ -35,7 +35,8 @@ TInit ==
     /\ term = Win0.term /\ role = Win0.role /\ log = Win0.log
     /\ durable = Win0.durable /\ synced = Win0.synced /\ commit = Win0.commit
     /\ book = [n \in Nodes |-> SubSeq(Win0.log[n], 1, Win0.applied[n])]
-    /\ ackSent = [n \in Nodes |-> [t \in Terms |-> IF t = term[n] THEN Win0.ack[n] ELSE 0]]
+    /\ ackSent = [n \in Nodes |-> [t \in Terms |-> IF t \in DOMAIN Win0.ack[n]
+                                                    THEN Win0.ack[n][t] ELSE 0]]
     /\ voted = Win0.voted /\ cand = Win0.cand
     /\ requests = Win0.requests /\ grants = Win0.grants
     /\ elected = Win0.elected
@@ -47,7 +48,7 @@ Arrived ==
     /\ term = Last.term /\ role = Last.role /\ log = Last.log
     /\ durable = Last.durable /\ synced = Last.synced /\ commit = Last.commit
     /\ \A n \in Nodes : /\ book[n] = SubSeq(Last.log[n], 1, Last.applied[n])
-                        /\ ackSent[n][term[n]] = Last.ack[n]
+                        /\ \A t \in DOMAIN Last.ack[n] : ackSent[n][t] = Last.ack[n][t]
     /\ voted = Last.voted /\ cand = Last.cand
     /\ Last.requests \subseteq requests /\ Last.grants \subseteq grants
     /\ elected = Last.elected

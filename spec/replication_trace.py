@@ -105,8 +105,11 @@ def order(nodes):
     primaries, campaigns, grants, acks = {}, {}, {}, {}
     k = 0
     for n in sorted(nodes):
+        known = 0          # what this node knows to be committed
         for j, e in enumerate(nodes[n]):
             at[id(e)] = k
+            e["news"] = e.get("ci", 0) if e.get("ci", 0) > known else 0
+            known = 0 if e["a"] == "Restart" else max(known, e.get("ci", 0))
             if j:
                 edge(k - 1, k)
             if e["a"] == "Campaign":
@@ -116,7 +119,9 @@ def order(nodes):
             elif e["a"] == "Ack" and e["i"] > 0:
                 acks.setdefault(e["t"], {}).setdefault(n, []).append((e["i"], k))
             elif e["a"] == "Elect":
-                primaries[e["t"]] = {"node": n, "first": k, "end": None, "writes": [], "commits": [], "from": j}
+                # What it has and knows already needs no other cause.
+                primaries[e["t"]] = {"node": n, "first": k, "end": None, "from": j,
+                                     "writes": [(e["len"], k)], "commits": [(known, k)]}
             k += 1
     for p in primaries.values():
         for e in nodes[p["node"]][p["from"] + 1:]:
@@ -144,7 +149,7 @@ def order(nodes):
             edge(p["first"], k)
             if p["end"] is not None:
                 edge(k, p["end"])
-            for pairs, index in ((p["writes"], e["i"]), (p["commits"], e.get("ci", 0))):
+            for pairs, index in ((p["writes"], e["i"]), (p["commits"], e["news"])):
                 if (cause := first(pairs, index)) is not None and index > 0:
                     edge(cause, k)
         elif a in ("Vote", "Hear"):
@@ -227,8 +232,9 @@ class State:
         self.term = {n: 1 for n in nodes}
         self.role = {n: "Replica" for n in nodes}
         self.log = {n: Log() for n in nodes}
-        for name in ("durable", "synced", "commit", "applied", "ack"):
+        for name in ("durable", "synced", "commit", "applied"):
             setattr(self, name, {n: 0 for n in nodes})
+        self.acks = {}         # (node, term): what it acknowledged in that term
         self.voted = {n: "nobody" for n in nodes}
         self.cand = {n: False for n in nodes}
         self.requests, self.grants, self.elected = [], [], 1
@@ -244,13 +250,17 @@ class State:
         if self.role[n] == "Primary":
             self.commit[n] = self.applied[n] = 0
         self.term[n], self.role[n], self.voted[n] = term, "Replica", vote
-        self.synced[n] = self.ack[n] = 0
+        self.synced[n] = 0
         self.cand[n] = False
+
+    def acknowledge(self, n):
+        key = (n, self.term[n])
+        self.acks[key] = max(self.acks.get(key, 0), min(self.durable[n], self.synced[n]))
 
     def sync(self, n):
         self.durable[n] = len(self.log[n])
         if self.role[n] == "Replica":
-            self.ack[n] = max(self.ack[n], min(self.durable[n], self.synced[n]))
+            self.acknowledge(n)
 
     def ship(self, p, r, low, high):
         if self.term[p] > self.term[r]:
@@ -264,7 +274,7 @@ class State:
             self.durable[r] = min(self.durable[r], cut - 1)
         self.synced[r] = max(self.synced[r], high)
         self.commit[r] = max(self.commit[r], min(self.commit[p], high))
-        self.ack[r] = max(self.ack[r], min(self.durable[r], self.synced[r]))
+        self.acknowledge(r)
 
 
 # ── Lines into steps ────────────────────────────────────────────────────────
@@ -387,10 +397,14 @@ def text(v):
 def window(first, last, ops):
     """One window: its indexes numbered from 1, its steps one entry at a time."""
     marks = {0}
+    # What was acknowledged in a term counts for as long as someone is in it.
+    def acks(s, n):
+        return {t: i for (m, t), i in s.acks.items() if m == n and i > 0 and t >= min(s.term.values())}
+
     for s in (first, last):
         for n in s.nodes:
             marks |= {end for _, end in s.log[n].runs} | {s.durable[n], s.synced[n], s.commit[n],
-                                                         s.applied[n], s.ack[n]}
+                                                         s.applied[n]} | set(acks(s, n).values())
         marks |= {length for _, _, _, length in s.requests}
     for op in ops:
         marks |= {op[k] for k in INDEXED.get(op[0], ())}
@@ -409,7 +423,9 @@ def window(first, last, ops):
         fields = [("term", per_node(lambda n: s.term[n])), ("role", per_node(lambda n: text(s.role[n]))),
                   ("log", per_node(log))]
         fields += [(f, per_node(lambda n: rank[getattr(s, f)[n]]))
-                   for f in ("durable", "synced", "commit", "applied", "ack")]
+                   for f in ("durable", "synced", "commit", "applied")]
+        fields += [("ack", per_node(lambda n: "(" + " @@ ".join(
+            [f"{t} :> {rank[i]}" for t, i in sorted(acks(s, n).items())] + ["0 :> 0"]) + ")"))]
         fields += [("voted", per_node(lambda n: text(s.voted[n]))), ("cand", per_node(lambda n: text(s.cand[n]))),
                    ("requests", "{" + ", ".join(sorted({
                        f'[c |-> "{c}", t |-> {t}, lt |-> {lt}, len |-> {rank[length]}]'

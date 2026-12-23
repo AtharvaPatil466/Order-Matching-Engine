@@ -40,6 +40,16 @@ T parseQueryUInt(std::string_view query, std::string_view key, T defaultVal = 0)
     return value;
 }
 
+// recv() that a signal does not end. On Linux an io_uring torn down on this
+// thread (a journal that was closed) interrupts it as well, and a socket with a
+// receive timeout is not restarted by the kernel.
+ssize_t receive(int fd, char* buf, size_t size) {
+    ssize_t n;
+    do n = ::recv(fd, buf, size, 0);
+    while (n < 0 && errno == EINTR);
+    return n;
+}
+
 // The rest of a request's body, whose first bytes may have come with the
 // headers. False without a Content-Length of 1 to kMaxBodyBytes, or when the
 // client sends less than it says.
@@ -53,7 +63,7 @@ bool readBody(int fd, const std::string& request, const std::string& contentLeng
     body = request.substr(request.find("\r\n\r\n") + 4);
     char buf[256];
     while (body.size() < want) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        const ssize_t n = receive(fd, buf, sizeof(buf));
         if (n <= 0) return false;
         body.append(buf, static_cast<size_t>(n));
     }
@@ -244,7 +254,7 @@ void AdminServer::handleConnection(int clientSocket) {
     char buf[2048];
     bool headersComplete = false;
     while (request.size() < kMaxRequestBytes) {
-        ssize_t n = ::recv(clientSocket, buf, sizeof(buf), 0);
+        ssize_t n = receive(clientSocket, buf, sizeof(buf));
         if (n <= 0) {
             // Closed or recv timeout (slowloris guard). Drop the
             // connection without responding.

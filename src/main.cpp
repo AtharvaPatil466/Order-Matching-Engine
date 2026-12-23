@@ -949,6 +949,7 @@ int main(int argc, char* argv[]) {
                          ReplicationReceiverOptions{.host = replicationSettings.primaryIp,
                                                     .port = replicationSettings.primaryPort});
         std::string err;
+        const uint64_t from = engine.getJournal()->lastIndex();   // before the link writes to it
         if (!standby->start({[&] { receiver->stop(); }, [&] { return receiver->status(); },
                              [&](std::string& why) {
                                  return startTrading(why) && openOrderPort(why);
@@ -960,7 +961,7 @@ int main(int argc, char* argv[]) {
         }
         std::cout << "[Standby] Following " << replicationSettings.primaryIp << ":"
                   << replicationSettings.primaryPort << " in term " << standby->term()
-                  << " from record " << engine.getJournal()->lastIndex()
+                  << " from record " << from
                   << ". No order port, timer or session schedule until POST /promote\n"
                      "          (docs/Runbook.md §10).\n";
     }

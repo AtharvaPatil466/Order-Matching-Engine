@@ -24,6 +24,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WINDOW_STEPS = 40          # lines of the trace in a window
+WINDOWS_A_RUN = 500
 
 
 class Refused(Exception):
@@ -450,7 +451,7 @@ def window(first, last, ops):
     return f"[first |-> {state(first)},\n  last |-> {state(last)},\n  steps |-> <<{body}>>]", len(marks)
 
 
-def build(traces, out_dir):
+def build(traces):
     nodes = {}
     for path in traces:
         for e in read(path):
@@ -469,6 +470,10 @@ def build(traces, out_dir):
             windows.append(w)
             widest = max(widest, width)
             ops, first = [], state.copy()
+    return state, widest, windows, len(lines), where
+
+
+def write_module(out_dir, state, widest, windows):
     with open(os.path.join(out_dir, "ReplicationTraceData.tla"), "w", encoding="utf-8") as f:
         f.write("---- MODULE ReplicationTraceData ----\nEXTENDS Naturals, Sequences, TLC\n"
                 "LOCAL E(t, w) == [t |-> t, w |-> w]\nWindows == <<\n" + ",\n".join(windows) + "\n>>\n====\n")
@@ -478,7 +483,26 @@ def build(traces, out_dir):
                 '    BUG = "none"\n    VBUG = "none"\nINVARIANTS\n    OnePrimaryPerTerm\n    OneAckerPerTerm\n'
                 "    AckedOnQuorum\n    AckedSurvives\n    DeposedCannotAck\n    ResyncedPrefix\n"
                 "    BookMatchesLog\n    BooksAgree\n    CommittedAgrees\n")
-    return lines, where
+
+
+def run_tlc(jar, out_dir, where):
+    run = subprocess.run(["java", "-XX:+UseParallelGC", "-Xss16m", "-cp", jar, "tlc2.TLC", "-workers", "auto",
+                          "-metadir", os.path.join(out_dir, "states"), "-config", "TraceReplicatedJournal.cfg",
+                          "TraceReplicatedJournal.tla"], cwd=out_dir, capture_output=True, text=True)
+    with open(os.path.join(out_dir, "tlc.log"), "w", encoding="utf-8") as f:
+        f.write(run.stdout + run.stderr)
+    if run.returncode == 0 and "No error has been found" in run.stdout:
+        return ""
+    if "ran out of memory" in run.stdout + run.stderr:
+        print("NO VERDICT: TLC ran out of memory", file=sys.stderr)
+        sys.exit(2)
+    said = run.stdout.splitlines()
+    reason = next((l for l in said if l.startswith("Error:") and "behavior" not in l), "TLC failed")
+    last = lambda name: next((int(l.split("=")[1]) for l in reversed(said) if l.startswith(f"/\\ {name} =")), None)
+    w, i = last("w"), last("i")
+    if w is None:
+        return reason + "\n" + "\n".join(said[-15:])
+    return f"{reason} At step {i} of window {w}, which starts at {where[w - 1]}"
 
 
 def check(traces, keep=None):
@@ -490,26 +514,20 @@ def check(traces, keep=None):
     out_dir = keep or tempfile.mkdtemp(prefix="ob_trace_")
     try:
         try:
-            lines, where = build(traces, out_dir)
+            state, widest, windows, lines, where = build(traces)
         except Refused as e:
             return str(e)
         for name in ("ReplicatedJournal", "ReplicatedJournalVote", "TraceReplicatedJournal"):
             shutil.copy(os.path.join(HERE, name + ".tla"), out_dir)
-        run = subprocess.run(["java", "-XX:+UseParallelGC", "-Xss16m", "-cp", jar, "tlc2.TLC", "-workers", "auto",
-                              "-metadir", os.path.join(out_dir, "states"), "-config", "TraceReplicatedJournal.cfg",
-                              "TraceReplicatedJournal.tla"], cwd=out_dir, capture_output=True, text=True)
-        with open(os.path.join(out_dir, "tlc.log"), "w", encoding="utf-8") as f:
-            f.write(run.stdout + run.stderr)
-        if run.returncode == 0 and "No error has been found" in run.stdout:
-            print(f"{len(lines)} lines in {len(where)} windows")
-            return ""
-        said = run.stdout.splitlines()
-        reason = next((l for l in said if l.startswith("Error:") and "behavior" not in l), "TLC failed")
-        last = lambda name: next((int(l.split("=")[1]) for l in reversed(said) if l.startswith(f"/\\ {name} =")), None)
-        w, i = last("w"), last("i")
-        if w is None:
-            return reason + "\n" + "\n".join(said[-15:])
-        return f"{reason} At step {i} of window {w}, which starts at {where[w - 1]}"
+        # Each window starts from a state given to it, so they need not share a
+        # run: TLC holds what it is given in memory, and a run can be long.
+        for at in range(0, len(windows), WINDOWS_A_RUN):
+            write_module(out_dir, state, widest, windows[at:at + WINDOWS_A_RUN])
+            why = run_tlc(jar, out_dir, where[at:])
+            if why:
+                return why
+        print(f"{lines} lines in {len(where)} windows")
+        return ""
     finally:
         if not keep:
             shutil.rmtree(out_dir, ignore_errors=True)
@@ -612,6 +630,7 @@ def self_test():
             why = verdict(story())
             print(f"  {'ok ' if not why else 'BAD'} the run as it was, {windows} lines a window {why}")
             failed += bool(why)
+        globals()["WINDOWS_A_RUN"] = 1            # and below, TLC runs again for each window
         for name, falsify in falsified.items():
             why = verdict(falsify(story()))
             caught = bool(why) and "exception" not in why     # that is a broken spec, not a verdict

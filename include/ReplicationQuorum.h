@@ -75,7 +75,7 @@ struct QuorumOptions {
     std::string bindAddress{"127.0.0.1"};
     uint16_t    port{0};             // 0: any; boundPort() says which
     std::vector<QuorumPeer> peers;   // the OTHER voting nodes
-    bool        journalOnly{false};  // a witness: it votes and keeps the journal, and is never elected
+    bool        journalOnly{false};  // a witness: it votes and keeps the journal
     // A checkpoint never drops a record that is not committed: it waits up to
     // `checkpointWait` for that and for the connected replicas, and is skipped
     // otherwise. Once the journal is this large only the commit is waited for.
@@ -114,6 +114,13 @@ public:
     // durably voted for it, and the record that starts the term is durable HERE.
     // That record, and all before it, are committed once CommitPoint says so.
     // Blocks for up to voteTimeout. Asked of the primary, it is true at once.
+    //
+    // Of a witness: it leads only to pass on records that no living engine has.
+    // It adds none but the one that starts its term, and opens nothing. Once an
+    // engine has them all, ask that engine: the witness votes for it and is a
+    // replica again, without a restart and without CommitPoint::deposed().
+    // Asked too early the engine is refused, and the witness gives way all the
+    // same, to its higher term: ask the witness again.
     bool requestPromotion(uint64_t& newTerm, std::string& err);
 
 private:
@@ -132,6 +139,12 @@ public:
     }
     bool truncateTo(uint64_t index, std::string& err) override { return journal_.truncateTo(index, err); }
     bool commit(uint64_t, std::string&) override { return true; }
+    bool beginTerm(uint64_t term, std::string& err) override {
+        if (!journal_.setTerm(term)) return (err = "the journal holds a higher term"), false;
+        journal_.logTermStart();
+        journal_.flush();
+        return true;
+    }
 
 private:
     Journal& journal_;

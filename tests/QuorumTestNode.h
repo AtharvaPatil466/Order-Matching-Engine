@@ -114,6 +114,7 @@ struct QuorumTestNode {
     std::string                 path;
     std::unique_ptr<Journal>    journal;
     std::unique_ptr<QuorumSink> sink;
+    std::unique_ptr<JournalOnlySink> bare;   // the witness's
     std::unique_ptr<CommitPoint> commit;
     std::unique_ptr<QuorumNode> quorum;
 
@@ -154,6 +155,7 @@ public:
         // A sync when write() asks for one: on a slow disk one a record takes minutes.
         n.journal->setMaxCommitDelay(std::chrono::nanoseconds::max());
         n.sink = std::make_unique<QuorumSink>(*n.journal);
+        n.bare = std::make_unique<JournalOnlySink>(*n.journal);
         n.commit = std::make_unique<CommitPoint>();
         QuorumOptions o = options;
         o.journalOnly = i == witness_;
@@ -161,7 +163,7 @@ public:
         o.maxBackoff = std::chrono::milliseconds(20);
         for (int k = 0; k < 3; ++k)
             if (k != i) o.peers.push_back({id(k), "127.0.0.1", link(i, k).port()});
-        n.quorum = std::make_unique<QuorumNode>(*n.journal, *n.sink, *n.commit, node(id(i).c_str()), o);
+        n.quorum = std::make_unique<QuorumNode>(*n.journal, o.journalOnly ? static_cast<ReplicationSink&>(*n.bare) : *n.sink, *n.commit, node(id(i).c_str()), o);
         std::string err;
         const bool ok = n.quorum->start(err);
         if (!ok) std::printf("%s: %s\n", id(i).c_str(), err.c_str());
@@ -174,6 +176,7 @@ public:
         n.quorum.reset();
         n.commit.reset();
         n.sink.reset();
+        n.bare.reset();
         n.journal.reset();
     }
     Link& link(int from, int to) { return links_[at(from)][at(to)]; }

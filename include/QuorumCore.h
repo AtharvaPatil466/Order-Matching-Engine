@@ -11,9 +11,11 @@
 //   Follower   takes the records of the primary of its term, or waits for one
 //   Candidate  has asked for votes in its term
 //   Primary    its journal is the log: the engine writes it, Feeds send it
+//              a witness here passes its journal on, and has nothing to add
 //   Deposed    was Primary and heard a higher term. It takes nothing, commits
 //              nothing and never leaves this state: its book may hold records
-//              that will be cut, so the process restarts. It still votes.
+//              that will be cut, so the process restarts. It still votes. A
+//              witness has no book, and is a Follower again at once.
 
 #include "Journal.h"
 #include "JournalTail.h"
@@ -54,8 +56,9 @@ public:
     enum class Role : uint8_t { Follower, Candidate, Primary, Deposed };
     using Trace = std::function<void(const std::string& line)>;
 
-    // `others`: the ids of the other voting nodes. `journalOnly`: a witness,
-    // which is never elected. All of them must outlive this.
+    // `others`: the ids of the other voting nodes. `journalOnly`: a witness. It
+    // is elected by the same rule, to hand its records to an engine that lacks
+    // them. All of them must outlive this.
     QuorumCore(Journal& journal, ReplicationSink& sink, std::string self,
                std::vector<std::string> others, bool journalOnly, Trace trace = {});
 
@@ -65,7 +68,8 @@ public:
     // Any thread:
     Role     role() const { return role_.load(std::memory_order_acquire); }
     uint64_t term() const { return term_.load(std::memory_order_acquire); }
-    // Highest index known to be committed. Never falls.
+    // Highest index known to be committed. It falls only when a witness gives
+    // way, which then knows what a restarted node does.
     uint64_t commitIndex() const { return commit_.load(std::memory_order_acquire); }
 
     // A term someone named. A higher one is made durable and taken, and deposes
@@ -100,6 +104,10 @@ public:
     // Recomputes the commit index; acked() does it too.
     void advance();
     uint64_t ackedBy(const std::string& replica) const;
+    // How far its journal may be sent and counted: what is durable. Of a
+    // witness's own records only the one that starts its term: it takes no
+    // orders, so another could only be a mistake, and stays here.
+    uint64_t shippable() const;
 
     // Why this node takes nothing more from anyone; "" while it is well.
     const std::string& fault() const { return fault_; }

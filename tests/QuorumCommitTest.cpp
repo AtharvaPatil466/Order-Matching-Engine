@@ -1,10 +1,12 @@
 // QuorumCommitTest — three QuorumNodes over real sockets: nothing is committed
 // without a quorum, a replica that stops reading holds nobody up, a primary that
 // was replaced learns it, commits nothing more and comes back as a replica, a
-// witness counts and is never elected, and strangers change nothing.
+// witness counts, and leads only to hand its records to an engine, and strangers
+// change nothing.
 
 #include "QuorumTestNode.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <set>
@@ -117,22 +119,73 @@ void aVoterLeavesTheOldPrimaryAtOnce() {
     until([&] { return t[0].commit->deposed(); });
 }
 
-void aWitnessCountsAndIsNeverElected() {
+std::vector<JournalEntry> ofTerm(const std::string& path, uint64_t term) {
+    auto all = logOf(path);
+    std::erase_if(all, [&](const JournalEntry& e) { return e.term != term; });
+    return all;
+}
+
+bool holdsOrder(const std::string& path, uint64_t id) {
+    const auto all = logOf(path);
+    return std::any_of(all.begin(), all.end(), [&](const JournalEntry& e) { return e.orderId == id; });
+}
+
+// The case a witness is elected for: what it and a primary that died have
+// acknowledged, the other engine lacks, so the vote refuses that engine.
+void aWitnessHandsItsRecordsToAnEngine() {
     Trio t("witness", 2);
-    uint64_t term = 0;
-    std::string err;
-    assert(!t[2].quorum->requestPromotion(term, err) && err.find("journal only") != std::string::npos);
-    assert(t[2].quorum->status().term == 1 && "a refused promotion took a term");
     t.promote(0);
     t.alone(1, State::Cut);
     t[0].write(1, 5);
-    until([&] { return t[0].committed() == 6; });
-    // The other book is behind, and the witness knows it.
-    t.alone(0, State::Cut);
+    until([&] { return t[0].committed() == 6; });   // the witness counts
+    t.halt(0);
     t.set(1, 2, State::Up);
-    assert(t[1].journal->durableIndex() < 6);
-    assert(!t[1].quorum->requestPromotion(term, err) &&
-           err.find("may be committed") != std::string::npos);
+    uint64_t term = 0;
+    std::string err;
+    assert(!t[1].quorum->requestPromotion(term, err) && err.find("may be committed") != std::string::npos);
+
+    const uint64_t passing = t.promote(2);
+    until([&] { return t[2].committed() == t[2].journal->lastIndex() &&
+                       t[1].journal->durableIndex() == t[2].journal->lastIndex(); });
+    const auto leads = t[2].quorum->status();
+    assert(leads.role == ReplicationStatus::Role::Primary && leads.journalOnly && leads.durableIndex == 7);
+
+    assert(t.promote(1) > passing);
+    until([&] { return t[1].committed() == t[1].journal->lastIndex(); });
+    until([&] { return t[2].quorum->status().peer == "b"; });
+    assert(!t[2].commit->deposed() && t[2].quorum->status().role == ReplicationStatus::Role::Standby &&
+           "a witness that gave way is a witness again");
+    // And votes again, in the same process: for the engine that comes back.
+    t.boot(0);
+    t.set(0, 1, State::Up);
+    t.set(0, 2, State::Up);
+    t.settle(1);
+    t.halt(1);
+    t.promote(0);
+    until([&] { return t[0].committed() == t[0].journal->lastIndex(); });
+    t.boot(1);
+    t.settle(0);
+    for (int i = 0; i < 3; ++i) t.halt(i);
+    sameLogs(pathsOf(t));
+    for (uint64_t id = 1; id <= 5; ++id) assert(holdsOrder(t[0].path, id) && "an acked order was lost");
+    const auto own = ofTerm(t[1].path, passing);
+    assert(own.size() == 1 && own[0].entryType == JournalEntry::Type::TermStart);
+}
+
+// Nothing in a witness writes an order. If something did, it would go nowhere.
+void aWitnessThatLeadsTradesNothing() {
+    Trio t("idle", 2);
+    t.promote(2);
+    t.settle(2);
+    addOrder(*t[2].journal, 77);
+    t[2].journal->flush();
+    assert(t[2].journal->durableIndex() == 2);
+    t.promote(1);   // it lacks nothing that counts
+    t.settle(1);
+    assert(t[2].committed() == 2);
+    for (int i = 0; i < 3; ++i) t.halt(i);
+    sameLogs(pathsOf(t));
+    assert(!holdsOrder(t[1].path, 77) && !holdsOrder(t[2].path, 77));
 }
 
 void noQuorumNoPromotion() {
@@ -235,8 +288,10 @@ int main() {
     std::puts("a replaced primary steps down: ok");
     aVoterLeavesTheOldPrimaryAtOnce();
     std::puts("a voter leaves the old primary at once: ok");
-    aWitnessCountsAndIsNeverElected();
-    std::puts("a witness counts: ok");
+    aWitnessHandsItsRecordsToAnEngine();
+    std::puts("a witness hands its records to an engine: ok");
+    aWitnessThatLeadsTradesNothing();
+    std::puts("a witness that leads trades nothing: ok");
     noQuorumNoPromotion();
     std::puts("no quorum, no promotion: ok");
     strangersChangeNothing();

@@ -1216,9 +1216,11 @@ public:
 
     // The append rule (commit once the oldest entry has waited the commit
     // delay) for a writer that is idling and so has no append to apply it.
-    void commitIfDue() {
-        if (!batch_.empty() && now() - batch_.front().timestamp >= maxCommitDelay_)
-            commitPending();
+    // True if it did.
+    bool commitIfDue() {
+        if (batch_.empty() || now() - batch_.front().timestamp < maxCommitDelay_) return false;
+        commitPending();
+        return true;
     }
 
     // Cut a torn final write found at open (JRN-2, roadmap D2): fewer bytes

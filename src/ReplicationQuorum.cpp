@@ -12,6 +12,7 @@
 
 #include "ReplicationQuorum.h"
 
+#include "QuorumCopy.h"
 #include "QuorumCore.h"
 #include "ReplicationConn.h"
 #include "StructuredLog.h"
@@ -37,6 +38,8 @@ constexpr int kMaxRounds = 3;
 // A peer that cannot be reached may not keep this node from the next one.
 constexpr milliseconds kDialLimit{2000};
 constexpr milliseconds kAnnounce{1000};
+// After a copy that failed here, a full disk say.
+constexpr milliseconds kCopyRetry{5000};
 // ponytail: a peer that floods the port can keep others out for peerTimeout;
 // only peers with a certificate reach it (docs/Runbook.md, the sidecar).
 constexpr size_t kMaxConnections = 16;
@@ -132,6 +135,7 @@ struct QuorumNode::Impl {
         bool       connected{false};
         uint64_t   acked{0};
         uint64_t   connection{0};   // the newest one; an older one ends itself
+        Clock::time_point copiedUntil{};   // it has the files and is starting again
     };
     struct Session {
         std::thread       thread;
@@ -306,7 +310,8 @@ struct QuorumNode::Impl {
         const auto frame = conn.await(options.peerTimeout, why);
         repl::Hello hello;
         if (!frame) return refused("no handshake: " + why);
-        if ((frame->type != FrameType::Join && frame->type != FrameType::VoteRequest) ||
+        if ((frame->type != FrameType::Join && frame->type != FrameType::VoteRequest &&
+             frame->type != FrameType::Ask) ||
             !decode(frame->payload, hello)) {
             refused("no handshake: the first frame is neither a Join nor a VoteRequest");
             return conn.refuse(0, "this node is one of a quorum and takes a Join or a VoteRequest");
@@ -319,6 +324,7 @@ struct QuorumNode::Impl {
             return conn.refuse(member ? core.term() : 0, why);
         }
         if (frame->type == FrameType::VoteRequest) return vote(conn, hello);
+        if (frame->type == FrameType::Ask) return tell(conn);
 
         hear(hello.term);
         uint64_t term;
@@ -350,6 +356,23 @@ struct QuorumNode::Impl {
         linkLog("lost", hello.nodeId, why);
     }
 
+    // To a node with an empty disk.
+    void tell(Conn& conn) {
+        LogPosition last;
+        std::string why;
+        uint64_t term;
+        bool ok, blank;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            ok = core.lastDurable(last, why);
+            term = core.term();
+            blank = core.blank();
+        }
+        if (!ok) return conn.refuse(term, why);
+        conn.lastWords(encode(blank ? FrameType::TellBlank : FrameType::Tell,
+                              helloOf(identity(), term, last, 0)));
+    }
+
     void vote(Conn& conn, const repl::Hello& hello) {
         std::string why;
         bool yes;
@@ -377,6 +400,7 @@ struct QuorumNode::Impl {
         repl::Append message;
         auto sentAt = Clock::now();
         uint64_t toldIt = 0;   // the commit index of the last message
+        std::unique_ptr<CopySource> copy;   // it is sent the files, and starts again
         while (!stop.raised()) {
             peer.wake.arm();
             const bool open = conn.pull();
@@ -408,8 +432,29 @@ struct QuorumNode::Impl {
 
             bool more = false;
             const auto since = Clock::now() - sentAt;
-            if (conn.idle()) {
+            if (copy) {
+                if (conn.idle() && !copy->done()) {
+                    auto chunk = copy->next(why);
+                    if (chunk.empty()) return conn.refuse(term, why);
+                    conn.queue(std::move(chunk));
+                    more = true;
+                }
+                std::lock_guard<std::mutex> lock(statusMu);
+                if (copy->done()) peer.copiedUntil = Clock::now() + options.copyGrace;
+            } else if (conn.idle()) {
                 auto got = feed.next(term, committed, durable, kMaxBatchRecords, message, why);
+                if (got == QuorumFeed::Next::Copy) {
+                    linkLog("sends its files to", peer.at.nodeId, why);
+                    why.clear();
+                    if (auto from = CopySource::open(journal.path(), options.reportStore, term, committed, why))
+                        copy = std::make_unique<CopySource>(std::move(*from));
+                    if (copy) {
+                        conn.queue(encode(copy->begin()));
+                        more = true;
+                    } else {
+                        got = QuorumFeed::Next::Failed;
+                    }
+                }
                 if (got == QuorumFeed::Next::Failed) {
                     refused(peer.at.nodeId + " cannot follow: " + why);
                     return conn.refuse(term, why);
@@ -455,6 +500,7 @@ struct QuorumNode::Impl {
                 hear(refusal.term);
                 return false;
             }
+            if (frame.type == FrameType::CopyAck) continue;   // that it came says that the peer lives
             if (frame.type != FrameType::AppendReply || !decode(frame.payload, reply) ||
                 (reply.matched && reply.at.index > feed.sent().index)) {
                 why = "it sent an answer that cannot be: sent through " + num(feed.sent().index);
@@ -492,6 +538,13 @@ struct QuorumNode::Impl {
                 stop.waitFor(kStalledPoll);
                 continue;
             }
+            if (!core.heardAll()) {
+                askAll();
+                if (!core.heardAll()) {
+                    stop.waitFor(options.maxBackoff);
+                    continue;
+                }
+            }
             const QuorumPeer& peer = options.peers[turn++ % options.peers.size()];
             const int fd = dial(peer.host, peer.port, std::min(kDialLimit, options.peerTimeout), stop);
             if (fd >= 0) {
@@ -502,6 +555,42 @@ struct QuorumNode::Impl {
                 stop.waitFor(backoff);
                 backoff = std::min(backoff * 2, options.maxBackoff);
             }
+        }
+    }
+
+    // This node's disk is empty: every other node's term, before it follows one.
+    void askAll() {
+        std::string missing;
+        for (const QuorumPeer& peer : options.peers) {
+            std::string why = "not reached";
+            const int fd = dial(peer.host, peer.port, std::min(kDialLimit, options.peerTimeout), stop);
+            if (fd >= 0) {
+                Conn conn(fd, stop);
+                conn.queue(encode(FrameType::Ask, helloOf(identity(), core.term(), {}, 0)));
+                const auto frame = conn.await(std::min(kDialLimit, options.peerTimeout), why);
+                repl::Hello hello;
+                repl::Refuse refusal;
+                bool member = false;
+                if (frame && frame->type == FrameType::Refuse && decode(frame->payload, refusal))
+                    why = refusal.reason;
+                else if (frame && (frame->type == FrameType::Tell || frame->type == FrameType::TellBlank) &&
+                         decode(frame->payload, hello) && (why = strangeness(hello, member)).empty() &&
+                         hello.nodeId == peer.nodeId) {
+                    const bool blank = frame->type == FrameType::TellBlank;
+                    std::lock_guard<std::mutex> lock(mu);
+                    if (!core.told(peer.nodeId, hello.term, hello.last, blank, why)) return;
+                    if (!core.blank()) break;
+                    if (blank) why = "its disk is empty too";
+                }
+            }
+            if (!why.empty()) missing += "; " + peer.nodeId + ": " + why;
+        }
+        if (core.heardAll()) {
+            std::lock_guard<std::mutex> lock(statusMu);
+            lastRefusal.clear();
+        } else {
+            refused("its disk is empty, and it follows and votes only once every other node has told it its "
+                    "term" + missing);
         }
     }
 
@@ -591,6 +680,7 @@ struct QuorumNode::Impl {
     // `term`: of the primary at the other end.
     void receive(Conn& conn, const QuorumPeer& peer, uint64_t term, std::string& why) {
         repl::Frame frame;
+        std::optional<CopyTarget> copy;
         while (!stop.raised()) {
             newTerm.arm();
             if (core.role() != QuorumCore::Role::Follower) {
@@ -620,6 +710,18 @@ struct QuorumNode::Impl {
                     refused(peer.nodeId + " refused this node: " + refusal.reason);
                     return hear(refusal.term);
                 }
+                if (frame.type == FrameType::CopyBegin || frame.type == FrameType::CopyData) {
+                    if (any && !takeOne(conn, peer, all, why)) return;
+                    any = false;
+                    if (!takeCopy(conn, peer, frame, copy, why)) {
+                        refused("takes no files of " + peer.nodeId + ": " + why);
+                        conn.refuse(core.term(), why);
+                        copy.reset();
+                        stop.waitFor(kCopyRetry);
+                        return;
+                    }
+                    continue;
+                }
                 if (frame.type != FrameType::Append || !decode(frame.payload, one)) {
                     why = "it sent what is not an Append";
                     return;
@@ -643,6 +745,44 @@ struct QuorumNode::Impl {
             conn.wait(kStalledPoll, newTerm.fd());
         }
         why = "stopped";
+    }
+
+    // A piece of the primary's files. With the last one they replace this
+    // node's, and the process ends.
+    bool takeCopy(Conn& conn, const QuorumPeer& peer, const repl::Frame& frame,
+                  std::optional<CopyTarget>& copy, std::string& why) {
+        const auto may = [&](const repl::CopyBegin& b) {
+            std::lock_guard<std::mutex> lock(mu);
+            return core.mayCopy(peer.nodeId, b, why);
+        };
+        if (frame.type == FrameType::CopyBegin) {
+            repl::CopyBegin b;
+            if (copy || !decode(frame.payload, b)) return (why = "it sent what is not a CopyBegin"), false;
+            if (!options.restart)
+                return (why = "a copy of the primary's journal is needed, and this node takes none"), false;
+            if (!options.journalOnly && options.reportStore.empty() != (b.storeBytes == b.kNoStore))
+                return (why = "a copy of the primary's journal is needed, and one of the two has no report "
+                              "store: an engine that trades has to lead"), false;
+            if (!may(b)) return false;
+            linkLog("takes the files of", peer.nodeId, "its journal through record " + num(b.through.index));
+            copy.emplace(journal.path(), options.reportStore, b);
+        } else if (!copy || !copy->write(frame.payload, why)) {
+            if (why.empty()) why = "it sent files without a CopyBegin";
+            return false;
+        }
+        conn.queue(repl::encodeCopyAck(copy->received()));
+        if (!copy->whole()) return true;
+        if (!copy->check(why)) return false;
+        std::lock_guard<std::mutex> lock(mu);   // no vote, and no write, from here to the end
+        if (!core.mayCopy(peer.nodeId, copy->begin(), why)) return false;
+        core.leaveForCopy(peer.nodeId, copy->begin());
+        if (!copy->install(why)) {
+            std::fprintf(stderr, "[Quorum] %s: %s.\n", self.nodeId.c_str(), why.c_str());
+        } else {
+            core.trace("Copy", ",\"from\":\"" + peer.nodeId + "\",\"i\":" + num(copy->begin().through.index));
+        }
+        options.restart();   // also when a rename failed: what is on the disk is whole either way
+        return (why = "this node has the primary's files and has to restart"), false;
     }
 
     // Records that follow on each other are written with one sync.
@@ -783,7 +923,7 @@ struct QuorumNode::Impl {
         const auto wanted = [&] {   // by a connected replica
             return journal.bytesOnDisk() < options.checkpointHoldBytes &&
                    std::any_of(peers.begin(), peers.end(), [&](const auto& p) {
-                       return p->connected && p->acked < index;
+                       return p->acked < index && (p->connected || Clock::now() < p->copiedUntil);
                    });
         };
         while (!stopping && Clock::now() < deadline && (index > core.commitIndex() || wanted()))
@@ -823,6 +963,7 @@ bool QuorumNode::start(std::string& err) {
     }
     if (!i.stop.open() || !i.newTerm.open()) return (err = std::string("replication: no pipe: ") + std::strerror(errno)), false;
     if (!syncOpenedFile(i.journal, err)) return false;
+    CopyTarget::discard(i.journal.path(), i.options.reportStore);
     {
         std::lock_guard<std::mutex> lock(i.mu);
         if (!i.core.start(err)) return false;
@@ -886,6 +1027,7 @@ ReplicationStatus QuorumNode::status() const {
     s.term = i.core.term();
     s.higherTermSeen = role == QuorumCore::Role::Deposed;
     s.journalOnly = i.options.journalOnly;
+    s.blank = i.core.blank();
     s.committedIndex = i.core.commitIndex();
     s.durableIndex = i.journal.durableIndex();
     std::lock_guard<std::mutex> lock(i.statusMu);

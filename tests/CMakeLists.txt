@@ -45,6 +45,8 @@ target_link_libraries(UnitTests PRIVATE OrderMatcher gtest_main)
 # unrelated to the change under test, and a lane that goes red at random is
 # a lane people stop reading.
 include(GoogleTest)
+# LABELS goes last in these: CMake 3.28 (Ubuntu 24.04) splits "a\;b" and drops what
+# follows it, a TIMEOUT or a RESOURCE_LOCK too. It keeps the first label only.
 gtest_discover_tests(UnitTests
     DISCOVERY_TIMEOUT 60
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
@@ -86,7 +88,7 @@ gtest_discover_tests(BenchmarkRegression
     # so these must not run concurrently with other ctest tests under -j — CPU
     # contention inflates p99 past the bar and false-fails (same principle as the
     # Debug+FI gate above: only measure/enforce in the calibrated configuration).
-    PROPERTIES LABELS "project\;benchmark-regression" RUN_SERIAL TRUE)
+    PROPERTIES RUN_SERIAL TRUE LABELS "project\;benchmark-regression")
 
 # The p99 thresholds are calibrated for an optimized Release build on x86 bare
 # metal. Debug is 3-5x slower and fault injection adds hot-path overhead, so the
@@ -1165,6 +1167,18 @@ enable_assertions(QuorumCommitTest)
 add_test(NAME QuorumCommitTest COMMAND QuorumCommitTest)
 set_tests_properties(QuorumCommitTest PROPERTIES TIMEOUT 300 LABELS "project;recovery")
 
+add_executable(QuorumCopyTest QuorumCopyTest.cpp)
+target_link_libraries(QuorumCopyTest PRIVATE OrderMatcher)
+enable_assertions(QuorumCopyTest)
+add_test(NAME QuorumCopyTest COMMAND QuorumCopyTest)
+set_tests_properties(QuorumCopyTest PROPERTIES TIMEOUT 60 LABELS "project;recovery")
+
+add_executable(RejoinAfterCheckpointTest RejoinAfterCheckpointTest.cpp)
+target_link_libraries(RejoinAfterCheckpointTest PRIVATE OrderMatcher)
+enable_assertions(RejoinAfterCheckpointTest)
+add_test(NAME RejoinAfterCheckpointTest COMMAND RejoinAfterCheckpointTest)
+set_tests_properties(RejoinAfterCheckpointTest PROPERTIES TIMEOUT 300 LABELS "project;recovery")
+
 add_executable(VoteDurabilityTest VoteDurabilityTest.cpp)
 target_link_libraries(VoteDurabilityTest PRIVATE OrderMatcher ${CMAKE_DL_LIBS})
 enable_assertions(VoteDurabilityTest)
@@ -2096,7 +2110,7 @@ gtest_discover_tests(TraceValidationTest
     NO_PRETTY_VALUES
     DISCOVERY_TIMEOUT 60
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
-    PROPERTIES LABELS "project\;unit" TIMEOUT 300)
+    PROPERTIES TIMEOUT 300 LABELS "project\;unit")
 
 # The test-side ITCH subscriber (ItchFeedClient.h) against the library feed and
 # hand-built frames: rebuilds books, recovers dropped datagrams over SoupBinTCP,
@@ -2107,7 +2121,7 @@ enable_assertions(ItchFeedClientTest)
 gtest_discover_tests(ItchFeedClientTest
     DISCOVERY_TIMEOUT 60
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
-    PROPERTIES LABELS "project\;protocol\;recovery" TIMEOUT 30)
+    PROPERTIES TIMEOUT 30 LABELS "project\;protocol\;recovery")
 
 # A late joiner can get the book: the feed-side mirror built from the feed's
 # own messages, the SoupBinTCP snapshot service, and both through ItchVenueFeed.
@@ -2118,7 +2132,7 @@ enable_assertions(ItchSnapshotTest)
 gtest_discover_tests(ItchSnapshotTest
     DISCOVERY_TIMEOUT 60
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
-    PROPERTIES LABELS "project\;protocol\;recovery" TIMEOUT 60)
+    PROPERTIES TIMEOUT 60 LABELS "project\;protocol\;recovery")
 
 # OrderEngine's --itch-* flags fail closed: validateItchFeed rule by rule, then
 # the binary refusing bad values from flags and the environment, naming the flag.
@@ -2131,7 +2145,7 @@ enable_assertions(OrderEngineItchFlagsTest)
 gtest_discover_tests(OrderEngineItchFlagsTest
     DISCOVERY_TIMEOUT 60
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
-    PROPERTIES LABELS "project\;security" TIMEOUT 60)
+    PROPERTIES TIMEOUT 60 LABELS "project\;security")
 
 # What clients and subscribers go through when the primary is replaced: two
 # engines and a witness, real processes (docs/HighAvailability.md 11, phase 3).
@@ -2146,7 +2160,7 @@ enable_assertions(FailoverClientsTest)
 gtest_discover_tests(FailoverClientsTest
     DISCOVERY_TIMEOUT 60
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
-    PROPERTIES LABELS "project\;recovery" TIMEOUT 180 RESOURCE_LOCK failover_client_ports)
+    PROPERTIES TIMEOUT 180 RESOURCE_LOCK failover_client_ports LABELS "project\;recovery")
 
 # The ITCH feed of the shipped binary, end to end (OrderEngineItchFeedTest.cpp):
 # the client's rebuilt book equals /book, a restart continues the sequence and
@@ -2162,7 +2176,7 @@ enable_assertions(OrderEngineItchFeedTest)
 gtest_discover_tests(OrderEngineItchFeedTest
     DISCOVERY_TIMEOUT 60
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
-    PROPERTIES LABELS "project\;integration\;protocol\;recovery" TIMEOUT 120)
+    PROPERTIES TIMEOUT 120 LABELS "project\;integration\;protocol\;recovery")
 
 # Tier 2 of the binary's ITCH feed, end to end (OrderEngineItchTier2Test.cpp):
 # a late joiner from --itch-snapshot-port equals /book, --itch-store serves the
@@ -2178,7 +2192,7 @@ enable_assertions(OrderEngineItchTier2Test)
 gtest_discover_tests(OrderEngineItchTier2Test
     DISCOVERY_TIMEOUT 60
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
-    PROPERTIES LABELS "project\;integration\;protocol\;recovery" TIMEOUT 120)
+    PROPERTIES TIMEOUT 120 LABELS "project\;integration\;protocol\;recovery")
 
 # Lane standby: a standby holds what a primary cut at the same record holds:
 # books, positions, kill switches and report streams; and stops when it cannot.

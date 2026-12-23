@@ -54,6 +54,9 @@ public:
     }
     uint16_t port() const { return port_; }
     void to(uint16_t target) { target_ = target; }
+    // Cut once this many more bytes have passed, both ways together.
+    void cutAfter(int64_t bytes) { left_ = bytes; }
+    bool isCut() const { return state_ == State::Cut; }
     void set(State s) {
         state_ = s;
         const uint64_t seen = turns_;   // what was under way is over
@@ -95,9 +98,13 @@ private:
         }
         for (const Pair& p : pairs) drop(p);
     }
-    static bool move(int from, int to) {
+    bool move(int from, int to) {
         uint8_t buf[65536];
         const ssize_t n = ::recv(from, buf, sizeof buf, 0);
+        if (n > 0 && left_ >= 0 && (left_ -= n) < 0) {
+            state_ = State::Cut;
+            return false;
+        }
         return n > 0 && sendAll(to, buf, static_cast<size_t>(n));
     }
 
@@ -106,6 +113,7 @@ private:
     std::atomic<uint16_t> target_{0};
     std::atomic<State> state_{State::Up};
     std::atomic<uint64_t> turns_{0};
+    std::atomic<int64_t> left_{-1};
     std::atomic<bool> stop_{false};
     std::thread thread_;
 };

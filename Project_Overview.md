@@ -210,6 +210,7 @@ What that leaves:
   - A replica applies, reports and checkpoints only committed records, and is never cut below them. After a vote it opens only once its new term's first record is committed. <!-- claim:replica-committed-only -->
   - `--peers` names the other two nodes and `--journal-only` makes a node a witness; an even, repeated, half-given or unsafe set refuses to boot. <!-- claim:quorum-flags-refused --> The Runbook's procedures run on three real nodes: with two gone no order is acknowledged and one node back releases it, and a hung primary that was replaced exits 75 and follows. <!-- claim:quorum-rehearsed -->
   - Clients and subscribers go on with the next primary (phase 3). Its feed is a session of its own, named by the term and numbered from 1, so no number is used twice; a client resumes its reports with no gap and no repeat; and of its unanswered orders it can tell the committed from those that never will be, and send only the latter again. <!-- claim:failover-clients --> `deploy/ha/keepalived.conf` keeps one address for clients on the node that trades.
+  - A node that was down while the primary's checkpoints dropped what it lacks gets the primary's files by itself and restarts on them (phase 4). <!-- claim:rejoin-by-copy --> One that lost its disk is started again empty, under its old id: it elects nobody and makes up no quorum until the other two have answered it and it has what the primary has. <!-- claim:empty-disk -->
   - `scripts/chaos_ha.sh` puts three nodes under load, kills, stops, cuts off and slows them, stalls their disks and promotes under them; then it checks everything the clients were told against every node's files, and TLC checks every node's trace against `spec/ReplicatedJournalVote.tla`. CI runs five minutes of it on every push and an hour of new seeds each night. The same checker fails the asynchronous pair.
 - **Docker.** The image loads `config/engine.conf.example` and journals to a volume; compose publishes TLS only: order entry on 9443 and, on the host's loopback, the admin port on 8443, both through its `tls-sidecar` service, which runs as uid 10001 in the engine's network namespace; the engine's own 9001 and 8080 stay on loopback there. CI's compose job (`scripts/compose_smoke.sh`) starts the shipped file, trades over TLS, finds 9001 and 8080 closed from the host and from another container, and rotates the certificate.
 - **Runbook.** `docs/Runbook.md`. A CI job, `runbook-smoke`, runs its bash blocks; it passed on the pull request at `88b8e32`.
@@ -418,8 +419,8 @@ Each lane of this round chose a rule where the review did not settle one. They a
 3. Every node with peers starts as a replica, so a cluster stopped as a whole needs one promotion to trade again.
 4. A node that finds a committed record contradicted stops taking anything and needs an operator. It means a quorum was broken from outside: a journal copied by hand, a term file deleted.
 5. A term is believed only from a node that names this cluster and is one of this node's peers. Its certificate is the sidecar's to check; nothing ties the certificate to the node id.
-6. A witness's journal is never checkpointed, since it has no book to write one from, and grows until it is replaced by a copy (phase 4).
-7. A checkpoint waits for the commit index without exception, and for connected replicas until the journal reaches the size at which phase 1 stops waiting too. A replica behind the checkpoint needs a copy until phase 4.
+6. A witness's journal is never checkpointed, since it has no book to write one from, and grows until its node is replaced on an empty disk (Runbook §10).
+7. A checkpoint waits for the commit index without exception, and for connected replicas until the journal reaches the size at which phase 1 stops waiting too. A replica behind the checkpoint is sent the primary's files (phase 4).
 8. With two engines and a witness, a primary that dies may leave the witness ahead of the other engine, which the vote then refuses. The witness may be elected to hand its records over (the author's decision, 2026-12-23; `docs/HighAvailability.md` §4.1): it leads by the ordinary vote, writes only the record that starts its term, and gives way to any later term. Each step is an operator's promotion.
 
 **Lane gate** (phase 2: nothing leaves above the commit index; `docs/HighAvailability.md` §5.2)
@@ -442,7 +443,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 5. The fault proxy never reorders within a connection, because TCP does not. `QuorumModelTest` covers reordered messages.
 6. The faults act on processes on one host, through loopback, not on containers: a stall, a signal and a cut are then exact in time, and the run needs no privileges. Clock jumps are not injected; the protocol reads no wall clock.
 7. A commit index may be behind what could be committed. The model's `Commit` allows it, as every implementation does.
-8. When a checkpoint has passed a node that was down, the chaos harness replaces it with a copy of the primary, as the Runbook has an operator do until phase 4, and says how often. Such a node keeps its own term file, because a copy of the primary's would forget whom it voted for.
+8. When a checkpoint has passed a node that was down, the node takes the primary's files (phase 4) and the summary says how often. The harness used to copy them, as an operator did.
 
 **Phase 3** (clients and market data across a failover; `docs/HighAvailability.md` §11)
 1. Every node that replicates names its feed's session by the term, a phase 1 pair too, so `--itch-session` is at most four characters there (six digits follow) and a longer one refuses to boot. The alternative, continuing one session, needs numbers derived from the journal and a store on every node.
@@ -450,6 +451,11 @@ Each lane of this round chose a rule where the review did not settle one. They a
 3. A login's Ack carries the term in `sequenceId`, which was always 0 there. A client that ignores it works as before.
 4. An order nobody answered is sent again only under a later term, by the client: the engine keeps no memory of finished order ids, so it cannot refuse a second use of one.
 5. The floating address follows `/readyz` and keepalived elects nothing. A cut-off primary keeps it until an order has waited a second for the quorum.
+
+**Phase 4** (catching up and replacing a node; `docs/HighAvailability.md` §5.5, §11)
+1. A replica that a checkpoint has passed takes the primary's journal and report store by itself, whole, and ends with exit code 75 to start on them. Exchanging the books of a running engine is the alternative.
+2. A node that finds neither journal nor term file takes its disk for a lost one, and neither votes nor counts until both others have answered and it has what the primary has. So a new cluster's first promotion waits for all three nodes. A flag for the first start would avoid that, and lose acknowledged orders if it were set on a replaced node.
+3. A replaced node keeps its node id. The set of nodes is still fixed by `--peers` and changes only with a restart of all.
 
 ---
 
@@ -524,7 +530,7 @@ Open on this commit.
 - Trace validation is sampled, limited to limit orders and their amendments, and drives `OrderBook` only.
 
 **High availability (lane ha)**
-- Losing the primary's host stops trading until somebody promotes another node: nothing elects one by itself. In a quorum (`--peers`) no acknowledged order is lost by it, and with a witness it can take two promotions (Runbook §10). In a pair, orders acknowledged and not yet shipped are lost and nothing but the operator stops the old primary. Without either, trading stops until the journal is recovered on another machine. A client is not told which node is the primary, and a node behind a checkpoint, or new, is copied by hand (phases 3 to 5 of `docs/HighAvailability.md`).
+- Losing the primary's host stops trading until somebody promotes another node: nothing elects one by itself. In a quorum (`--peers`) no acknowledged order is lost by it, and with a witness it can take two promotions (Runbook §10). In a pair, orders acknowledged and not yet shipped are lost and nothing but the operator stops the old primary. Without either, trading stops until the journal is recovered on another machine. In a pair, a standby behind a checkpoint, or new, is copied by hand. In a quorum one disk may be lost at a time: two empty nodes wait for each other until an operator copies the third's files. Which nodes there are changes only with a restart of all (`docs/HighAvailability.md` §11).
 
 **Research**
 - The BCS paper's Exp 4 does not reproduce on the current engine, and its headline is gross of fees (§8).

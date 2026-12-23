@@ -10,6 +10,7 @@ from pathlib import Path
 
 RECORD_BYTES = 150          # sizeof(JournalEntry); term at 130, logIndex at 138
 HELLO, WELCOME, REFUSE, BATCH, ACK, JOIN, VOTE_REQUEST, VOTE_GRANT, APPEND, APPEND_REPLY = range(1, 11)
+COPY_BEGIN, COPY_DATA, COPY_ACK, ASK, TELL, TELL_BLANK = range(11, 17)
 
 
 def hello(cluster=b"venue", node=b"a"):
@@ -51,7 +52,15 @@ SEEDS = {
     "append_wrong_count": (APPEND, append(9, [record(1)])),
     "append_reply": (APPEND_REPLY, struct.pack(">QQQI", 1, 3, 0, 1)),
     "append_reply_not_a_bool": (APPEND_REPLY, struct.pack(">QQQI", 1, 3, 0, 2)),
-    "unknown_type": (11, b"x"),
+    "copy_begin": (COPY_BEGIN, struct.pack(">7Q", 2, 3, 1, 9, 2, 4096, 512)),
+    "copy_begin_no_store": (COPY_BEGIN, struct.pack(">7Q", 2, 3, 1, 9, 2, 4096, 2**64 - 1)),
+    "copy_begin_ends_early": (COPY_BEGIN, struct.pack(">7Q", 2, 9, 2, 3, 1, 4096, 512)),
+    "copy_data": (COPY_DATA, bytes(200)),
+    "copy_ack": (COPY_ACK, struct.pack(">Q", 200)),
+    "ask": (ASK, hello(node=b"c")),
+    "tell": (TELL, hello(node=b"a")),
+    "tell_blank": (TELL_BLANK, hello(node=b"b")),
+    "unknown_type": (17, b"x"),
 }
 
 

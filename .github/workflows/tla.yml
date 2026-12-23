@@ -22,6 +22,9 @@ name: TLA+ Model Checking
 #                        must fail.
 #   - ReplicatedJournalVote: the same with the vote in the engine's steps. Four
 #                        broken votes and one witness must fail.
+#   - ReplicatedJournalReplace: that, with a voter whose disk is lost and
+#                        replaced by an empty one. Four broken rules and two
+#                        witnesses must fail.
 #     Real nodes' traces are held to it by spec/replication_trace.py, in the
 #     chaos runs (scripts/chaos_ha.sh); here its self-test runs: a hand-written
 #     run passes and each falsified copy is refused.
@@ -100,7 +103,7 @@ jobs:
         working-directory: spec
         run: ./check.sh MatchingEngine MatchingEngineDeep.cfg
 
-      - name: Check ReplicatedJournal (two bounds, seconds each) and the vote (two, a minute or two)
+      - name: Check ReplicatedJournal (two bounds, seconds each), the vote (two, a minute or two) and a lost disk
         working-directory: spec
         run: |
           set -e
@@ -110,6 +113,7 @@ jobs:
           ./check.sh ReplicatedJournalVote ReplicatedJournalVoteTerms.cfg
           ./check.sh ReplicatedJournalVote ReplicatedJournalVoteHandover.cfg
           ./check.sh ReplicatedJournalVote ReplicatedJournalVoteHandover2.cfg
+          ./check.sh ReplicatedJournalReplace
 
       - name: Replication trace validation refuses what the spec does not allow
         working-directory: spec
@@ -121,7 +125,7 @@ jobs:
           fail=0
           while read -r cfg expect; do
             set +e
-            case "$cfg" in ReplicatedJournalVote*) module=ReplicatedJournalVote ;; *) module=ReplicatedJournal ;; esac
+            case "$cfg" in ReplicatedJournalReplace*) module=ReplicatedJournalReplace ;; ReplicatedJournalVote*) module=ReplicatedJournalVote ;; *) module=ReplicatedJournal ;; esac
             ./check.sh "$module" "$cfg" > "$cfg.log" 2>&1
             status=$?
             set -e
@@ -152,6 +156,12 @@ jobs:
           ReplicatedJournalVoteWitness.cfg Invariant NoAckAfterFailover is violated
           ReplicatedJournalVoteBrokenWitnessTrades.cfg Invariant WitnessNeverTrades is violated
           ReplicatedJournalVoteHandoverReached.cfg Invariant NoHandover is violated
+          ReplicatedJournalReplaceBrokenVotes.cfg Invariant AckedSurvives is violated
+          ReplicatedJournalReplaceBrokenAsksOne.cfg Invariant AckedSurvives is violated
+          ReplicatedJournalReplaceBrokenGoal.cfg Invariant AckedSurvives is violated
+          ReplicatedJournalReplaceBrokenEmpty.cfg Invariant AckedSurvives is violated
+          ReplicatedJournalReplaceReached.cfg Invariant NoElectionAfterLoss is violated
+          ReplicatedJournalReplaceNew.cfg Invariant NewNeverActs is violated
           EOF
           exit "$fail"
 

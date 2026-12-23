@@ -5,7 +5,12 @@
 #include "StructuredLog.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
+
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace OrderMatcher {
 
@@ -40,6 +45,56 @@ bool LogTerms::lastWithin(LogPosition limit, LogPosition& out, std::string& err)
     return true;
 }
 
+// ── An empty disk ───────────────────────────────────────────────────────────
+
+namespace {
+std::string blankMark(const std::string& journalPath) { return journalPath + ".blank"; }
+}  // namespace
+
+bool markIfBlank(const std::string& journalPath, std::string& err) {
+    struct stat st{};
+    if ((::stat(journalPath.c_str(), &st) == 0 && st.st_size > 0) ||
+        ::access((journalPath + ".term").c_str(), F_OK) == 0)
+        return true;
+    if (const char* what = replaceFileDurably(blankMark(journalPath), "ob-blank v1\n")) {
+        err = blankMark(journalPath) + ": " + what + ": " + std::strerror(errno);
+        return false;
+    }
+    return true;
+}
+
+bool QuorumCore::cure(const char* why, std::string& err) {
+    const std::string mark = blankMark(journal_.path());
+    if ((::unlink(mark.c_str()) != 0 && errno != ENOENT) || !Journal::syncDirOf(mark)) {
+        err = "cannot remove " + mark + ": " + std::strerror(errno);
+        return false;
+    }
+    blank_.store(false, std::memory_order_release);
+    std::fprintf(stderr, "[Quorum] %s votes from here on: %s.\n", self_.c_str(), why);
+    obSink().log(obEvent("quorum.votes_again").kv("node", self_).kv("why", why));
+    return true;
+}
+
+bool QuorumCore::told(const std::string& from, uint64_t term, LogPosition last, bool blankToo,
+                      std::string& err) {
+    if (!blank() || !knows(from)) return true;
+    if (!hear(term, err)) return false;
+    if (last.index == 0) empty_.insert(from);
+    else empty_.erase(from);
+    // All that the lost disk helped to acknowledge is on another node's too, so
+    // there was nothing. One of them may have stood already: what this node voted
+    // in a term above the first stays unknown.
+    if (empty_.size() == others_.size()) {
+        unvoted_ = this->term() == 1;
+        return cure("no other node has a record either, so none is lost", err);
+    }
+    if (!blankToo) heard_.insert(from);
+    if (heardAll())
+        std::fprintf(stderr, "[Quorum] %s has an empty disk in a cluster that is not new. It votes once it "
+                             "has what the primary has.\n", self_.c_str());
+    return true;
+}
+
 // ── Any node ────────────────────────────────────────────────────────────────
 
 QuorumCore::QuorumCore(Journal& journal, ReplicationSink& sink, std::string self,
@@ -65,6 +120,7 @@ bool QuorumCore::start(std::string& err) {
         return false;
     }
     term_.store(terms_.term(), std::memory_order_release);
+    blank_.store(::access(blankMark(journal_.path()).c_str(), F_OK) == 0, std::memory_order_release);
     trace("Restart", ",\"len\":" + num(journal_.durableIndex()));
     return true;
 }
@@ -113,8 +169,8 @@ bool QuorumCore::moveTo(uint64_t term, const std::string& vote, std::string& err
         role_.store(Role::Follower, std::memory_order_release);
     }
     term_.store(term, std::memory_order_release);
-    unvoted_ = vote.empty();
-    matched_ = 0;
+    unvoted_ = vote.empty() && !blank();   // a lost disk may have voted in it
+    matched_ = goal_ = 0;
     votes_.clear();
     return true;
 }
@@ -153,6 +209,8 @@ QuorumCore::Took QuorumCore::take(const std::string& from, const repl::Append& m
         return refuse(role() == Role::Deposed
                           ? "this node was deposed and has to restart"
                           : "this node has the votes of term " + num(term()) + " or asked for them");
+
+    if (!heardAll()) return refuse("this node's disk is empty and not every node has told it its term yet");
 
     const LogPosition last = sink_.last();
     const uint64_t end = m.previous.index + m.records.size();
@@ -223,9 +281,39 @@ QuorumCore::Took QuorumCore::take(const std::string& from, const repl::Append& m
                          ",\"cut\":" + num(cut) + ",\"dur\":" + num(durable) +
                          ",\"ci\":" + num(commitIndex()));
     if (!whole) return Took::Refused;
+    if (blank()) {
+        // What the lost disk acknowledged, and this primary may still count, is
+        // no further than its journal is now.
+        if (goal_ == 0) goal_ = m.durableIndex + 1;
+        std::string why;
+        if (matched_ + 1 >= goal_ && !cure("it has all that the primary had when it came back", why))
+            std::fprintf(stderr, "[Quorum] %s does not vote yet: %s.\n", self_.c_str(), why.c_str());
+    }
     reply = {term(), true, {matched_, 0}};
     trace("Ack", ",\"to\":\"" + from + "\",\"i\":" + num(matched_));
     return Took::Answered;
+}
+
+bool QuorumCore::mayCopy(const std::string& from, const repl::CopyBegin& c, std::string& err) {
+    if (c.term < term()) {
+        err = "term differs: the sender's is " + num(c.term) + ", this node's " + num(term());
+        return false;
+    }
+    if (!fault_.empty()) return (err = fault_), false;
+    if (!hear(c.term, err)) return false;
+    if (role() != Role::Follower) return (err = "this node is no replica now"), false;
+    if (!heardAll()) return (err = "not every node has told this empty one its term yet"), false;
+    // What is committed here is the primary's too, so it lacks nothing of it.
+    if (c.through.index < commitIndex() || c.covered.index <= matched_)
+        return fail("the primary " + from + " offers its files through record " + num(c.through.index) +
+                        ", and this node has what is committed through " + num(commitIndex()), err);
+    return true;
+}
+
+void QuorumCore::leaveForCopy(const std::string& from, const repl::CopyBegin& c) {
+    std::string err;
+    (void)fail("the files of the primary " + from + " through record " + num(c.through.index) +
+                   " take the place of its own, and it has to restart", err);
 }
 
 bool QuorumCore::applyCommitted(std::string& err) {
@@ -248,6 +336,10 @@ bool QuorumCore::vote(const std::string& candidate, uint64_t term, LogPosition l
         return yes;
     };
     if (!fault_.empty()) return (why = fault_), answer(false);
+    if (blank()) {
+        why = "its disk is empty, and it may have voted before it was: it votes once it has the primary's records";
+        return answer(false);
+    }
     if (term < this->term()) {
         why = "this node is in term " + num(this->term()) + ", above " + num(term);
         return answer(false);
@@ -282,6 +374,10 @@ bool QuorumCore::vote(const std::string& candidate, uint64_t term, LogPosition l
 
 bool QuorumCore::campaign(uint64_t& term, LogPosition& last, std::string& err) {
     if (!fault_.empty()) return (err = fault_), false;
+    if (blank()) {
+        err = "this node's disk is empty: it can lead once it has the primary's records";
+        return false;
+    }
     if (role() != Role::Follower) {
         err = role() == Role::Deposed ? "this node was deposed and has to restart"
                                       : "this node is not a replica";
@@ -371,7 +467,7 @@ QuorumFeed::Next QuorumFeed::next(uint64_t term, uint64_t commit, uint64_t durab
         err = "a copy of the primary's journal is needed: a checkpoint dropped the records the replica "
               "lacks; primary's journal continues from " + num(log_.tail().covered().index) +
               ", replica's agrees at most through " + num(at_.index);
-        return Next::Failed;
+        return Next::Copy;
     };
     out = repl::Append{};
     out.term = term;

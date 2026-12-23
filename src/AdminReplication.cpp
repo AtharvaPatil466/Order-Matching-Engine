@@ -84,6 +84,7 @@ std::string AdminServer::generateReplicationResponse() const {
     else o << s.secondsSinceAck;
     o << ",\"higherTermSeen\":" << (s.higherTermSeen ? "true" : "false")
       << ",\"lastRefusal\":" << quoted(s.lastRefusal);
+    if (s.blank) o << ",\"diskWasEmpty\":true";
     if (replication_.quorum) {
         o << ",\"durableIndex\":" << s.durableIndex << ",\"committedIndex\":" << s.committedIndex
           << ",\"peers\":[";

@@ -1511,11 +1511,13 @@ OrderEngine $REST --journal /var/lib/orderengine/journal.wal \
   keeps the journal and votes. It has no books and no order port and never trades,
   but takes the same configuration, for the hash. With one, a failover can take
   two promotions ("The witness has the longest journal" below). Its journal is never
-  checkpointed and grows until you replace the node.
+  checkpointed and grows until you replace the node ("A node that was down for long,
+  or lost its disk").
 - **`--peers` needs `--report-store`** (but on a witness), an even number of
   peers, and excludes `--standby-of`.
 - **Start it again on exit code 75.** That is an old primary that heard of a
-  newer one: it ends at once and comes back as a replica. Under systemd,
+  newer one, or a replica that has just taken the primary's files (below): it ends
+  at once and comes back as a replica. Under systemd,
   `Restart=on-failure` does it.
 - **Links.** The addresses must be loopback, with
   `deploy/tls/stunnel-replication-quorum.conf` on each host: one sidecar that
@@ -1561,8 +1563,8 @@ not answered (256 for each session, then the port stops reading it). Nothing is
 lost and nothing is told. **Bring one node back.** The waiting orders are then
 acknowledged and nobody has to be promoted.
 
-Do not take `--peers` away to go on alone, and do not start a node on an empty
-disk to make up the number: either one can lose acknowledged orders. If two disks
+Do not take `--peers` away to go on alone: that can lose acknowledged orders. A node
+on an empty disk does not make up the number. If two disks
 are gone for good, what the third has is all there is; it may lack the last
 orders the other two acknowledged. Going on from it is a new cluster: copy its
 files, start all three on the copies under another `--cluster-id`, and tell the
@@ -1637,25 +1639,40 @@ What was acknowledged stands. For a new order that was **not answered**:
 Sending an order again without this can execute it twice: a second use of an id is
 refused only while the first order rests in the book.
 
-#### Replacing a node by hand
+#### A node that was down for long, or lost its disk
 
-For a lost disk, a new host, or `lastRefusal` saying `a copy of the primary's
-journal is needed`:
+**Down for long.** Start it. If the primary's checkpoints have dropped what it lacks,
+it takes the primary's journal and report store in place of its own, says so on
+stderr, and ends with exit code 75, as a deposed primary does. Its supervisor starts
+it again and it goes on from there. Nothing is to be copied. The host needs room for
+both sets of files at once. A connection that breaks begins the copy again; the
+node's own files are untouched until the last byte is synced and checked.
+
+**A lost disk, or a new host.** Start the node with the flags the old one had, the
+same node id, certificate name and address, and an empty data directory:
 
 1. **Make sure the old process is stopped and stays so.** Two processes with one
    node id could vote twice.
-2. **Copy from the running primary while its `/readyz` is 200**, in this order:
-   the journal, `<journal>.term` and, for an engine, the report store; then
-   `sync`. The new node keeps the old node id, certificate name and address.
-   **If the old disk is whole** (the `lastRefusal` case), leave the node's own
-   `<journal>.term` in place: it says whom the node voted for, and the primary's
-   does not.
-3. Start it with the flags the old one had. `connected` turns true and
-   `durableIndex` catches up.
+2. **Leave the other two nodes running.** The new one gives no vote and counts for
+   nothing until both have answered it and it has all that the primary has. Until
+   then `/replication` says `"diskWasEmpty":true`, and `lastRefusal` which node it
+   still waits for. **Another node lost in that time stops the venue**: no quorum is
+   left, and orders wait.
+3. It takes the primary's files if need be (exit code 75, start it again).
+   `diskWasEmpty` goes away and `durableIndex` catches up. Then it is a full member.
 
-**Never start a replaced node on an empty disk.** It has forgotten what it
-acknowledged and whom it voted for, so its vote can elect a node that lacks
-acknowledged orders. An empty disk is for all three nodes of a new cluster only.
+- **Replace one disk at a time.** Two empty ones do not make up for each other: see
+  "A lost quorum".
+- **Do not remove `<journal>.blank`.** It is what keeps an empty node from electing
+  one that lacks acknowledged orders.
+- **Remove all of a node's files or none.** With its journal gone and `<journal>.term`
+  left, it looks like a node that never had a record, and votes at once.
+- A **witness's journal** is never checkpointed. To shorten it, replace the witness this
+  way, with its data directory moved aside, while both engines are up.
+- **A new cluster** starts the same way: three empty nodes. Its first promotion needs all
+  three up; before that it answers `not elected` or `this node's disk is empty`.
+- **Upgrade all three nodes** before you rely on any of this. A node of an earlier version
+  does not answer an empty one, and does not take files.
 
 #### From a phase 1 pair to a quorum
 
@@ -1679,7 +1696,8 @@ replaced witness and a hung primary on one machine in about ten seconds.
 stops, cuts off and slows them, and stalls their disks, in an order given by
 `SEED`; then it checks all that any client was told against every node's files, and
 every node's own trace against the protocol's specification. CI runs both on
-every push, and an hour of new seeds each night. `scripts/chaos_ha.sh regress`
+every push, with two more minutes on journals so small that nodes need the primary's
+files, and an hour of new seeds each night. `scripts/chaos_ha.sh regress`
 reruns the seeds that found a bug. The second line of each summary, `WITNESS
 AHEAD`, says how many failovers needed the two promotions of "The witness has the
 longest journal". A failover that promotes nobody fails the run.

@@ -95,6 +95,7 @@ inline uint64_t reportDigest(uint64_t seq, const GatewayResponse& r) {
 
 class Client {
 public:
+    static constexpr int kMaxLifeMs = 4000;   // of an order that expires
     Client(Venue& v, Recorder& rec, ParticipantId id, std::string secret, int pinnedTo)
         : v_(v), rec_(rec), id_(id), secret_(std::move(secret)), pinned_(pinnedTo),
           node_(pinnedTo >= 0 ? pinnedTo : 0), rng_(v.seed * 1000003u + id) {}
@@ -249,7 +250,7 @@ private:
                 q.tif = TimeInForce::GTD;
                 q.expiryTime = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                             std::chrono::system_clock::now().time_since_epoch()).count()) +
-                               uint64_t(pick(1000, 4000)) * 1'000'000;
+                               uint64_t(pick(1000, kMaxLifeMs)) * 1'000'000;
             }
         }
         submit(q);

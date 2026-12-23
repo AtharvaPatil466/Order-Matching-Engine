@@ -2,7 +2,7 @@
 # Three OrderEngine nodes in a quorum under load and faults, and a checker of
 # everything their clients and one feed subscriber were told (tools/ChaosHarness.cpp; docs/Runbook.md §10).
 #
-# Usage: scripts/chaos_ha.sh [all|self-test|phase1|run|regress|nightly] [ChaosHarness flags...]
+# Usage: scripts/chaos_ha.sh [all|self-test|phase1|run|copies|regress|nightly] [ChaosHarness flags...]
 #   self-test  the checker's rules on planted violations, and the proxy (seconds)
 #   phase1     the asynchronous pair of phase 1: quiet, it must PASS; cut in two
 #              with a promotion, it must FAIL, for the orders it lost (a minute)
@@ -10,8 +10,10 @@
 #              TLC checks that the nodes' traces are a behaviour of the spec
 #              (spec/replication_trace.py). Without java and tla2tools.jar that
 #              is skipped, loudly, and is a failure with TRACE_CHECK=required
+#   copies     two minutes with journals so small that a node that was down, or
+#              lost its disk, needs the primary's files; a run without one fails
 #   regress    the seeds that found a bug, by the bug's name (100 s each)
-#   all        self-test, phase1 and run (the default; CI on every push)
+#   all        self-test, phase1, run and copies (the default; CI on every push)
 #   nightly    regress, then $ROUNDS (default 12) runs, each with a new random seed, by turns
 #              with a witness and with three books, and with small checkpoints
 # The seed is printed first and is in summary.txt: SEED=N scripts/chaos_ha.sh run
@@ -25,9 +27,9 @@ set -euo pipefail
 
 MODE="${1:-all}"
 case "$MODE" in
-    all|self-test|phase1|run|regress|nightly) [ $# -eq 0 ] || shift ;;
+    all|self-test|phase1|run|copies|regress|nightly) [ $# -eq 0 ] || shift ;;
     --*) MODE=all ;;
-    *) echo "usage: $0 [all|self-test|phase1|run|regress|nightly] [ChaosHarness flags...]" >&2; exit 2 ;;
+    *) echo "usage: $0 [all|self-test|phase1|run|copies|regress|nightly] [ChaosHarness flags...]" >&2; exit 2 ;;
 esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -101,6 +103,14 @@ regress() {
         { echo "FAIL: $name: the witness was never ahead, so this run shows nothing" >&2; return 1; }
 }
 
+copies() {   # three books on an even seed, else a witness
+    local shape=(--journal-max-mb 1)
+    [ $((SEED % 2)) -eq 1 ] || shape+=(--engines 3)
+    SECONDS_OF_FAULTS=120 run "copies-seed-$SEED" "$SEED" "${shape[@]}" "$@" || return 1
+    grep -q "that took the primary's files: [1-9]" "$OUT/copies-seed-$SEED/summary.txt" ||
+        { echo "FAIL: no node needed the primary's files, so this run shows nothing" >&2; return 1; }
+}
+
 nightly() {
     local failed=0 seed
     regress || failed=1
@@ -108,7 +118,7 @@ nightly() {
         seed="$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
         local shape=()
         [ $((round % 2)) -eq 1 ] || shape+=(--engines 3)
-        [ $((round % 3)) -ne 0 ] || shape+=(--journal-max-mb 4)
+        [ $((round % 3)) -ne 0 ] || shape+=(--journal-max-mb 1)
         # ${a[@]+...}: an empty array is unset to bash 3 under set -u.
         run "round-$round-seed-$seed" "$seed" ${shape[@]+"${shape[@]}"} "$@" || failed=$((failed + 1))
     done
@@ -119,5 +129,6 @@ case "$MODE" in self-test|all) "$BUILD_DIR/tools/ChaosHarness" --self-test ;; es
 case "$MODE" in phase1) phase1 "$@" ;; all) phase1 ;; esac
 [ "$MODE" != regress ] || regress "$@"
 case "$MODE" in run|all) run "seed-$SEED" "$SEED" "$@" ;; esac
+case "$MODE" in copies|all) copies "$@" ;; esac
 [ "$MODE" != nightly ] || nightly "$@"
 echo "PASS: chaos-ha ($MODE)"

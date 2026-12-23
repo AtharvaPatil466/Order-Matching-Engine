@@ -70,7 +70,8 @@ class Node:
              str(self.gateway), "--journal", self.file("journal.wal"), "--cluster-id", "venue-1", "--node-id",
              self.name, "--replicate-listen", f"127.0.0.1:{self.link}", *flags],
             env=env, stdout=self.log, stderr=subprocess.STDOUT)
-        until(f"{self.name}'s admin port", lambda: self.view() is not None)
+        # Or it has ended: a copy of the primary's files can be that quick.
+        until(f"{self.name}'s admin port", lambda: self.view() is not None or self.process.poll() is not None)
 
     def stop(self, sig: int = signal.SIGTERM) -> int:
         self.process.send_signal(sig)
@@ -209,20 +210,20 @@ def rehearse(nodes: list) -> None:
     until("ready again", lambda: b.ask("/readyz")[0] == 200)
     print("  ok  3. without a quorum orders wait, and are acknowledged once one node is back", flush=True)
 
-    # 4. The witness's disk. Its peers have checkpointed, so an empty one is refused.
+    # 4. The witness's disk. Its peers have checkpointed, so it takes the primary's
+    # files, and its supervisor starts it again.
     c.stop(signal.SIGKILL)
     os.rename(c.dir, c.dir + ".lost")
     os.makedirs(c.dir)
     c.start(*quorum(c))
-    said = until("the empty node refused", lambda: c.view()["lastRefusal"] + b.view()["lastRefusal"])
-    if "copy" not in said:
-        fail(f"an empty node hears {said!r}")
-    c.stop(signal.SIGKILL)
-    copy(b, c, "journal.wal", "journal.wal.term")
+    until("the empty node to take the primary's files", lambda: c.process.poll() is not None)
+    if c.process.returncode != 75:
+        fail(f"it ended with exit code {c.process.returncode}")
     c.start(*quorum(c))
+    until("the new disk to count again", lambda: not c.view().get("diskWasEmpty"))
     place(b, 7)
     until("the new disk level", lambda: level(a, b, c))
-    print("  ok  4. a replaced witness is taken with a copy of the primary's files, and not without", flush=True)
+    print("  ok  4. a witness with an empty disk gets the primary's files, and votes only then", flush=True)
 
     # 5. A primary that hung.
     b.process.send_signal(signal.SIGSTOP)

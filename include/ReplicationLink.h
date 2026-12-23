@@ -101,6 +101,7 @@ struct ReplicationStatus {
     uint64_t    durableIndex{0};
     uint64_t    committedIndex{0};
     bool        journalOnly{false};
+    bool        blank{false};       // its disk was empty: no vote until it has the primary's records
 };
 
 struct ReplicationShipperOptions {

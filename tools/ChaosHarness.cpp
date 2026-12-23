@@ -12,7 +12,8 @@
 //      past every timeout while another is promoted, the primary cut off from
 //      both others (both ways, or one way only) with and without a promotion, a
 //      disk that stops syncing, a promotion with nothing wrong, slow links, and
-//      an old primary killed with records nobody else has. After each, all is
+//      an old primary killed with records nobody else has; at the end, two
+//      promotions at once, and a node whose disk is lost. After each, all is
 //      healed and the nodes must settle.
 //   3. The load ends, the nodes converge, are killed, and ChaosChecker.h holds
 //      what was heard against what they hold.
@@ -94,6 +95,7 @@ private:
     void slowLinks();
     void divergentSuffix();
     void promotedTwiceAtOnce();
+    void diskLost();
 
     int pick(int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng_); }
     int otherWithBook(int not_) {
@@ -287,6 +289,40 @@ void Run::promotedTwiceAtOnce() {
     cluster_.settle(60);
 }
 
+// A node comes back with an empty disk while the primary is down, so the other
+// two could make a quorum. What the lost disk acknowledged is then on the primary
+// alone: the empty node must not elect the third, which may lack it. Each node but
+// the primary in turn; not in the deck, for the same reason.
+void Run::diskLost() {
+    cluster_.event("── a disk is lost");
+    for (int round = 1; round < cluster_.size() && fail_.counts().empty(); ++round) {
+        if (!cluster_.settle(60)) return;
+        const int p = primary(), r = (p + round) % cluster_.size(), other = 3 - p - r;
+        cluster_.shape(p, other, {Flow::Hold});   // the third falls behind
+        hold(1);
+        cluster_.event("kill -9 " + cluster_.node(p).name + ", the primary");
+        cluster_.kill(p);
+        cluster_.kill(r);
+        cluster_.loseDisk(r);
+        cluster_.spawn(r);
+        for (const double end = monoSec() + 30; monoSec() < end && !cluster_.view(r).diskWasEmpty;) sleepSec(0.05);
+        std::string said;
+        for (int k = 0; k < 3; ++k) {
+            if (cluster_.askPromote(other, said))
+                fail_.add("empty_disk_voted", cluster_.node(other).name + " was elected beside an empty disk");
+            sleepSec(0.3);
+        }
+        cluster_.healLinks();
+        cluster_.spawn(p);
+        if (!cluster_.settle(60)) return;
+        // Settled, it votes, and counts: without the third nothing is committed but by it.
+        cluster_.kill(other);
+        hold(2);
+    }
+    ++done_["disk lost"];
+    cluster_.settle(60);
+}
+
 void Run::faults() {
     static constexpr Fault kDeck[] = {
         {"primary killed", &Run::primaryKilled},
@@ -317,6 +353,7 @@ void Run::faults() {
         hold(1);
     }
     if (fail_.counts().empty()) promotedTwiceAtOnce();
+    if (fail_.counts().empty()) diskLost();
 }
 
 // node-a is cut off, goes on answering, and node-b is promoted under it.
@@ -348,7 +385,7 @@ void Run::vacuity(const History& h, const std::vector<NodeEnd>& nodes) {
     need(sentAgain_ > 0, "no unanswered order was sent again to a new primary");
     need(feeds_.subscriber().sessionsTaken() >= 5, "the subscriber followed fewer than five primaries");
     need(cutRecords_ > 0, "no old primary came back with records the others do not have");
-    need(done_.size() == 11, "not every fault was injected");
+    need(done_.size() == 12, "not every fault was injected");
     need(nodes.front().log.back().term >= 5, "fewer than five terms");
 }
 
@@ -366,6 +403,8 @@ void Run::followed() {
 
 int Run::finish() {
     venue_.load = false;
+    // What still expires writes records: not while the nodes are compared.
+    if (!o_.cluster.phase1) sleepSec(Client::kMaxLifeMs / 1000.0 + 0.5);
     if (!o_.cluster.phase1 && fail_.counts().empty() && cluster_.settle(60) && cluster_.converge(60))
         followed();
     sleepSec(1);
@@ -407,7 +446,7 @@ int Run::finish() {
         << "\npromotions: " << cluster_.promotions << "\nstep-downs: " << cluster_.stepDowns
         << "\nvotes won with no quorum yet (asked again): " << cluster_.noQuorumYet
         << "\npromotions whose answer was lost: " << cluster_.lostAnswers
-        << "\nnodes behind a checkpoint, replaced with a copy by hand: " << cluster_.copies
+        << "\nnodes behind a checkpoint that took the primary's files: " << cluster_.copies
         << "\nslowest promotion that was answered 200: " << cluster_.slowestPromotion << " s"
         << "\nrecords an old primary had to cut: " << cutRecords_ << "\n";
     for (const NodeEnd& n : nodes)

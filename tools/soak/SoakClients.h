@@ -709,10 +709,10 @@ private:
         const Answer a = request(frame, nullptr, true);
         idle = true;
         std::lock_guard<std::mutex> l(m_);
-        const auto it = orders_.find(q.orderId);
+        const auto it = orders_.find(OrderId{q.orderId});
         if (a == Answer::Ack) {
             ++c.acks;
-            if (sh_.keepHistory && q.type == OrderRequest::Type::NewOrder) acked_.push_back(q.orderId);
+            if (sh_.keepHistory && q.type == OrderRequest::Type::NewOrder) acked_.push_back(OrderId{q.orderId});
             if (q.type == OrderRequest::Type::NewOrder && it != orders_.end()) it->second.acked = true;
             return;
         }

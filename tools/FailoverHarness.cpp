@@ -349,7 +349,7 @@ void Failover::compareJournals() {
     lastOnPrimary_ = primary.back().logIndex;
     lastOnStandby_ = standby.back().logIndex;
     for (const JournalEntry& e : primary)
-        if (e.entryType == JournalEntry::Type::AddOrder) primaryIndex_.emplace(e.orderId, e.logIndex);
+        if (e.entryType == JournalEntry::Type::AddOrder) primaryIndex_.emplace(OrderId{e.orderId}, uint64_t{e.logIndex});
     if (standby.size() > primary.size())
         fail("standby_ahead", "node-b holds records node-a's journal does not");
     for (size_t i = 0; i < std::min(primary.size(), standby.size()); ++i)

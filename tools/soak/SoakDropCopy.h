@@ -95,12 +95,12 @@ private:
         std::lock_guard<std::mutex> l(m_);
         // A drop copy hears live reports from its login on; a participant's
         // before its resume's Ack are in the replay that follows it.
-        if (!resumed_.count(f.stream.participant)) {
+        if (!resumed_.count(ParticipantId{f.stream.participant})) {
             ++preResumeDropped;
             return;
         }
         ++reports;
-        StreamTrack& s = streams_[f.stream.participant];
+        StreamTrack& s = streams_[ParticipantId{f.stream.participant}];
         if (!s.apply(f.stream.streamSeq, f.r)) {
             sh_.fail.add(f.stream.streamSeq <= s.last ? "drop_copy_duplicate" : "drop_copy_gap",
                          "participant " + std::to_string(f.stream.participant) + " got " +

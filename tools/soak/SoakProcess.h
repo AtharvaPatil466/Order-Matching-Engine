@@ -334,7 +334,7 @@ inline Durable readDurable(const std::string& journal, const std::string& store,
         for (const JournalEntry& e : j.readAll(true, false))
             if (e.entryType == JournalEntry::Type::AddOrder ||
                 e.entryType == JournalEntry::Type::Snapshot)
-                d.journaled.insert(e.orderId);
+                d.journaled.insert(OrderId{e.orderId});
     }
     {
         MatchingEngine eng;

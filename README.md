@@ -24,7 +24,7 @@
 [![TLA+](https://img.shields.io/badge/TLA%2B-7_specs-blueviolet.svg)](#formal-verification)
 [![Order entry](https://img.shields.io/badge/Order_entry-native_binary_over_TCP-blueviolet.svg)](#order-entry)
 
-A C++20 low-latency matching engine drawing on exchange design principles: O(1) price-level lookup via `FlatPriceMap`, lock-free MPSC queues, thread-per-symbol horizontal scaling, CRC-32 journaling with deterministic replay, one binary (`OrderEngine`) speaking one order-entry protocol (the native binary protocol over TCP), an ITCH 5.0 / MoldUDP64 market-data feed with SoupBinTCP and UDP gap recovery, an on-disk retransmission store and late-joiner snapshots (served with `--itch-dest`), TLA+ model checking (`MatchingEngine.tla`: price-time matching with STP and modify/replace, 2.7M distinct states at small bounds <!-- claim:tla-matching-engine -->), a token-authenticated order injection endpoint for tests, and an operational stack (config management, Prometheus metrics, `/version` build-metadata endpoint, Docker deployment; `AlertDispatcher` is implemented but has no TLS client, so it cannot deliver to any `https://` webhook — see Project_Overview §7). **8 TLA+ specifications** (5 of them model code `OrderEngine` runs; one, `ReplicatedJournal.tla`, models a high-availability design no code implements yet).
+A C++20 low-latency matching engine drawing on exchange design principles: O(1) price-level lookup via `FlatPriceMap`, lock-free MPSC queues, thread-per-symbol horizontal scaling, CRC-32 journaling with deterministic replay, one binary (`OrderEngine`) speaking one order-entry protocol (the native binary protocol over TCP), an ITCH 5.0 / MoldUDP64 market-data feed with SoupBinTCP and UDP gap recovery, an on-disk retransmission store and late-joiner snapshots (served with `--itch-dest`), TLA+ model checking (`MatchingEngine.tla`: price-time matching with STP and modify/replace, 2.7M distinct states at small bounds <!-- claim:tla-matching-engine -->), a token-authenticated order injection endpoint for tests, and an operational stack (config management, Prometheus metrics, `/version` build-metadata endpoint, Docker deployment; `AlertDispatcher` is implemented but has no TLS client, so it cannot deliver to any `https://` webhook — see Project_Overview §7). **9 TLA+ specifications** (5 of them model code `OrderEngine` runs; one, `ReplicatedJournal.tla`, models a high-availability design no code implements yet).
 
 ## 🔬 Research
 
@@ -93,7 +93,7 @@ In `OrderEngine`, self-match prevention (cancel-incoming), the 5% circuit breake
 - **Docker Deployment**: Multi-stage `Dockerfile` + `docker-compose.yml` for a single node with health checks and a journal volume; `.dockerignore` excludes host build artifacts
 
 ### Formal Verification & Fault Injection
-- **TLA+ Specifications**: 8 specs total. `MatchingEngine.tla` — price-time matching with STP, modify and replace; 0 violations, 2,732,033 distinct states at `MatchingEngine.cfg` (MaxOrders=3) and 10,637,301 at `MatchingEngineDeep.cfg` (a fill reaches a level three deep), checked in CI with eight broken variants that must fail (see [docs/Verification.md](./docs/Verification.md)). <!-- claim:tla-matching-engine --> Plus `MpscQueue`, `EngineConsumer`, `SnapshotLocked`, `Auction`, `Oco` / `Risk` (library code `OrderEngine` never calls), and `ReplicatedJournal` (a design: [docs/HighAvailability.md](./docs/HighAvailability.md)).
+- **TLA+ Specifications**: 9 specs total. `MatchingEngine.tla` — price-time matching with STP, modify and replace; 0 violations, 2,732,033 distinct states at `MatchingEngine.cfg` (MaxOrders=3) and 10,637,301 at `MatchingEngineDeep.cfg` (a fill reaches a level three deep), checked in CI with eight broken variants that must fail (see [docs/Verification.md](./docs/Verification.md)). <!-- claim:tla-matching-engine --> Plus `MpscQueue`, `EngineConsumer`, `SnapshotLocked`, `Auction`, `Oco` / `Risk` (library code `OrderEngine` never calls), and `ReplicatedJournal` (a design: [docs/HighAvailability.md](./docs/HighAvailability.md)).
 - **Shadow Mode**: Dual-book divergence detection — validated against deliberate FIFO violations with trade-level and snapshot-level comparison <!-- claim:shadow-mode -->
 - **Fault Injection**: `FaultInjector` singleton with 10+ injection points — journal short-writes, bit-flips, fsync failures, pool exhaustion, gateway fragmentation, spurious queue failures; compiled out unless built with `ENABLE_FAULT_INJECTION` (`OB_ENABLE_FAULT_INJECTION`)
 - **Coverage-Guided Fuzzing**: a libFuzzer target, `fuzz_gateway_engine`, which feeds a client's bytes through `TcpGateway`'s framer into `MatchingEngine::submitOrder` and requires `validateIntegrity` on every book; CI's `gateway-engine-fuzz` job runs it for 10 minutes on every push and PR. See [fuzz/README.md](./fuzz/README.md)
@@ -398,7 +398,7 @@ The CTest suite[^1] (`ctest -N` lists every target), by category:
 
 ### Formal Verification (TLA+)
 
-**8 TLA+ specifications**, model-checked with TLC (scope, and which run in `OrderEngine`: [docs/Verification.md](./docs/Verification.md)):
+**9 TLA+ specifications**, model-checked with TLC (scope, and which run in `OrderEngine`: [docs/Verification.md](./docs/Verification.md)):
 
 | Specification | States | Invariants |
 |--------------|--------|------------|
@@ -406,7 +406,7 @@ The CTest suite[^1] (`ctest -N` lists every target), by category:
 | `MpscQueue.tla` | 3,672 distinct | No item invented or duplicated, per-producer FIFO, every item eventually consumed (not linearizability) <!-- claim:tla-concurrency-specs --> |
 | `EngineConsumer.tla` | 323 distinct | Worker loop: no item invented or duplicated, every item eventually consumed, no lost wake-up (a broken cfg that samples the wake counter too late must deadlock) <!-- claim:tla-concurrency-specs --> |
 | `SnapshotLocked.tla` | 221,140 distinct | Holding `bookLock_` across the whole 2-step snapshot read prevents torn snapshots; a broken cfg without the lock must produce a torn one <!-- claim:tla-concurrency-specs --> |
-| `ReplicatedJournal.tla` | 265,440 and 579,685 distinct at two bounds | The high-availability **design** ([docs/HighAvailability.md](./docs/HighAvailability.md)), which no code implements yet: an acked record survives every failover, one acker per term, a deposed primary cannot ack; six broken cfgs and three witnesses must fail <!-- claim:tla-replicated-journal --> |
+| `ReplicatedJournal.tla` | 301,500 and 579,685 distinct at two bounds | The quorum of `--peers` ([docs/HighAvailability.md](./docs/HighAvailability.md)): an acked record survives every failover, one acker per term, a deposed primary cannot ack; six broken cfgs and three witnesses must fail <!-- claim:tla-replicated-journal --> |
 | `Auction.tla` | **199,348 distinct, 0 violations** (`Auction.cfg`) | Every session transition goes through the table `OrderBook::transitionAllowed` enforces (Rule 7.7); no match outside Continuous except the uncross; no trade while halted or closed; volatility auction ends; once a session reaches its closing auction or close, nothing trades or auctions until the next PreOpen (a halt resumes only to the state it paused). Three broken cfgs with an illegal transition or a halt detour must fail, and one that never reopens a volatility auction; see [docs/Verification.md](./docs/Verification.md) <!-- claim:tla-auction --> |
 | `Oco.tla` | 198 distinct | OCO one-cancels-other atomicity. Library only: `OrderEngine` never registers an OCO pair <!-- claim:tla-small-specs --> |
 | `Risk.tla` | 800 distinct | Library only (`OrderEngine` sets no tier or position limit). Pre-trade risk cap enforcement + tier aggregation, modelled as a reduced two-tier (Firm/Trader) abstraction. The C++ `HierarchicalRiskManager` is four-tier (Trader/Strategy/Account/Firm); the extra tiers are additional instances of the same per-tier check. <!-- claim:tla-small-specs --> |
@@ -456,4 +456,4 @@ Licensed under the Apache License, Version 2.0. See [LICENSE](./LICENSE).
 
 ---
 *Developed for professional quantitative trading systems.*
-*C++20 · one binary, single node · 8 TLA+ specifications, all in `tla.yml`*
+*C++20 · one binary, one node or a quorum of three · 9 TLA+ specifications, all in `tla.yml`*

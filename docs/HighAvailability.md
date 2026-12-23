@@ -1,6 +1,6 @@
 # High availability with a replicated journal: design
 
-**Status.** Phases 0 and 1 are built (§11): a node can have one warm standby, asynchronous and promoted by hand. Nothing after them is: no quorum, no vote, no ack that waits for a second node. This document chooses how a second and third node would take over without losing an acknowledged order, says what each choice costs, and splits the work into phases a lane can each finish. The protocol it recommends is specified in `spec/ReplicatedJournal.tla` and checked by TLC in `.github/workflows/tla.yml` (§10). Written 2026-12-14 against `main` at `e9ac5e2` (PR #7 merged); the model was re-run on 2026-12-22, still against `e9ac5e2`.
+**Status.** Phases 0, 1 and 2 are built (§11): a pair with one asynchronous standby, or a quorum of three that acknowledges an order once two disks have it. Both are promoted by hand. This document chooses how a second and third node would take over without losing an acknowledged order, says what each choice costs, and splits the work into phases a lane can each finish. The protocol it recommends is specified in `spec/ReplicatedJournal.tla` and checked by TLC in `.github/workflows/tla.yml` (§10). Written 2026-12-14 against `main` at `e9ac5e2` (PR #7 merged); the model was re-run on 2026-12-22, still against `e9ac5e2`.
 
 Each section gives a recommendation and the alternatives. Where a choice is the author's, it is listed in §13 and in Project_Overview.md §9 ("Lane ha").
 
@@ -61,7 +61,7 @@ The old `Replication.tla` passed only because its backup could never promote und
 
 ### 4.1 Nodes
 
-**Recommended: three nodes, one primary.** A quorum is two, so the primary plus the faster of two replicas acks an order, and one node can be lost without stopping. The third node can be a **journal-only witness**: it stores and syncs the journal and votes, but runs no engine and never becomes primary. That costs a disk and a modest host, not a second matching server.
+**Recommended: three nodes, one primary.** A quorum is two, so the primary plus the faster of two replicas acks an order, and one node can be lost without stopping. (Found by the chaos suite: with a witness that is not always so. When the witness was the faster of the two, the other engine lacks the last orders and must not win, so losing the primary stops the venue until its disk, or the witness's journal copied by hand, is there: Runbook §10. Three engines do not have the case.) The third node can be a **journal-only witness**: it stores and syncs the journal and votes, but runs no engine and never becomes primary. That costs a disk and a modest host, not a second matching server.
 
 **Alternatives.**
 - *Two nodes, synchronous, operator fencing*: every ack waits for the standby, and the standby promotes itself when the operator says so. Safe (the old primary needs the standby for every ack, and the standby refuses it once promoted), but the new primary then has no replica and must either stop acking or be switched to "alone", which is a membership change that must itself be fenced. Two nodes are where every "semi-synchronous with fallback" design has lost data; this design does not offer an automatic fallback.
@@ -326,6 +326,8 @@ Each phase is one lane. Every phase keeps existing clients working unchanged and
 > - The vote is modelled in steps, with a term heard without a vote, in `spec/ReplicatedJournalVote.tla`, which extends the model of §10.
 >
 > `QuorumModelTest` (three nodes, a network that loses, delays, repeats and reorders, crashes, and the model's properties after every step), `QuorumCommitTest` (sockets), `VoteDurabilityTest`, `ReplicaTruncatesDivergentSuffixTest`.
+
+> **Built, the chaos suite and trace validation** (lane chaos, 2026-12-23): `scripts/chaos_ha.sh`, `tools/ChaosHarness.cpp`, `tools/chaos/`, `spec/TraceReplicatedJournal.tla` with `spec/replication_trace.py`. It differs from the text below in this: the nodes are processes on one host behind the proxy, not containers in `deploy/chaos-ha/`; nothing is reordered inside a TCP stream; clock jumps are not injected; five minutes run on every push and an hour every night. The traces are held to `ReplicatedJournalVote.tla`.
 
 - **What:** acknowledgements from replicas, the commit index, release of acks, reports and market data at the commit index (the pipeline lane's durable point), the consistency check and durable suffix truncation, the vote, the term-start record, step-down and restart of a deposed primary, a journal-only witness mode.
 - **Files:** `src/Replication.cpp`, `include/ReplicationLink.h`, `include/Journal.h` (`truncateTo(index)`, durable), `src/TcpGateway.cpp` (the release gate reads the commit index), `src/MatchingEngine.cpp` (a primary that steps down halts), `src/main.cpp` (`--peers`, `--journal-only`), `src/AdminServer.cpp` (`POST /promote` runs the vote).

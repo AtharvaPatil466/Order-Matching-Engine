@@ -10,7 +10,10 @@ In this order, with one order book that has to survive all of it:
      the waiting order is acknowledged
   4. the witness's disk is lost: a node put back empty is refused, one put back
      from the primary's files is taken
-  5. a primary cut off from both others by a stop is deposed: exit code 75
+  5. a hung primary is deposed: exit code 75
+  6. the primary's disk is lost while only the witness has the last order: the
+     other engine cannot win, and can with the witness's journal
+  7. the last primary goes back to running alone
 Ports 30470-30479. Exit 0, or 1 with what did not go as the Runbook says.
 """
 import json
@@ -101,7 +104,7 @@ class Node:
 
     def order(self, order_id: int) -> socket.socket:
         s = socket.create_connection(("127.0.0.1", self.gateway), timeout=PATIENCE)
-        s.sendall(wire.v2(wire.req(oid=order_id, pid=7, side=wire.BUY, px=9000 + order_id, qty=1), order_id))
+        s.sendall(wire.v2(wire.req(oid=order_id, pid=7, side=wire.BUY, px=9000, qty=1), order_id))
         return s
 
 
@@ -233,6 +236,43 @@ def rehearse(nodes: list) -> None:
     if a.bids() != 8 or b.bids() != 8:
         fail(f"the books hold {a.bids()} and {b.bids()} of 8 orders")
     print("  ok  5. a hung primary was deposed, exited 75 and follows; all 8 orders are on both books", flush=True)
+
+    # 6. Order 9 is on node-a and the witness, and node-a is gone.
+    b.stop(signal.SIGKILL)
+    place(a, 9)
+    a.stop(signal.SIGKILL)
+    os.rename(a.dir, a.dir + ".lost")
+    b.start(*quorum(b))
+    code, said = b.ask("/promote", b"")
+    if code != 500 or "what it lacks may be committed" not in said:
+        fail(f"an engine without an acknowledged order asked for votes: {code} {said}")
+    b.stop()
+    c.stop()
+    copy(c, b, "journal.wal", "journal.wal.term")
+    for n in (b, c):
+        n.start(*quorum(n))
+    b.promote()
+    place(b, 10)
+    if b.bids() != 10:
+        fail(f"after the witness's journal the book holds {b.bids()} of 10")
+    os.makedirs(a.dir)
+    copy(b, a, "journal.wal", "journal.wal.term", "reports.store")
+    a.start(*quorum(a))
+    until("the new node level", lambda: level(a, b, c))
+    print("  ok  6. the engine was refused, and went on from the witness's journal with all 10 orders", flush=True)
+
+    # 7. Back to one node.
+    a.stop()
+    if b.stop() != 0:
+        fail("the last primary did not stop cleanly")
+    c.stop()
+    os.remove(b.file("journal.wal.standby"))
+    b.start(*store[b])
+    until("ready alone", lambda: b.ask("/readyz")[0] == 200)
+    place(b, 11)
+    if b.bids() != 11:
+        fail(f"alone, the book holds {b.bids()} of 11")
+    print("  ok  7. the last primary runs alone again", flush=True)
 
 
 def main() -> None:

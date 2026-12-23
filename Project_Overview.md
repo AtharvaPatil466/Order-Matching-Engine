@@ -346,7 +346,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 
 **Lane ha** (high availability; the design and its model: `docs/HighAvailability.md` §13)
 1. Replication is to be hand-written and held to `spec/ReplicatedJournal.tla`, not taken from NuRaft or braft: the journal is already the engine's total order with its own durability rules. **Confirmed by the author, 2026-12-22.**
-2. Three nodes, the third a journal-only witness that votes and stores the journal but never leads. **Confirmed by the author, 2026-12-23.**
+2. Three nodes, the third a journal-only witness that votes and stores the journal and never trades. It may lead only to hand its records to an engine (a later decision of the same day, lane protocol 8). **Confirmed by the author, 2026-12-23.**
 3. The operator triggers a promotion (`POST /promote`, which runs a vote); automatic elections are an optional last phase. Safety does not depend on the trigger: the model promotes any node at any moment. **Confirmed by the author, 2026-12-23.**
 4. An ack waits until the record is durable on the primary and on one of two replicas; a primary without a quorum stops acking and never falls back to asynchronous replication by itself. **Confirmed by the author, 2026-12-23.**
 5. A primary that hears of a newer term halts its order port and restarts as a replica, rather than rolling its book back. **Confirmed by the author, 2026-12-23.**
@@ -514,7 +514,7 @@ Open on this commit.
 - Trace validation is sampled, limited to limit orders and their amendments, and drives `OrderBook` only.
 
 **High availability (lane ha)**
-- Losing a host stops trading until its warm standby is promoted by hand, or, without one, until the journal is recovered on another machine; orders acknowledged and not yet shipped are lost, and nothing but the operator stops an old primary. The replicated journal that would remove this is designed in `docs/HighAvailability.md` (phases 0 to 5, each sized for one lane) and only its protocol is model-checked, at three nodes and journals of one or two records. Phase 0, which makes one node's journal replicable, and phase 1, the warm standby, are built.
+- Losing the primary's host stops trading until somebody promotes another node: nothing elects one by itself. In a quorum (`--peers`) no acknowledged order is lost by it, and with a witness it can take two promotions (Runbook §10). In a pair, orders acknowledged and not yet shipped are lost and nothing but the operator stops the old primary. Without either, trading stops until the journal is recovered on another machine. A client is not told which node is the primary, and a node behind a checkpoint, or new, is copied by hand (phases 3 to 5 of `docs/HighAvailability.md`).
 
 **Research**
 - The BCS paper's Exp 4 does not reproduce on the current engine, and its headline is gross of fees (§8).

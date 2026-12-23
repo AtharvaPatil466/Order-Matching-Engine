@@ -309,6 +309,15 @@ Each phase is one lane. Every phase keeps existing clients working unchanged and
 
 ### Phase 2: the quorum protocol (the design of §5; RPO 0)
 
+> **Built, the protocol** (lane protocol, 2026-12-23): `include/QuorumCore.h` is §5 one message at a time, with no socket or thread; `include/ReplicationQuorum.h` and `src/ReplicationQuorum.cpp` are a node's sockets and threads around it; `Journal::truncateTo`, the `TermStart` record and the vote in `<journal>.term` are its durable parts. Where it differs from §5, or §5 left it open:
+> - A primary ships a record once it is durable on the primary, as phase 1 does, so the primary's sync and the replica's follow each other instead of overlapping (§9 assumed they could overlap).
+> - Every node starts as a replica, the last primary and a new cluster's first one too: an operator promotes one.
+> - A primary tells each peer that does not follow it its term, once a second. Without that a primary cut off and replaced would never learn of it: it and its successor dial nobody.
+> - A replica tells the primary where its journal could agree (the last index not above the question's and of a term not above it), and the primary answers with its own such position, so a divergent suffix costs a question a term, not one a record.
+> - The vote is modelled in steps, with a term heard without a vote, in `spec/ReplicatedJournalVote.tla`, which extends the model of §10.
+>
+> `QuorumModelTest` (three nodes, a network that loses, delays, repeats and reorders, crashes, and the model's properties after every step), `QuorumCommitTest` (sockets), `VoteDurabilityTest`, `ReplicaTruncatesDivergentSuffixTest`.
+
 - **What:** acknowledgements from replicas, the commit index, release of acks, reports and market data at the commit index (the pipeline lane's durable point), the consistency check and durable suffix truncation, the vote, the term-start record, step-down and restart of a deposed primary, a journal-only witness mode.
 - **Files:** `src/Replication.cpp`, `include/ReplicationLink.h`, `include/Journal.h` (`truncateTo(index)`, durable), `src/TcpGateway.cpp` (the release gate reads the commit index), `src/MatchingEngine.cpp` (a primary that steps down halts), `src/main.cpp` (`--peers`, `--journal-only`), `src/AdminServer.cpp` (`POST /promote` runs the vote).
 - **Tests:** `QuorumAckTest` (an ack waits for one replica's sync; held with the fault-injection build's `journal.commit.*` points), `DeposedPrimaryCannotAckTest` (the old primary is held, a promotion happens, the old primary is released: none of its later requests is acked, its order port halts), `ReplicaTruncatesDivergentSuffixTest`, `VoteDurabilityTest`, `ReplicationNeverBlocksWorkerTest` (a replica that stops reading does not slow a worker's journal write; REPL-3), and **trace validation**: each node logs its protocol steps, and TLC checks every trace of the chaos suite is a behaviour of `ReplicatedJournal.tla` (as `TraceMatchingEngine.tla` does for the book).

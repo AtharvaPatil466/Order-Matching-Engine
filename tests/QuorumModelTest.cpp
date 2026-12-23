@@ -539,6 +539,53 @@ void answersOfAnOldTermDoNotCount() {
     removeJournal(path);
 }
 
+// Two primaries of one log cannot disagree about a committed record. If one ever
+// seems to, a quorum was broken from outside (a journal copied by hand, a term
+// file deleted): the node stops, and keeps what it has.
+void aCommittedRecordIsNeverCut() {
+    const auto recordsOf = [](uint64_t lastTerm) {
+        const std::string path = freshPath("model_source");
+        {
+            Journal j(path, Journal::SyncPolicy::Immediate);
+            assert(j.setTerm(2));
+            addOrder(j, 1);
+            assert(j.setTerm(lastTerm));
+            addOrder(j, lastTerm * 10);
+            addOrder(j, lastTerm * 10 + 1);
+        }
+        const auto all = logOf(path);
+        removeJournal(path);
+        return all;
+    };
+    for (const bool byQuestion : {false, true}) {
+        const std::string path = freshPath("model_committed");
+        {
+            Journal journal(path, Journal::SyncPolicy::Immediate);
+            QuorumSink sink(journal);
+            QuorumCore core(journal, sink, "a", {"b", "c"}, false);
+            std::string err;
+            assert(core.start(err));
+            repl::AppendReply reply;
+            repl::Append m;
+            m.term = 2;
+            m.records = recordsOf(2);
+            m.commitIndex = 2;
+            assert(core.take("b", m, reply, err) == QuorumCore::Took::Answered && reply.matched &&
+                   reply.at.index == 3 && sink.through == 0 && "applied before the answer");
+            assert(core.applyCommitted(err) && sink.through == 2 && "applied what is not committed");
+
+            m = {};
+            m.term = 3;
+            m.previous = byQuestion ? LogPosition{2, 3} : LogPosition{};
+            if (!byQuestion) m.records = recordsOf(3);
+            assert(core.take("c", m, reply, err) == QuorumCore::Took::Refused && !core.fault().empty());
+            assert(journal.lastIndex() == 3 && "a committed record was cut");
+            assert(!core.vote("c", 9, {99, 8}, err) && !core.campaign(m.term, m.previous, err));
+        }
+        removeJournal(path);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -546,6 +593,7 @@ int main(int argc, char** argv) {
     const uint32_t one = argc > 1 ? static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 10)) : 0;
     const int steps = argc > 2 ? std::atoi(argv[2]) : 4000;
     answersOfAnOldTermDoNotCount();
+    aCommittedRecordIsNeverCut();
     Seen seen;
     for (uint32_t seed = one ? one : 1; seed <= (one ? one : 60u); ++seed) Cluster(seed, seen).run(steps);
     std::printf("elections %llu, commits %llu, cuts %llu, deposed %llu, crashes %llu (%llu lost records), "

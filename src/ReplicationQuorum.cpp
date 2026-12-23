@@ -176,6 +176,7 @@ struct QuorumNode::Impl {
     StopSignal            round;        // ends one Ballot
     std::thread           listener, follower;
     Clock::time_point     announceAt{};   // the follower's
+    Wake                  newTerm;        // ends its wait for a primary that is over
     std::list<Session>    sessions;     // the listener's
     int                   listenFd{-1};
     uint16_t              port{0};
@@ -229,6 +230,7 @@ struct QuorumNode::Impl {
             std::lock_guard<std::mutex> lock(mu);
             ok = core.hear(term, err);
         }
+        newTerm.raise();
         publish();
         if (!ok) std::fprintf(stderr, "[Quorum] term %llu could not be stored: %s.\n",
                               static_cast<unsigned long long>(term), err.c_str());
@@ -348,6 +350,7 @@ struct QuorumNode::Impl {
             std::lock_guard<std::mutex> lock(mu);
             yes = core.vote(hello.nodeId, hello.term, hello.last, why);
         }
+        newTerm.raise();
         publish();
         if (yes) {
             linkLog("voted for", hello.nodeId, "term " + num(hello.term));
@@ -483,10 +486,7 @@ struct QuorumNode::Impl {
             const int fd = dial(peer.host, peer.port, std::min(kDialLimit, options.peerTimeout), stop);
             if (fd >= 0) {
                 Conn conn(fd, stop);
-                if (join(conn, peer)) {   // it was the primary: it may be again, or the next one is
-                    backoff = options.minBackoff;
-                    turn = 0;
-                }
+                if (join(conn, peer)) backoff = options.minBackoff;   // it was the primary: now try the next
             }
             if (turn % options.peers.size() == 0) {
                 stop.waitFor(backoff);
@@ -582,13 +582,19 @@ struct QuorumNode::Impl {
     void receive(Conn& conn, const QuorumPeer& peer, uint64_t term, std::string& why) {
         repl::Frame frame;
         while (!stop.raised()) {
+            newTerm.arm();
             if (core.role() != QuorumCore::Role::Follower) {
                 why = "this node is no replica now";
                 return;
             }
-            if (core.term() > term) {   // it voted, perhaps: do not wait for this one's silence
+            // It voted, perhaps. The new primary has no quorum while this node
+            // waits here, so not for this one's silence, nor to be read by it:
+            // it hears of the term by its own announcements too.
+            if (core.term() > term) {
                 why = "term " + num(core.term()) + " is newer than its " + num(term);
-                return conn.refuse(core.term(), why);
+                conn.queue(encode(repl::Refuse{core.term(), why}));
+                (void)conn.push();
+                return;
             }
             const bool open = conn.pull();
             repl::Append all;
@@ -624,7 +630,7 @@ struct QuorumNode::Impl {
                 why = "it said nothing for " + num(static_cast<uint64_t>(options.peerTimeout.count())) + " ms";
                 return;
             }
-            conn.wait(kStalledPoll);
+            conn.wait(kStalledPoll, newTerm.fd());
         }
         why = "stopped";
     }
@@ -805,7 +811,7 @@ bool QuorumNode::start(std::string& err) {
             return (err = "replication: node id " + id.nodeId + " is there twice"), false;
         if (!p->wake.open()) return (err = std::string("replication: no pipe: ") + std::strerror(errno)), false;
     }
-    if (!i.stop.open()) return (err = std::string("replication: no pipe: ") + std::strerror(errno)), false;
+    if (!i.stop.open() || !i.newTerm.open()) return (err = std::string("replication: no pipe: ") + std::strerror(errno)), false;
     if (!syncOpenedFile(i.journal, err)) return false;
     {
         std::lock_guard<std::mutex> lock(i.mu);

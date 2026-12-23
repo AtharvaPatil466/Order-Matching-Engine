@@ -284,6 +284,23 @@ public:
     }
     // What `i` holds before the others make it cut anything.
     void keepJournal(int i) { node(i).leftBehind = log(i); }
+    // How many of those records the primary does not have, so were cut. Asked
+    // after each fault: a checkpoint drops what a later look would need.
+    uint64_t takeCuts() {
+        const int p = primary();
+        uint64_t cuts = 0;
+        for (Node& n : nodes_) {
+            if (n.leftBehind.empty() || p < 0) continue;
+            const std::vector<LogRecord> kept = log(p);
+            for (const LogRecord& r : n.leftBehind) {
+                if (kept.empty() || r.index < kept.front().index || r.index > kept.back().index) continue;
+                const LogRecord& k = kept[size_t(r.index - kept.front().index)];
+                cuts += k.term != r.term || k.digest != r.digest;
+            }
+            n.leftBehind.clear();
+        }
+        return cuts;
+    }
 
     // Everything healed and running, one primary, the others attached and level.
     bool settle(double limit) {
@@ -326,6 +343,18 @@ public:
         }
         constexpr long long kInFlight = 200;
         return up && primaries == 1 && low >= 0 && high - low <= kInFlight;
+    }
+
+    // The pair of phase 1, after the load: the standby has stored the last report.
+    // It is asynchronous, so until then it may be behind with nothing wrong.
+    bool standbyLevel(double limit) {
+        std::string body;
+        for (const double end = monoSec() + limit; monoSec() < end; sleepSec(0.2)) {
+            body = soak::httpGet(node(0).engine.adminPort, "/replication", node(0).engine.token);
+            if (body.find("\"connected\":true") != std::string::npos && soak::jsonNum(body, "lagRecords") == 0)
+                return true;
+        }
+        return fail("not_converged", body);
     }
 
     // After the load: every record on every node and known committed.

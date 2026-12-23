@@ -310,6 +310,7 @@ void Run::faults() {
         (this->*f.second)();
         ++done_[f.first];
         if (!cluster_.settle(60)) return;
+        cutRecords_ += cluster_.takeCuts();
         hold(1);
     }
     if (fail_.counts().empty()) promotedTwiceAtOnce();
@@ -350,6 +351,7 @@ int Run::finish() {
     venue_.load = false;
     if (!o_.cluster.phase1 && fail_.counts().empty() && cluster_.settle(60)) cluster_.converge(60);
     sleepSec(1);
+    if (o_.cluster.phase1 && o_.quiet && fail_.counts().empty()) cluster_.standbyLevel(60);
     venue_.stop = true;
     uint64_t unanswered = 0;
     for (auto& c : clients_) {
@@ -358,13 +360,6 @@ int Run::finish() {
     }
     const std::vector<NodeEnd> nodes = cluster_.finish();
     const History h = rec_.copy();
-    for (int i = 0; i < cluster_.size(); ++i)
-        for (const LogRecord& r : cluster_.node(i).leftBehind) {
-            const auto& log = nodes.front().log;
-            if (log.empty() || r.index < log.front().index || r.index > log.back().index) continue;
-            const LogRecord& kept = log[size_t(r.index - log.front().index)];
-            cutRecords_ += kept.term != r.term || kept.digest != r.digest;
-        }
     vacuity(h, nodes);
     const Violations found = check(h, nodes);
     std::ofstream every(o_.cluster.out + "/violations.txt");   // the summary has five of each

@@ -5,6 +5,10 @@
 
 #include "QuorumTestNode.h"
 
+#include <cstdlib>
+#include <fstream>
+#include <set>
+
 using namespace repltest;
 using State = Link::State;
 
@@ -168,6 +172,36 @@ void strangersChangeNothing() {
     until([&] { return t[0].commit->deposed(); });
 }
 
+// What the chaos suite's checker reads: a line a step, with these fields.
+void theTraceNamesEveryStep() {
+    const std::string path = uniqueTempPath("repl_trace.jsonl");
+    std::remove(path.c_str());
+    ::setenv("OB_REPLICATION_TRACE", path.c_str(), 1);
+    {
+        Trio t("trace");
+        t.promote(0);
+        t[0].write(1, 3);
+        t.settle(0);
+        until([&] { return t[1].sink->through == 4 && t[2].sink->through == 4; });
+        t.promote(1);
+        until([&] { return t[0].commit->deposed(); });
+    }
+    ::unsetenv("OB_REPLICATION_TRACE");
+    std::set<std::string> steps;
+    std::ifstream in(path);
+    for (std::string line; std::getline(in, line);) {
+        assert(line.starts_with("{\"a\":\"") && line.ends_with("}"));
+        for (const char* field : {"\"n\":\"", "\"t\":", "\"ts\":"}) assert(line.find(field) != std::string::npos);
+        steps.insert(line.substr(6, line.find('"', 6) - 6));
+    }
+    for (const char* step : {"Restart", "Campaign", "Vote", "Elect", "Write", "Sync", "Receive", "Ack", "Commit",
+                             "Apply", "StepDown"}) {
+        if (steps.count(step) == 0) std::printf("no %s in the trace\n", step);
+        assert(steps.count(step) == 1);
+    }
+    std::remove(path.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -183,6 +217,8 @@ int main() {
     noQuorumNoPromotion();
     std::puts("no quorum, no promotion: ok");
     strangersChangeNothing();
+    std::puts("strangers change nothing: ok");
+    theTraceNamesEveryStep();
     std::puts("QuorumCommitTest passed");
     return 0;
 }

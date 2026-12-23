@@ -279,9 +279,14 @@ struct ItchFeedFlags {
     std::string snapshotPort;    // --itch-snapshot-port P       (OB_ITCH_SNAPSHOT_PORT)
     std::string snapshotBind;    // --itch-snapshot-bind ADDR    (OB_ITCH_SNAPSHOT_BIND)
     std::string heartbeatMs;     // --itch-heartbeat-ms N        (OB_ITCH_HEARTBEAT_MS)
+    bool replicated = false;     // this node replicates: the session carries its term
 };
 
 inline constexpr const char* kDefaultItchSession = "OBENGINE";
+// A node that replicates publishes each term in a session of its own: this name
+// (or --itch-session, at most 4 characters), then the term in 6 digits.
+inline constexpr const char* kDefaultReplicatedItchSession = "OB";
+inline constexpr size_t kItchTermDigits = 6;
 
 // What the feed runs with, once validateItchFeed has passed it.
 struct ItchFeedSettings {
@@ -370,6 +375,7 @@ inline ItchFeedSettings validateItchFeed(const ItchFeedFlags& f, bool journalWai
         s.destIp = f.dest.substr(0, colon);
     }
 
+    if (f.replicated) s.session = kDefaultReplicatedItchSession;
     if (!f.session.empty()) {
         const bool printable = std::all_of(f.session.begin(), f.session.end(),
                                            [](char c) { return c > ' ' && c < 0x7F; });
@@ -377,6 +383,11 @@ inline ItchFeedSettings validateItchFeed(const ItchFeedFlags& f, bool journalWai
             result.fail("--itch-session '" + f.session + "': 1 to " +
                         std::to_string(MOLD_SESSION_BYTES) + " printable characters with no "
                         "spaces (the MoldUDP64 session field)");
+        } else if (f.replicated && f.session.size() > MOLD_SESSION_BYTES - kItchTermDigits) {
+            result.fail("--itch-session '" + f.session + "': at most " +
+                        std::to_string(MOLD_SESSION_BYTES - kItchTermDigits) + " characters on a node "
+                        "that replicates: the term follows in " + std::to_string(kItchTermDigits) +
+                        " digits, so that each primary's feed is a session of its own");
         } else {
             s.session = f.session;
         }
@@ -438,6 +449,23 @@ inline ItchFeedSettings validateItchFeed(const ItchFeedFlags& f, bool journalWai
                     "0 sends none)");
     }
     return s;
+}
+
+// What a replicated node's feed runs with in `term` (MatchingRules Rule 13.12):
+// a session no other term has, whose number and store files are its own too. A
+// new primary cannot know the last number the old one sent, and a number used
+// twice in one session is dropped by every subscriber as a duplicate.
+inline bool itchFeedOfTerm(ItchFeedSettings& s, uint64_t term, std::string& error) {
+    const std::string digits = std::to_string(term);
+    if (digits.size() > kItchTermDigits) {
+        error = "term " + digits + " does not fit the ITCH session's " +
+                std::to_string(kItchTermDigits) + " digits";
+        return false;
+    }
+    s.session += std::string(kItchTermDigits - digits.size(), '0') + digits;
+    if (!s.seqFile.empty()) s.seqFile += "." + s.session;
+    if (!s.storeFile.empty()) s.storeFile += "." + s.session;
+    return true;
 }
 
 // ── Order port bind (--gateway-bind) ────────────────────────────────────

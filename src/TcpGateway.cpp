@@ -809,6 +809,7 @@ bool TcpGateway::handleLogin(int fd, ClientState& state,
                      .kv("participants", (long long)state.identity.allowed().size()));
 
     resp.type = GatewayResponse::Type::Ack;
+    resp.sequenceId = term_;
     sendResponse(fd, resp);
     return true;
 }

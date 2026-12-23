@@ -4,7 +4,9 @@
 //
 //   1. node-a and node-b keep books, node-c is the witness (--engines 3: it keeps
 //      a book too). node-a is promoted. Clients send orders with unique ids and
-//      write down every answer and report; the feeds are listened to.
+//      write down every answer and report; what is not answered they settle
+//      under a later term, or send again (Runbook §10). The feeds are listened to,
+//      and one subscriber follows them from primary to primary.
 //   2. Faults from a deck shuffled by the seed, each at least once if there is
 //      time: the primary killed, a replica killed, the primary stopped (SIGSTOP)
 //      past every timeout while another is promoted, the primary cut off from
@@ -111,6 +113,7 @@ private:
     double isolate(int node, bool out, bool in);
     void endCutOff(int node, double from) { rec_.cutOff({node, from, monoSec()}); }
     int finish();
+    void followed();
     void vacuity(const History& h, const std::vector<NodeEnd>& nodes);
 
     Options o_;
@@ -122,7 +125,7 @@ private:
     std::vector<std::unique_ptr<Client>> clients_;
     FeedListener feeds_;
     std::map<std::string, int> done_;
-    uint64_t cutRecords_{0};
+    uint64_t cutRecords_{0}, sentAgain_{0};
 };
 
 void Run::startLoad() {
@@ -342,22 +345,39 @@ void Run::vacuity(const History& h, const std::vector<NodeEnd>& nodes) {
     if (o_.quiet || o_.cluster.phase1 || o_.seconds < 240) return;
     need(late > 0, "no order was sent while a primary was cut off");
     need(cluster_.stepDowns > 0, "no old primary ever stepped down");
+    need(sentAgain_ > 0, "no unanswered order was sent again to a new primary");
+    need(feeds_.subscriber().sessionsTaken() >= 5, "the subscriber followed fewer than five primaries");
     need(cutRecords_ > 0, "no old primary came back with records the others do not have");
     need(done_.size() == 11, "not every fault was injected");
     need(nodes.front().log.back().term >= 5, "fewer than five terms");
 }
 
+// The subscriber that followed every primary holds the last one's book.
+void Run::followed() {
+    const int p = primary();
+    const auto& sub = feeds_.subscriber();
+    std::string its, theirs;
+    for (const double end = monoSec() + 20; monoSec() < end; sleepSec(0.2)) {
+        its = cluster_.levelsOf(sub);
+        if (its == (theirs = cluster_.levelsOf(p))) break;
+    }
+    rec_.subscriberEnds(its, theirs, sub.error());
+}
+
 int Run::finish() {
     venue_.load = false;
-    if (!o_.cluster.phase1 && fail_.counts().empty() && cluster_.settle(60)) cluster_.converge(60);
+    if (!o_.cluster.phase1 && fail_.counts().empty() && cluster_.settle(60) && cluster_.converge(60))
+        followed();
     sleepSec(1);
     if (o_.cluster.phase1 && o_.quiet && fail_.counts().empty()) cluster_.standbyLevel(60);
     venue_.stop = true;
-    uint64_t unanswered = 0, resumesDeposed = 0;
+    uint64_t unanswered = 0, resumesDeposed = 0, committed = 0;
     for (auto& c : clients_) {
         c->join();
         unanswered += c->unanswered;
         resumesDeposed += c->resumesDeposed;
+        committed += c->foundCommitted;
+        sentAgain_ += c->sentAgain;
     }
     const std::vector<NodeEnd> nodes = cluster_.finish();
     const History h = rec_.copy();
@@ -379,6 +399,9 @@ int Run::finish() {
     out << "seed: " << o_.cluster.seed << "\nseconds of faults: " << o_.seconds << "\nnodes: "
         << (o_.cluster.phase1 ? "phase 1 pair" : o_.cluster.witness ? "two and a witness" : "three books")
         << "\nacknowledged: " << h.acks.size() << "\nunanswered: " << unanswered
+        << "\n  of them found committed by their reports: " << committed << ", sent again under a later term: " << sentAgain_
+        << "\nfeed sessions a subscriber followed: " << feeds_.subscriber().sessionsTaken() << ", messages it asked for again: "
+        << feeds_.subscriber().recoveredMessages()
         << "\nresumes refused by a node deposed since the login: " << resumesDeposed
         << "\nreports heard: " << h.reports.size() << "\nfeed messages naming an order: " << h.md.size()
         << "\npromotions: " << cluster_.promotions << "\nstep-downs: " << cluster_.stepDowns

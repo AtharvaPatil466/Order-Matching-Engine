@@ -455,7 +455,8 @@ private:
         if (cfg_.journalMaxMb > 0) a.insert(a.end(), {"--journal-max-mb", s(cfg_.journalMaxMb)});
         if (n.hasBook)
             a.insert(a.end(), {"--report-store", n.file("reports.store"), "--itch-dest", at(n.feedPort),
-                               "--itch-seq-file", n.file("itch.seq"), "--itch-session", "CHAOS" + s(i)});
+                               "--itch-seq-file", n.file("itch.seq"), "--itch-session", FeedListener::kSession,
+                               "--itch-retransmit-port", s(n.feedPort + 1)});
         else
             a.push_back("--journal-only");
         if (cfg_.phase1) {
@@ -533,6 +534,40 @@ private:
         return s + "\n";
     }
 
+public:
+    // The levels /book shows, without their order counts.
+    std::string levelsOf(int i) {
+        std::string all;
+        for (size_t s = 0; s < cfg_.symbols; ++s) {
+            const std::string body = soak::httpGet(node(i).engine.adminPort,
+                                                   "/book?symbolId=" + std::to_string(s), node(i).engine.token);
+            for (const char* side : {"bids", "asks"}) {
+                all += side;
+                for (const auto& [price, qty, count] : soak::parseSide(body, side))
+                    all += " " + std::to_string(price) + "x" + std::to_string(qty);
+                all += "\n";
+            }
+        }
+        return all;
+    }
+    // The same of a subscriber's.
+    std::string levelsOf(const OrderMatcher::testing::ItchFeedClient& c) const {
+        std::string all;
+        const auto top = [&](const char* side, auto from, auto to) {
+            all += side;
+            for (int n = 0; from != to && n < 10; ++from, ++n)
+                all += " " + std::to_string(from->first) + "x" + std::to_string(from->second);
+            all += "\n";
+        };
+        for (size_t s = 0; s < cfg_.symbols; ++s) {
+            const auto bids = c.depth(SymbolId(s), Side::Buy), asks = c.depth(SymbolId(s), Side::Sell);
+            top("bids", bids.rbegin(), bids.rend());
+            top("asks", asks.begin(), asks.end());
+        }
+        return all;
+    }
+
+private:
     std::string liveBook(int i) {
         std::string all;
         for (size_t s = 0; s < cfg_.symbols; ++s) {

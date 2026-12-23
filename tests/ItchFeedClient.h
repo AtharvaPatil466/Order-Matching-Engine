@@ -40,6 +40,11 @@
 // the End of Snapshot number N, drops what it buffered below N and applies the
 // rest.
 //
+// Replicated venues (Rule 13.12): followTerms() makes `session` the name before
+// the term. The client then takes the session with the highest term it has seen,
+// starts it at 1 with empty books, and ignores every datagram of a lower one: a
+// primary that was replaced and does not know it still heartbeats there.
+//
 // A range the service no longer holds (MatchingRules Rule 13.7: the part it
 // holds, then End of Session 'Z') is lost for good. The client steps over it
 // and every symbol's book goes stale: their messages are not applied until
@@ -74,8 +79,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -88,8 +95,8 @@ namespace testing {
 class ItchFeedClient {
 public:
     explicit ItchFeedClient(std::string session) : session_(std::move(session)) {
-        mold_.setExpectedSession(session_);
-        mold_.setOnMessage([this](uint64_t seq, const uint8_t* d, size_t n) {
+        mold_->setExpectedSession(session_);
+        mold_->setOnMessage([this](uint64_t seq, const uint8_t* d, size_t n) {
             pending_.emplace(seq, std::vector<uint8_t>(d, d + n));
         });
     }
@@ -113,6 +120,16 @@ public:
     // While false, live datagrams are discarded unseen: a subscriber that has
     // not joined the group yet. True (the default) receives them.
     void setListening(bool on) { listening_.store(on); }
+
+    // Follow the venue from primary to primary. Before start(). `onSession` runs on
+    // the receive thread with the term just taken and returns where to recover
+    // that primary's gaps from (0: nowhere).
+    void followTerms(std::function<uint16_t(uint64_t term)> onSession) {
+        base_ = session_;
+        onSession_ = std::move(onSession);
+        session_ += std::string(6, '0');   // no primary yet: terms begin at 1
+        mold_->setExpectedSession(session_);
+    }
 
     // Live datagrams carrying any sequence in `seqs` are discarded on arrival,
     // as if the network lost them; each sequence is lost once, so what a
@@ -183,7 +200,7 @@ public:
         for (size_t k = 0; k + 1 < snap.messages.size(); ++k) apply(snap.messages[k]);
         // Step the front to `next`: a placeholder for every number below it
         // not yet buffered, then everything below it is dropped unapplied.
-        for (uint64_t seq = mold_.nextExpectedSequence(); seq < next; ++seq)
+        for (uint64_t seq = mold_->nextExpectedSequence(); seq < next; ++seq)
             feedRecovered(seq, nullptr, 0);
         pending_.erase(pending_.begin(), pending_.lower_bound(next));
         applyContiguous();
@@ -206,7 +223,6 @@ public:
     }
 
     uint16_t port() const { return port_; }
-    const std::string& session() const { return session_; }
 
     // ── What the client has rebuilt, by symbol id. Every accessor locks. ──
     template <typename F>
@@ -215,8 +231,11 @@ public:
         return f();
     }
 
+    std::string session() const { return locked([&] { return session_; }); }
+    // Sessions taken since followTerms().
+    uint64_t sessionsTaken() const { return locked([&] { return sessionsTaken_; }); }
     // The next sequence it will apply: everything below has been applied.
-    uint64_t nextExpected() const { return locked([&] { return mold_.nextExpectedSequence(); }); }
+    uint64_t nextExpected() const { return locked([&] { return mold_->nextExpectedSequence(); }); }
     // The displayed book of `symbol`, as price -> shares per side.
     std::map<Price, Quantity> depth(SymbolId symbol, Side side) const {
         return locked([&] {
@@ -325,15 +344,17 @@ private:
     // one but never dropped on purpose and never counted as an arrival.
     void onAnswer(const uint8_t* data, size_t len) {
         const size_t before = pending_.size();
-        mold_.feedPacket(data, len);
+        mold_->feedPacket(data, len);
         recovered_ += pending_.size() - before;
         applyContiguous();
     }
 
     void onDatagram(const uint8_t* data, size_t len) {
         MoldHeader h;
-        if (!moldReadHeader(data, len, h) || h.session != session_) {
-            mold_.feedPacket(data, len);  // counts it; applies nothing
+        const bool isMold = moldReadHeader(data, len, h);
+        if (isMold && onSession_ && isLaterTerm(h.session)) takeSession(h.session);
+        if (!isMold || h.session != session_) {
+            mold_->feedPacket(data, len);  // counts it; applies nothing
             return;
         }
         if (h.messageCount == MOLD_HEARTBEAT) {
@@ -354,13 +375,35 @@ private:
                 return;
             }
         }
-        mold_.feedPacket(data, len);
+        mold_->feedPacket(data, len);
         applyContiguous();
+    }
+
+    bool isLaterTerm(const std::string& s) const {
+        return s.size() == session_.size() && s.compare(0, base_.size(), base_) == 0 &&
+               s.find_first_not_of("0123456789", base_.size()) == std::string::npos && s > session_;
+    }
+
+    void takeSession(const std::string& next) {
+        session_ = next;
+        mold_.emplace();
+        mold_->setExpectedSession(session_);
+        mold_->setOnMessage([this](uint64_t seq, const uint8_t* d, size_t n) {
+            pending_.emplace(seq, std::vector<uint8_t>(d, d + n));
+        });
+        pending_.clear();
+        received_.clear();
+        books_.clear();
+        resynced_.clear();
+        lossOpen_ = endOfSession_ = false;
+        highest_ = askedFrom_ = 0;
+        ++sessionsTaken_;
+        retransmitPort_ = onSession_(std::stoull(next.substr(base_.size())));
     }
 
     // Apply every buffered message below the contiguous front, in order.
     void applyContiguous() {
-        const uint64_t front = mold_.nextExpectedSequence();
+        const uint64_t front = mold_->nextExpectedSequence();
         while (!pending_.empty() && pending_.begin()->first < front) {
             apply(pending_.begin()->second);
             if (!pending_.begin()->second.empty())
@@ -420,8 +463,8 @@ private:
             return;
         }
         if (retransmitPort_ == 0) return;
-        for (uint64_t from = mold_.nextExpectedSequence(); from <= highest_;
-             from = mold_.nextExpectedSequence()) {
+        for (uint64_t from = mold_->nextExpectedSequence(); from <= highest_;
+             from = mold_->nextExpectedSequence()) {
             const uint64_t want = std::min<uint64_t>(highest_ - from + 1, ITCH_RETRANSMIT_MAX_REPLAY);
             if (!recover(from, static_cast<uint16_t>(want))) return;  // the next datagram retries
             applyContiguous();
@@ -431,7 +474,7 @@ private:
     // One UDP request for the front's hole, unless the same front was asked
     // for within the last 50 ms (the server throttles each source).
     void requestIfBehind() {
-        const uint64_t from = mold_.nextExpectedSequence();
+        const uint64_t from = mold_->nextExpectedSequence();
         if (from > highest_) return;
         const auto now = std::chrono::steady_clock::now();
         if (from == askedFrom_ && now - askedAt_ < std::chrono::milliseconds(50)) return;
@@ -457,6 +500,7 @@ private:
     // empty placeholders so the front can pass them. False when nothing moved.
     bool recover(uint64_t from, uint16_t count) {
         const Fetched f = fetchRange(retransmitPort_, from, count);
+        if (!f.connected && onSession_) return false;   // that primary is gone; so is its session
         if (!f.connected) return fail("retransmission: cannot connect to port " +
                                       std::to_string(retransmitPort_));
         if (f.rejected) fail("retransmission: login rejected");
@@ -510,7 +554,7 @@ private:
         writeU16BE(pkt.data() + MOLD_HEADER_BYTES, static_cast<uint16_t>(len));
         if (len > 0) std::memcpy(pkt.data() + MOLD_HEADER_BYTES + 2, payload, len);
         const size_t before = pending_.size();
-        mold_.feedPacket(pkt.data(), pkt.size());
+        mold_->feedPacket(pkt.data(), pkt.size());
         return pending_.size() > before;
     }
 
@@ -540,7 +584,10 @@ private:
         return false;
     }
 
-    const std::string session_;
+    std::string session_;
+    std::string base_;   // followTerms(): session_ without its term
+    std::function<uint16_t(uint64_t)> onSession_;
+    uint64_t sessionsTaken_{0};
     int fd_{-1};
     int reqFd_{-1};
     uint16_t port_{0};
@@ -549,7 +596,7 @@ private:
     std::thread thread_;
 
     mutable std::mutex mu_;  // everything below
-    MoldUDP64Subscriber mold_;
+    std::optional<MoldUDP64Subscriber> mold_{std::in_place};   // one per session
     std::map<uint64_t, std::vector<uint8_t>> pending_;  // delivered, not yet applied
     std::map<SymbolId, ItchBookReplay> books_;
     std::map<SymbolId, std::vector<char>> states_;

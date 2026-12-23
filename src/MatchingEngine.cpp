@@ -908,7 +908,13 @@ void MatchingEngine::workerLoop(size_t threadIndex) {
         // D3: about to park, so nothing more joins the journal's batch until
         // the next order arrives — which on a quiet book may be never. Commit
         // it now rather than leave acked orders in memory for kill -9.
-        if (journal_) commitJournal();
+        // Waited for (io_uring), so that an answer held for it can leave. Not all
+        // of it, and the journal has not halted: a cut-short write (a fault
+        // point) is tried again, and asleep nobody would.
+        if (journal_ && !syncDurableIndex()) {
+            idleSpins = 128;
+            continue;
+        }
 
         queueWakeups_[threadIndex].wait(observedWake, std::memory_order_relaxed);
         observedWake = queueWakeups_[threadIndex].load(std::memory_order_relaxed);
@@ -1142,14 +1148,15 @@ MatchingEngine::RecordRef MatchingEngine::recordOutcome(SymbolId symbol, const O
     return ref;
 }
 
-void MatchingEngine::syncDurableIndex() {
+bool MatchingEngine::syncDurableIndex() {
     std::lock_guard<std::mutex> lock(journalMutex_);
-    if (!journal_) return;
+    if (!journal_) return true;
     journal_->flush();
+    if (journal_->halted()) return true;
     // The journal's own word: a record written whose sync has not happened (the
     // journal.commit.fsync_fail fault) is not pending, and not durable either.
-    if (!journal_->halted())
-        durableIndex_.store(journal_->durableIndex(), std::memory_order_release);
+    durableIndex_.store(journal_->durableIndex(), std::memory_order_release);
+    return journal_->pendingEntries() == 0;
 }
 
 void MatchingEngine::processRequest(size_t threadIndex, const OrderRequest& req) {
@@ -3026,8 +3033,11 @@ bool MatchingEngine::syncJournalForReports() {
 }
 
 void MatchingEngine::commitJournalIfDue() {
-    std::lock_guard<std::mutex> lock(journalMutex_);
-    if (journal_) journal_->commitIfDue();
+    {
+        std::lock_guard<std::mutex> lock(journalMutex_);
+        if (!journal_ || !journal_->commitIfDue()) return;
+    }
+    (void)syncDurableIndex();
 }
 
 bool MatchingEngine::enableJournal(const std::string& path, Journal::SyncPolicy policy) {

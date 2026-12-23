@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Three OrderEngine nodes in a quorum under load and faults, and a checker of
-# everything their clients were told (tools/ChaosHarness.cpp; docs/Runbook.md §10).
+# everything their clients and one feed subscriber were told (tools/ChaosHarness.cpp; docs/Runbook.md §10).
 #
 # Usage: scripts/chaos_ha.sh [all|self-test|phase1|run|regress|nightly] [ChaosHarness flags...]
 #   self-test  the checker's rules on planted violations, and the proxy (seconds)

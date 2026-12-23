@@ -261,6 +261,30 @@ TEST(ItchFeedClientTest, AnotherSessionIsNotApplied) {
     EXPECT_EQ(client.datagramSequences(), (std::vector<uint64_t>{1}));
 }
 
+// Rule 13.12, the subscriber's half.
+TEST(ItchFeedClientTest, ALaterTermsSessionReplacesTheBookAndAnEarlierOneIsIgnored) {
+    ItchFeedClient client("V");
+    std::vector<uint64_t> terms;   // written before start() or under the client's lock
+    client.followTerms([&](uint64_t term) { terms.push_back(term); return uint16_t{0}; });
+    ASSERT_TRUE(client.start());
+    HandFeed first("V000009", client.port()), second("V000010", client.port());
+    ASSERT_TRUE(first.started() && second.started());
+    first.add(0, 1, Side::Buy, 10, 1000);
+    first.add(0, 2, Side::Buy, 10, 1001);
+    ASSERT_TRUE(ItchFeedClient::waitUntil([&] { return client.liveOrders(0) == 2; }, kWaitMs));
+    second.add(0, 3, Side::Buy, 5, 990);
+    ASSERT_TRUE(ItchFeedClient::waitUntil([&] { return client.session() == "V000010"; }, kWaitMs));
+    // The replaced primary's next message is one the new session would take as its own.
+    first.add(0, 4, Side::Buy, 10, 1002);
+    second.add(0, 5, Side::Buy, 5, 991);
+    ASSERT_TRUE(ItchFeedClient::waitUntil([&] { return client.nextExpected() == 3; }, kWaitMs));
+    EXPECT_EQ(client.depth(0, Side::Buy), (std::map<Price, Quantity>{{990, 5}, {991, 5}}));
+    EXPECT_EQ(client.sessionsTaken(), 2u);
+    EXPECT_EQ(client.error(), "");
+    client.stop();
+    EXPECT_EQ(terms, (std::vector<uint64_t>{9, 10}));
+}
+
 TEST(ItchFeedClientTest, ALostRangeLeavesEveryBookStaleUntilItsResync) {
     ItchFeedClient client("HAND");
     client.dropSequences({3});

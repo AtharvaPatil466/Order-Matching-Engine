@@ -155,6 +155,16 @@ inline GatewayHeartbeatV2 makeGatewayHeartbeat(uint64_t clientRequestId = 0) {
 // whatever it sends; a heartbeat before then is refused with an Error, the
 // connection staying up for the login.
 
+// The term in a login's Ack. Its sequenceId is the term of the primary that
+// answers, on a node that replicates (docs/HighAvailability.md §7), else 0. A
+// term only rises, and a primary of a later one has ended every earlier one:
+// what an earlier primary was sent and did not have committed never will be. So
+// a client that was given no answer to an order, and then logs in under a
+// HIGHER term than the one it sent it in, resumes its reports and reads to the
+// number the resume's Ack names. A report that names the order says what became
+// of it; if none does, the order does not exist and is sent again. Under the
+// same term it is still on its way, and must not be.
+
 // Ack and Error answer the request named by the V2 header's clientRequestId.
 // TradeNotification and OrderUpdateNotification are execution reports: sent
 // unasked, with clientRequestId 0, to every session that may act for the
@@ -376,6 +386,10 @@ public:
     // act as a participant its credential covers. With none, the gateway keeps
     // the pre-H7 behaviour and takes req.participantId on trust.
     void setParticipantAuth(const ParticipantAuth* auth) { auth_ = auth; }
+
+    // On a node that replicates, before start(): the term it is primary of, for
+    // the login's answer ("The term in a login's Ack" above).
+    void setTerm(uint64_t term) { term_ = term; }
 
     // Tell participants what happened to their orders (fills, engine cancels,
     // post-ack rejects), and hold the books' existing listener (the market-
@@ -727,6 +741,7 @@ private:
 
     // Idle timeout (default 60 seconds)
     const ParticipantAuth* auth_{nullptr};
+    uint64_t term_{0};   // setTerm
     std::chrono::seconds idleTimeout_{60};
 
     // Ceiling on one client's queued outbound bytes. A slow reader is not

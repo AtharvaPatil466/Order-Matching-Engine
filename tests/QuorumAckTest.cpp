@@ -122,6 +122,28 @@ void waitsForThisDiskToo() {
     std::puts("PASS waits for this disk too");
 }
 
+// The disk takes nothing of a lone order's record at first, and no order follows
+// whose sync would cover it. The worker's own next try must write it, and say so.
+void aCutShortWriteNeedsNoNextOrder() {
+    if (!kFaults) return;
+    Cluster c("alone");
+    Venue& v = c.primary;
+    auto& faults = healthyDisks();
+    v.start();
+    Session maker(v.port(), "maker", "m-secret");
+    CHECK(faults.arm("journal.commit.short_write", 1.0), "arm");
+    CHECK(maker.c.sendOrderV2(limit(kMaker, 1, Side::Buy, 900, 5), 1), "send");
+    until([&] { return faults.activations("journal.commit.short_write") > 1; });
+    v.engine.waitForDrain();
+    const Journal& journal = *v.engine.getJournal();
+    const uint64_t last = journal.lastIndex();
+    CHECK(journal.durableIndex() < last, "it is durable here after all");
+    faults.disarm();
+    until([&] { return journal.durableIndex() >= last && c.ship(c.a) && c.a.synced >= last; });
+    CHECK(maker.answer().r.type == kAck, "it was never answered");
+    std::puts("PASS a cut-short write needs no next order");
+}
+
 void flow() {
     Cluster c("flow");
     Venue& v = c.primary;
@@ -182,6 +204,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     waitsForOneReplica();
     if (kFaults) waitsForThisDiskToo();
+    aCutShortWriteNeedsNoNextOrder();
     flow();
     return 0;
 }

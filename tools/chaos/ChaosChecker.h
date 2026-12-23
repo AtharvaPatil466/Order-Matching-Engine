@@ -22,6 +22,12 @@
 //   witness_spoke           a witness answered, reported, published or took a client's
 //                           connection, leading or not
 //   two_primaries_in_term   two nodes called themselves primary of one term
+//   order_twice             one new order is in a journal twice: a client sent it
+//                           again when it was committed after all
+//   md_session_broken       a feed used a number twice in one session, or a session
+//                           of a term its node did not lead
+//   subscriber_differs      a subscriber that followed the feed from primary to
+//                           primary ends with another book than the last one's
 //   stream_broken           a node could not resume a client after its last report,
 //                           or skipped one
 //
@@ -57,6 +63,10 @@ struct History {
     std::vector<Elected> elections;         // in the order seen
     std::vector<std::string> streamsBroken;
     std::vector<std::string> witnessTook;   // a client's connection
+    std::vector<std::string> duplicates;    // a node said an order id is taken
+    std::map<uint64_t, int> feedSessions;   // term in the session's name -> the node that sent it
+    std::vector<std::string> feedBroken;
+    std::string subscriberBook, primaryBook, subscriberError;   // at the end
 };
 
 struct LogRecord { uint64_t index, term, digest; ClientOrder order; bool addsOrder, namesOrder; };
@@ -91,6 +101,9 @@ public:
         terms();
         for (const std::string& r : h_.streamsBroken) add("stream_broken", r);
         for (const std::string& r : h_.witnessTook) add("witness_spoke", r);
+        for (const std::string& r : h_.duplicates) add("order_twice", r);
+        for (const std::string& r : h_.feedBroken) add("md_session_broken", r);
+        subscriber();
         silent(h_.acks, "answered");
         silent(h_.reports, "reported");
         silent(h_.md, "published");
@@ -182,11 +195,26 @@ private:
         }
     }
 
+    // Every feed session is of a term its node led, and following them ends at the book.
+    void subscriber() {
+        for (const auto& [term, node] : h_.feedSessions)
+            if (std::none_of(h_.elections.begin(), h_.elections.end(), [&, t = term, n = node](const Elected& e) {
+                    return e.term == t && e.node == n;
+                }))
+                add("md_session_broken", at(node) + " published a session of term " + std::to_string(term) +
+                                             ", which it did not lead");
+        if (h_.subscriberBook != h_.primaryBook)
+            add("subscriber_differs", "\n  subscriber " + h_.subscriberBook.substr(0, 300) +
+                                          "\n  primary    " + h_.primaryBook.substr(0, 300));
+        if (!h_.subscriberError.empty()) add("subscriber_differs", h_.subscriberError);
+    }
+
     void ackedOrders() {
         for (const NodeEnd& n : nodes_) {
             std::set<ClientOrder> added, named;
             for (const LogRecord& r : n.log) {
-                if (r.addsOrder) added.insert(r.order);
+                if (r.addsOrder && !added.insert(r.order).second)
+                    add("order_twice", text(r.order) + " is in the journal of " + n.name + " twice");
                 if (r.namesOrder) named.insert(r.order);
             }
             // A checkpoint drops records; the streams never do. A witness whose
@@ -297,6 +325,8 @@ inline Case cleanCase() {
     }
     c.h.elections = {{0, 1, 0.5}, {1, 2, 10}};
     c.h.cutOffs = {{0, 5, 20}};
+    c.h.feedSessions = {{1, 0}, {2, 1}};
+    c.h.subscriberBook = c.h.primaryBook = "book";
     for (uint64_t i = 1; i <= 4; ++i) {
         const int node = i <= 2 ? 0 : 1;
         const double sent = i <= 2 ? double(i) : 10.0 + double(i);
@@ -359,6 +389,14 @@ inline std::string selfTest() {
     must("witness_spoke", [](Case& c) { c.h.witnessTook.push_back("node-c took a connection"); });
     must("two_primaries_in_term", [](Case& c) { c.h.elections.push_back({0, 2, 11}); });
     must("stream_broken", [](Case& c) { c.h.streamsBroken.push_back("x"); });
+    must("order_twice", [](Case& c) {
+        for (NodeEnd& n : c.nodes) n.log.push_back({5, 2, 101, {7, 1}, true, true});
+    });
+    must("order_twice", [](Case& c) { c.h.duplicates.push_back("x"); });
+    must("md_session_broken", [](Case& c) { c.h.feedSessions[2] = 0; });
+    must("md_session_broken", [](Case& c) { c.h.feedBroken.push_back("x"); });
+    must("subscriber_differs", [](Case& c) { c.h.subscriberBook = "x"; });
+    must("subscriber_differs", [](Case& c) { c.h.subscriberError = "x"; });
     if (!refusedAsDeposed("this node is no longer the primary; reconnect") ||
         refusedAsDeposed("resume point 9 is beyond the end of participant 7's stream (5)"))
         bad += "a deposed node's refusal is not told from a lost stream\n";

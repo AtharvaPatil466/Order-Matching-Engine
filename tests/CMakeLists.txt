@@ -1133,6 +1133,14 @@ enable_assertions(StandbyRefusesLowerTermTest)
 add_test(NAME StandbyRefusesLowerTermTest COMMAND StandbyRefusesLowerTermTest)
 set_tests_properties(StandbyRefusesLowerTermTest PROPERTIES TIMEOUT 300 LABELS "project;recovery;concurrency")
 
+# Quorum replication (ReplicationQuorum.h): a divergent suffix is cut durably
+# before anything is written after it.
+add_executable(ReplicaTruncatesDivergentSuffixTest ReplicaTruncatesDivergentSuffixTest.cpp)
+target_link_libraries(ReplicaTruncatesDivergentSuffixTest PRIVATE OrderMatcher ${CMAKE_DL_LIBS})
+enable_assertions(ReplicaTruncatesDivergentSuffixTest)
+add_test(NAME ReplicaTruncatesDivergentSuffixTest COMMAND ReplicaTruncatesDivergentSuffixTest)
+set_tests_properties(ReplicaTruncatesDivergentSuffixTest PROPERTIES TIMEOUT 300 LABELS "project;recovery;concurrency")
+
 # The node's durable term: never lower after a crash, and a damaged file stops
 # the boot.
 add_executable(TermStoreTest TermStoreTest.cpp)

@@ -223,7 +223,12 @@ struct JournalEntry {
         // newQty = filledQty, price = lastFillPrice, displayQty = OrderStatus,
         // minQty = RejectReason, hidden = the event drew the book's event
         // number. Safe to skip like Counters: it changes nothing.
-        Outcome = 10
+        Outcome = 10,
+        // The first record of a primary elected by a quorum (docs/
+        // HighAvailability.md 5.2): committing it commits every record of the
+        // terms before it, which counting replicas alone may not. It changes
+        // no book and causes no report. Safe to skip like Counters.
+        TermStart = 11
     };
 
     Type entryType;
@@ -647,6 +652,13 @@ public:
         appendEntry(entry);
     }
 
+    void logTermStart() {
+        JournalEntry entry{};
+        entry.entryType = JournalEntry::Type::TermStart;
+        entry.timestamp = now();
+        appendEntry(entry);
+    }
+
     void logPegQueue(OrderId id, SymbolId symbolId, Quantity queue = SNAPSHOT_PEG_QUEUE) {
         JournalEntry entry{};
         entry.entryType = JournalEntry::Type::Snapshot;
@@ -720,6 +732,76 @@ public:
         }
         return lastIndex() == entries.back().logIndex ||
                refuse("the disk took the records only through " + std::to_string(lastIndex()));
+    }
+
+    // A replica's cut (docs/HighAvailability.md 5.2): drop every record after
+    // `index`, which another node's journal does not have. Durable before this
+    // returns, and so before anything is written after it: a power cut that
+    // brought the old records back behind new ones would leave a log no node
+    // ever wrote. False, `err` saying why, with nothing changed, for an index
+    // this journal does not have or one inside its checkpoint, whose records
+    // are gone; false too when the disk fails, which halts the journal. Each
+    // step is an event of the structured log. Under the append lock.
+    bool truncateTo(uint64_t index, std::string& err) {
+        const auto refuse = [&err](std::string why) {
+            err = std::move(why);
+            return false;
+        };
+        if (!file_ || recoveryFailed_ || halted())
+            return refuse("the journal " + filePath_ + " cannot be cut");
+        cutTornTail();
+        if (isV3_)
+            return refuse("the journal " + filePath_ + " is in format v3, which has no terms");
+        flush();
+        if (halted() || !batch_.empty()) return refuse("the journal has records it cannot write");
+        const uint64_t last = lastIndex();
+        if (index >= last) {
+            return index == last || refuse("the journal ends at record " + std::to_string(last) +
+                                           ", before " + std::to_string(index));
+        }
+        if (index < covered_.index)
+            return refuse("a cut after record " + std::to_string(index) +
+                          " would reach into the checkpoint, which covers the records through " +
+                          std::to_string(covered_.index));
+
+        const uint64_t keep = sequence_ - (last - index);   // records in the file, its own included
+        uint64_t keptTerm = covered_.term;
+        if (index > covered_.index) {
+            char raw[sizeof(JournalEntry)];
+            JournalEntry e{};
+            if (::pread(fileno(file_), raw, sizeof raw,
+                        static_cast<off_t>(dataOffset_ + (keep - 1) * sizeof raw)) !=
+                    static_cast<ssize_t>(sizeof raw) ||
+                !decodeRecord(raw, false, e) || e.logIndex != index)
+                return refuse("record " + std::to_string(index) + " cannot be read back");
+            keptTerm = e.term;
+        }
+        const auto step = [&](const char* name) {
+            obSink().log(obEvent("journal.cut", LogSeverity::Warn)
+                             .kv("step", std::string(name))
+                             .kv("after", static_cast<unsigned long long>(index))
+                             .kv("dropped", static_cast<unsigned long long>(last - index)));
+        };
+        step("begin");
+        const size_t bytes = dataOffset_ + static_cast<size_t>(keep) * sizeof(JournalEntry);
+        durableIndex_.store(index, std::memory_order_release);
+        if (::ftruncate(fileno(file_), static_cast<off_t>(bytes)) != 0) {
+            halt("cutting a divergent suffix", errno);
+            return refuse("the journal halted while cutting");
+        }
+        step("truncated");
+        if (!syncFile()) {
+            halt("syncing the cut of a divergent suffix", errno);
+            return refuse("the journal halted while syncing the cut");
+        }
+        step("durable");
+        std::fseek(file_, 0, SEEK_END);
+        sequence_ = keep;
+        lastTerm_ = keptTerm;
+        writtenUnsynced_ = 0;
+        bytesOnDisk_.store(bytes, std::memory_order_relaxed);
+        persistedEntries_.store(static_cast<size_t>(keep), std::memory_order_relaxed);
+        return true;
     }
 
     // Do `entries` follow `at` in the log: each index one more than the last,
@@ -1065,6 +1147,15 @@ public:
     // process wrote counts as durable once the file is opened; whoever sends
     // records away syncs the file once first (ReplicationShipper::start).
     uint64_t durableIndex() const { return durableIndex_.load(std::memory_order_acquire); }
+
+    // Called after durableIndex() moved, on the writer's thread or the io_uring
+    // reaper's, so that a shipper need not poll. It must not block, and must
+    // not call back into the journal. Any thread; once this returns, the old
+    // one is not running.
+    void setDurableWake(std::function<void()> wake) {
+        std::lock_guard<std::mutex> lock(wakeMu_);
+        durableWake_ = std::move(wake);
+    }
 
     // lastIndex() with that entry's term: what a checkpoint taken now covers.
     LogPosition lastPosition() const { return {lastIndex(), lastTerm_}; }
@@ -1448,7 +1539,7 @@ protected:
             }
         }
 
-        if (durable) durableIndex_.store(sequence_ + indexOffset_, std::memory_order_release);
+        if (durable) nowDurable(sequence_ + indexOffset_);
 
         // Only whole entries land, so this stays exact. Atomic because the
         // io_uring reaper reaches this path off the caller's thread, the same
@@ -1482,6 +1573,12 @@ protected:
         // (no stale CRCs/sequences), zero out those fields now.
         batch_.erase(batch_.begin(), batch_.begin() + static_cast<std::ptrdiff_t>(toWrite));
         clearNumbers(batch_);
+    }
+
+    void nowDurable(uint64_t index) {
+        durableIndex_.store(index, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(wakeMu_);
+        if (durableWake_) durableWake_();
     }
 
     // `n` entries were written; returns how many are now durable to report.
@@ -1801,7 +1898,7 @@ protected:
             } else {
                 written = slot.count;
                 durable = slot.wantAck;
-                if (durable) durableIndex_.store(slot.lastIndex, std::memory_order_release);
+                if (durable) nowDurable(slot.lastIndex);
                 acked = ackAfterSync(written, durable);   // DA-7, under ringMu_
             }
         }
@@ -2546,6 +2643,8 @@ private:
     std::atomic<uint64_t> durableIndex_{0};   // see durableIndex()
     std::mutex gateMu_;                       // held while the gate runs
     std::function<bool(uint64_t)> rewriteGate_;
+    std::mutex wakeMu_;
+    std::function<void()> durableWake_;       // see setDurableWake()
     // Set by halt(), on the writer or the io_uring reaper; never cleared.
     std::atomic<bool>   halted_{false};
     uint64_t            lastTimestamp_{0};   // see lastTimestamp()

@@ -2176,3 +2176,29 @@ set_tests_properties(StandbyPromoteTest PROPERTIES TIMEOUT 300 LABELS "project;i
 add_test(NAME EngineStandbyTest
          COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/engine_standby.py $<TARGET_FILE:OrderEngine>)
 set_tests_properties(EngineStandbyTest PROPERTIES TIMEOUT 900 LABELS "project;integration;recovery")
+
+# Lane gate (phase 2): nothing leaves for a record no quorum has, a deposed
+# primary tells nobody anything, and a replica applies committed records only.
+add_executable(QuorumAckTest QuorumAckTest.cpp)
+target_link_libraries(QuorumAckTest PRIVATE OrderMatcher)
+enable_assertions(QuorumAckTest)
+add_test(NAME QuorumAckTest COMMAND QuorumAckTest)
+set_tests_properties(QuorumAckTest PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")
+
+add_executable(DeposedPrimaryCannotAckTest DeposedPrimaryCannotAckTest.cpp)
+target_link_libraries(DeposedPrimaryCannotAckTest PRIVATE OrderMatcher)
+enable_assertions(DeposedPrimaryCannotAckTest)
+add_test(NAME DeposedPrimaryCannotAckTest COMMAND DeposedPrimaryCannotAckTest)
+set_tests_properties(DeposedPrimaryCannotAckTest PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")
+
+add_executable(UncommittedNeverLeavesTest UncommittedNeverLeavesTest.cpp)
+target_link_libraries(UncommittedNeverLeavesTest PRIVATE OrderMatcher)
+enable_assertions(UncommittedNeverLeavesTest)
+add_test(NAME UncommittedNeverLeavesTest COMMAND UncommittedNeverLeavesTest)
+set_tests_properties(UncommittedNeverLeavesTest PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")
+
+add_executable(ReplicaAppliesCommittedOnlyTest ReplicaAppliesCommittedOnlyTest.cpp)
+target_link_libraries(ReplicaAppliesCommittedOnlyTest PRIVATE OrderMatcher)
+enable_assertions(ReplicaAppliesCommittedOnlyTest)
+add_test(NAME ReplicaAppliesCommittedOnlyTest COMMAND ReplicaAppliesCommittedOnlyTest)
+set_tests_properties(ReplicaAppliesCommittedOnlyTest PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")

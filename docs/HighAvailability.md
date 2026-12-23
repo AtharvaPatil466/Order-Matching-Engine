@@ -126,6 +126,15 @@ Alternatives: ship book snapshots (large, and the old add-only resync shows how 
 4. The primary's **commit index** is the highest index of its own term that is durable on itself and acknowledged by enough replicas to make a quorum; everything up to it is committed. Records of an earlier term are committed by committing a later one of the primary's own term (Raft §5.4.2), which is why a new primary first writes a term-start record.
 5. The order port releases the ack for a request, and its reports and market data, once the commit index passes the request's last record. This is the pipeline lane's durable point with one variable changed: "durable locally" becomes "committed".
 
+**How the node holds it back** (built, lane gate of phase 2; `TcpGateway::releasePoint`). Answers, execution reports, drop copies and every market-data feed already left through one place, the order port's event thread, in journal order. That place now reads min(durable here, committed) where it read "durable here".
+
+- *What holds it:* the queues of that thread, per worker, in memory. The books are not held: workers go on, and the admin port's view of a book shows what is not yet committed.
+- *What bounds it:* a session is not read past 256 requests that wait for their answer, as with a stalled disk; and once 2^18 events and answers wait in all (sessions that leave and come back), new requests are refused with `QueueBackpressure`.
+- *What a market-data subscriber sees without a quorum:* a quiet feed. No message leaves and no sequence number is used; the heartbeats go on with the same next number, so it is neither a gap nor a dead line. Retransmission and snapshots hold only what was sent. Once a quorum is back the messages follow, in order.
+- *A checkpoint* waits up to 5 s for the commit index to pass what it covers, and is skipped if it does not (§5.5). A stop waits as long, twice, then answers nobody who still waits.
+- *A refusal that has no record* (a field that is wrong, a limit, a kill switch) is answered at once, as it promises nothing. Its reason can rest on orders that are not committed yet.
+- *A replica* writes and syncs what it is sent, and applies, stores the reports of, and checkpoints only what is committed, reading it back from its own journal. After a restart that is the checkpoint alone, until a primary says more.
+
 **The rule: an order is acked only once its record is durable on the primary and on k replicas, with k + 1 a majority.** With three nodes, k = 1.
 
 | Ack rule | Lost on a failover | Stops acking when | Latency |
@@ -139,7 +148,7 @@ A primary that cannot reach a quorum **stops acking**; it does not fall back to 
 ### 5.3 Fencing: a durable term, no clocks
 
 - Each node keeps its **term** in its own small file, changed only by write, sync, rename and directory sync (the `ItchVenueFeed` sequence-file pattern). A term is used only after it is durable; a restart reads it back and never derives it from the journal (deriving it is the broken variant `volatile_term`: a restarted node votes twice in one term and two primaries ack in it).
-- A node refuses any append, and any vote request, from a lower term, and answers with its own. A primary that hears a higher term **stops**: its order port refuses every request (as a halted journal does), and the process restarts as a replica, because its book may hold records that will be cut.
+- A node refuses any append, and any vote request, from a lower term, and answers with its own. A primary that hears a higher term **stops**: its order port refuses every request (as a halted journal does), answers nothing that was waiting, and the process ends at once with exit code 75 for its supervisor to restart it as a replica, because its book may hold records that will be cut. It takes no last checkpoint and stores no last report, for the same reason.
 - Why that stops a deposed primary without any clock: to ack, it needs a quorum to hold its record in its term; the promotion that replaced it moved a quorum to a higher term before the new primary did anything; two quorums share a node; that node refuses. So once a newer term exists, nothing the old primary writes can be acked. It may still apply orders to its own book in memory, but nothing leaves it: no ack, no report, no market data (they wait for the commit index). The spec checks exactly this (`DeposedCannotAck`) with promotions allowed while the old primary runs.
 - STONITH (power off the old host) remains good practice, not a requirement, from phase 2 on. In phase 1 (asynchronous, two nodes) it **is** required.
 

@@ -442,6 +442,28 @@ public:
     uint64_t reportsReplayed() const { return reportsReplayed_.load(std::memory_order_relaxed); }
     uint64_t dropCopySessions() const { return dropCopySessions_.load(std::memory_order_relaxed); }
 
+    // Quorum replication (MatchingEngine::setCommitPoint, taken up by
+    // adoptReportStore; docs/HighAvailability.md 5.2). Nothing then leaves for a
+    // record above the commit index: no answer, no report (to an owner, a drop
+    // copy or the store) and no event to a market-data feed. All of them leave
+    // through releaseInJournalOrder, so one bound holds them all.
+    //   No quorum: requests wait, at most kMaxWaitingAnswers per session, and
+    //   kMaxHeld events and requests in all; past that each is refused
+    //   (QueueBackpressure). Feeds go quiet (heartbeats go on).
+    //   Deposed: every frame is refused and nothing more is released, answers
+    //   already waiting included. The process then exits (QuorumGate.h).
+    //   Stopping: what a quorum has not taken within the engine's commit wait is
+    //   not answered.
+    // It needs a report store and a journal; start() fails without them.
+    //
+    // Records durable here that no quorum has yet; how long the commit index has
+    // stood still with any waiting; answers waiting. All 0 without a commit
+    // point. Any thread, as of the event thread's last pass.
+    uint64_t recordsUncommitted() const { return uncommitted_.load(std::memory_order_relaxed); }
+    uint64_t commitStalledMs() const { return commitStalledMs_.load(std::memory_order_relaxed); }
+    uint64_t answersWaiting() const { return answersWaiting_.load(std::memory_order_relaxed); }
+    bool deposed() const { return commit_ && commit_->deposed(); }
+
 private:
     friend struct TcpGatewayFuzzAccess;  // fuzz/fuzz_gateway_engine.cpp drives feedBytes
     friend struct TcpGatewayTestAccess;  // DaySweepWorkerTest, GatewayPipelineTest: the seams below
@@ -596,6 +618,13 @@ private:
     // A synced step end of `worker` covers every request up to `taken`: their
     // answers go out, Ack if `durable`, else Error (JournalHalted).
     void releaseAnswers(size_t worker, uint64_t taken, bool durable);
+    // One waiting answer goes out, as `refused` if that is not None.
+    void settleAnswer(int fd, uint64_t connId, uint64_t answerNo, RejectReason refused);
+    // The last record that may be told: `durable`, or less while a quorum lags.
+    uint64_t releasePoint(uint64_t durable) const {
+        return commit_ ? std::min(durable, commit_->committed()) : durable;
+    }
+    void noteCommitState(uint64_t durable, uint64_t point);
     // Synced step ends a full queue dropped, released as if they had arrived.
     void answerWhatWasRead();
     void releaseLostStepEnds();
@@ -645,6 +674,7 @@ private:
     bool handleLogin(int fd, ClientState& state, const GatewayLoginRequest& login);
     void handleResume(int fd, ClientState& state, const GatewayResumeRequest& resume);
     void handleHeartbeat(int fd, const ClientState& state);
+    void refuseDeposed(int fd, const DecodedFrame& frame);
     // With auth on, a connection that has not logged in is not kept alive by
     // what it sends.
     bool refreshesIdleClock(const ClientState& state) const {
@@ -729,6 +759,20 @@ private:
     // order. Per worker, in submission order:
     struct Awaited { int fd; uint64_t connId; uint64_t answerNo; uint64_t target; };
     std::vector<std::deque<Awaited>> awaited_;
+    // With a commit point: a kill switch's answer, whose `target` is the index of
+    // the last record it caused.
+    std::deque<Awaited> awaitedCommit_;
+    CommitPoint* commit_{nullptr};      // set before the workers start
+    // Events and ended requests taken and not released, over every worker: what
+    // a lost quorum makes this process hold. About 300 bytes each.
+    static constexpr size_t kMaxHeld = 1u << 18;
+    size_t maxHeld_{kMaxHeld};          // less only in a test
+    size_t heldItems_{0};
+    uint64_t lastPoint_{0};
+    std::chrono::steady_clock::time_point pointMovedAt_{};
+    std::atomic<uint64_t> uncommitted_{0};
+    std::atomic<uint64_t> commitStalledMs_{0};
+    std::atomic<uint64_t> answersWaiting_{0};
     // Per worker: the latest synced step end seen, and whether it was durable.
     std::vector<uint64_t> syncedThrough_;
     std::vector<uint8_t> syncedDurable_;

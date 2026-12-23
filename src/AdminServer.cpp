@@ -408,6 +408,11 @@ void AdminServer::handleConnection(int clientSocket) {
         const std::string resp = serviceUnavailable("{\"status\":\"journal_halted\"}");
         ::send(clientSocket, resp.c_str(), resp.size(), MSG_NOSIGNAL);
         return;
+    } else if ((path == "/book" || path == "/auction" || path == "/audit") && deposedCheck_ &&
+               deposedCheck_()) {
+        const std::string resp = serviceUnavailable("{\"status\":\"deposed\"}");
+        ::send(clientSocket, resp.c_str(), resp.size(), MSG_NOSIGNAL);
+        return;
     } else if (path == "/book") {
         SymbolId sym = parseQueryUInt<SymbolId>(query, "symbolId");
         body = generateBookResponse(sym);
@@ -478,6 +483,8 @@ std::string AdminServer::generateReadyzResponse() const {
     if (replication_.status && replication_.status().role == ReplicationStatus::Role::Standby)
         return serviceUnavailable("{\"status\":\"standby\"}");
     if (ready_.load(std::memory_order_acquire)) {
+        if (const char* status = readyCheck_ ? readyCheck_() : nullptr)
+            return serviceUnavailable(std::string("{\"status\":\"") + status + "\"}");
         return buildHttpResponse("{\"status\":\"ready\"}");
     }
     return serviceUnavailable("{\"status\":\"not_ready\"}");

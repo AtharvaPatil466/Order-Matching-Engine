@@ -203,6 +203,11 @@ What that leaves:
   - A standby at record N holds the books, positions, kill switches, trade ids and report streams that its primary would hold if it stopped at N and restarted, across its own checkpoints and restarts; where it cannot, it stops taking records, says why and refuses promotion. <!-- claim:standby-equals-primary -->
   - While it follows it opens no order port or feed, runs no worker, expiry timer, DAY sweep or session schedule, and journals nothing of its own but checkpoints; a promotion starts all of them. <!-- claim:standby-own-nothing -->
   - A promotion makes the new term durable before anything uses it. Killed at any step, the node restarts as a standby or as a primary of the new term, never of the old one, and takes no more of the old primary's records. <!-- claim:standby-promotes-durably -->
+- **A quorum's nodes** (phase 2 of `docs/HighAvailability.md`, §5.2). What the order port, the replica and the checkpoints do once the engine has a commit point (`MatchingEngine::setCommitPoint`, `include/QuorumGate.h`); without one nothing here applies.
+  - An answer leaves once its record is durable on this node and on enough replicas for a majority. <!-- claim:quorum-ack --> The same holds for every execution report, stored report, drop copy and market-data message, and for what a checkpoint covers. <!-- claim:uncommitted-never-leaves -->
+  - Without a quorum requests wait, up to a limit for each session and one for all; past it they are refused, and `/readyz` says `no_quorum`. <!-- claim:uncommitted-bounded -->
+  - A primary that has heard a newer term refuses every request, answers nothing that was waiting, sends nothing more and ends with exit code 75. <!-- claim:deposed-silent -->
+  - A replica applies, reports and checkpoints only committed records, and is never cut below them. After a vote it opens only once its new term's first record is committed. <!-- claim:replica-committed-only -->
 - **Docker.** The image loads `config/engine.conf.example` and journals to a volume; compose publishes TLS only: order entry on 9443 and, on the host's loopback, the admin port on 8443, both through its `tls-sidecar` service, which runs as uid 10001 in the engine's network namespace; the engine's own 9001 and 8080 stay on loopback there. CI's compose job (`scripts/compose_smoke.sh`) starts the shipped file, trades over TLS, finds 9001 and 8080 closed from the host and from another container, and rotates the certificate.
 - **Runbook.** `docs/Runbook.md`. A CI job, `runbook-smoke`, runs its bash blocks; it passed on the pull request at `88b8e32`.
 
@@ -413,6 +418,18 @@ Each lane of this round chose a rule where the review did not settle one. They a
 6. A witness's journal is never checkpointed, since it has no book to write one from, and grows until it is replaced by a copy (phase 4).
 7. A checkpoint waits for the commit index without exception, and for connected replicas until the journal reaches the size at which phase 1 stops waiting too. A replica behind the checkpoint needs a copy until phase 4.
 8. With two engines and a witness, a primary that dies may leave the witness ahead of the other engine, which the vote then refuses. The witness may be elected to hand its records over (the author's decision, 2026-12-23; `docs/HighAvailability.md` §4.1): it leads by the ordinary vote, writes only the record that starts its term, and gives way to any later term. Each step is an operator's promotion.
+
+**Lane gate** (phase 2: nothing leaves above the commit index; `docs/HighAvailability.md` §5.2)
+1. Market data waits for the quorum with the answers. A subscriber then hears of a trade one round trip later than from the local disk alone, and nothing at all while there is no quorum. Publishing at local durability instead would show trades that a failover undoes.
+2. Without a quorum the primary goes on taking requests until 256 wait per session, or 2^18 events in all, and answers them if a quorum comes back. Refusing at once is the alternative; it would turn a short interruption into rejects.
+3. With `--peers` the report store is required, because the order port knows a journal order only with it. The port refuses to open without one.
+4. A deposed primary ends the process at once with exit code 75: no last checkpoint, no drain, and no answer to what was waiting. A client whose request was never answered asks the new primary.
+5. The admin port's `/book`, `/auction` and `/audit` show the live book, which can be ahead of the commit index. They answer 503 on a deposed node.
+6. `/readyz` says `no_quorum` after the commit index has stood still for one second with a record waiting. Nothing else depends on that second.
+7. A replica that is told to cut a committed record stops and cannot be promoted. That can only be a broken quorum, so it is not followed.
+8. A node of a quorum keeps its standby mark for good, so it does not start without `--peers`.
+9. After a vote is won, `POST /promote` still answers false until a quorum has the new term's first record (up to 5 s for each call), and is asked again. The node opens nothing in between.
+10. A session that waits longer than the idle timeout (60 s) is closed if it sends nothing, or if it has reached its 256 waiting answers and is no longer read, as with a stalled disk today. Its orders stand and commit if a quorum comes back; it learns of them from its report stream.
 
 ---
 

@@ -16,6 +16,7 @@
 #include "CapacityMonitor.h"
 #include "Utils.h"
 #include "BatchRiskValidator.h"
+#include "ReplicationQuorum.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -23,6 +24,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <thread>
 #include <vector>
@@ -458,6 +460,8 @@ public:
 
     // Replay journal to rebuild order book state (crash recovery). A standby
     // passes false: the books stay in replay mode, for the records that follow.
+    // One held to a commit point then replays the checkpoint alone: which of the
+    // records after it are committed is not known at boot.
     size_t replayJournal(bool finish = true);
     // Checkpoint orders replay could not put back, each logged as
     // checkpoint_restore_refused. A checkpoint is their only record, so
@@ -488,6 +492,10 @@ public:
     // Journal::appendReplicated under the append lock, moving durableIndex().
     // Not while the workers run: they append records of their own.
     bool appendReplicated(std::span<const JournalEntry> entries, std::string& err);
+    // The same for Journal::truncateTo, and for the first record of a primary a
+    // quorum elected: `term` on the journal, then a durable TermStart record.
+    bool truncateReplicated(uint64_t index, std::string& err);
+    bool beginTerm(uint64_t term, std::string& err);
     // Checkpoint now if the journal is past the thresholds below. For the
     // thread that applies records; the workers' appends ask by themselves.
     void checkpointIfDue() { maybeTriggerAutoCheckpoint(); }
@@ -571,6 +579,25 @@ public:
         std::lock_guard<std::mutex> lock(checkpointMutex_);
         checkpointGate_ = std::move(gate);
     }
+
+    // ── Quorum replication (docs/HighAvailability.md 5; QuorumGate.h) ───────
+    // Hold this node to `commit`: a checkpoint covers committed records only, a
+    // follower's boot replays its checkpoint alone (Standby applies the rest as
+    // it commits), and the order port (TcpGateway) and Standby take their
+    // release point from here. Before bootJournal; it must outlive the engine.
+    // Never called, nothing changes.
+    void setCommitPoint(CommitPoint* commit) { commitPoint_ = commit; }
+    CommitPoint* commitPoint() const { return commitPoint_; }
+    // How long a checkpoint, or a stopping order port, waits for a quorum before
+    // it goes on without: the checkpoint skipped, the answers never given.
+    void setCommitWait(std::chrono::milliseconds wait) { commitWait_ = wait; }
+    // True once the records through `index` are committed; false when this node
+    // is deposed or the wait above ends. True at once without a commit point.
+    bool awaitCommitted(uint64_t index) const;
+    // A follower's: its books hold the journal's records only through `at`, so a
+    // checkpoint covers those and keeps every record after them. Nullopt (the
+    // default): they hold all of it.
+    void setAppliedThrough(std::optional<LogPosition> at) { appliedThrough_ = at; }
 
     // Whether every entry appended so far is on stable storage, making it so
     // first under a policy that batches. False once the journal has halted:
@@ -819,6 +846,9 @@ private:
     void noteRecordLocked(bool causesWhatFollows = true);   // journalMutex_ held
     ReplayListener* replayListener_{nullptr};
     std::function<bool(uint64_t)> checkpointGate_;          // under checkpointMutex_
+    CommitPoint* commitPoint_{nullptr};
+    std::chrono::milliseconds commitWait_{5000};
+    std::optional<LogPosition> appliedThrough_;             // the applying thread's
     // Replay: silence the book's own listeners, or put `replayListener_` in
     // their place; and back.
     void beginReplay(OrderBook& book);

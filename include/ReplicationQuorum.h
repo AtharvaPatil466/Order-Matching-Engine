@@ -3,12 +3,19 @@
 // (docs/HighAvailability.md §5, phase 2): the peers, the point up to which the
 // log is committed, and the vote.
 
+#include "Journal.h"
+#include "ReplicationLink.h"
+
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace OrderMatcher {
 
@@ -64,7 +71,73 @@ private:
     std::atomic<bool>     deposed_{false};
 };
 
-// Runs the vote. True once this node is primary of newTerm and that is durable on a quorum.
+struct QuorumOptions {
+    std::string bindAddress{"127.0.0.1"};
+    uint16_t    port{0};             // 0: any; boundPort() says which
+    std::vector<QuorumPeer> peers;   // the OTHER voting nodes
+    bool        journalOnly{false};  // a witness: it votes and keeps the journal, and is never elected
+    // A checkpoint never drops a record that is not committed: it waits up to
+    // `checkpointWait` for that and for the connected replicas, and is skipped
+    // otherwise. Once the journal is this large only the commit is waited for.
+    uint64_t    checkpointHoldBytes{256ull << 20};
+    std::chrono::milliseconds checkpointWait{5000};
+    std::function<void()> syncJournal;   // as ReplicationShipperOptions'
+    std::chrono::milliseconds peerTimeout{10000};
+    std::chrono::milliseconds minBackoff{50};
+    std::chrono::milliseconds maxBackoff{2000};
+    // How long requestPromotion asks before it gives up. No safety rests on it.
+    std::chrono::milliseconds voteTimeout{5000};
+};
+
+// One voting node: QuorumCore behind a lock, with its sockets and threads. It
+// starts as a replica whatever it was before, follows whichever peer is
+// primary, answers votes, and ships to the others once it is elected.
+//
+// All sink calls are made under one lock, never two at once. `journal`, `sink`
+// and `commit` must outlive it. It alone writes <journal>.term while it runs.
+// Stop it AFTER the engine's final checkpoint.
+class QuorumNode {
+public:
+    QuorumNode(Journal& journal, ReplicationSink& sink, CommitPoint& commit, ReplicationIdentity self,
+               QuorumOptions options);
+    ~QuorumNode();
+    QuorumNode(const QuorumNode&) = delete;
+    QuorumNode& operator=(const QuorumNode&) = delete;
+
+    bool start(std::string& err);
+    void stop();   // not from inside a sink call
+    uint16_t boundPort() const;
+    void setConfigHash(uint64_t hash);   // for the next handshake
+    ReplicationStatus status() const;    // any thread
+
+    // Runs the vote. True once this node is primary of newTerm: a quorum has
+    // durably voted for it, and the record that starts the term is durable HERE.
+    // That record, and all before it, are committed once CommitPoint says so.
+    // Blocks for up to voteTimeout. Asked of the primary, it is true at once.
+    bool requestPromotion(uint64_t& newTerm, std::string& err);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// A witness's sink: the journal and nothing else.
+class JournalOnlySink : public ReplicationSink {
+public:
+    explicit JournalOnlySink(Journal& journal) : journal_(journal) {}
+    LogPosition last() override { return journal_.lastPosition(); }
+    uint64_t term() override { return journal_.term(); }
+    bool append(std::span<const JournalEntry> entries, std::string& err) override {
+        return journal_.appendReplicated(entries, err);
+    }
+    bool truncateTo(uint64_t index, std::string& err) override { return journal_.truncateTo(index, err); }
+    bool commit(uint64_t, std::string&) override { return true; }
+
+private:
+    Journal& journal_;
+};
+
+// requestPromotion of the QuorumNode started in this process; false without one.
 bool requestPromotion(uint64_t& newTerm, std::string& err);
 
 }  // namespace OrderMatcher

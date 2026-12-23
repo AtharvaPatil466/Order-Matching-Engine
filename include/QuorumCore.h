@@ -148,6 +148,8 @@ public:
     // An empty message: what is committed, and that this end lives.
     bool heartbeat(uint64_t term, uint64_t commit, uint64_t durable, repl::Append& out) const;
     void answer(const repl::AppendReply& reply);
+    // Held open, a file that a checkpoint replaced keeps its disk space.
+    void dropIfReplaced() { log_.tail().dropIfReplaced(); }
     // Of what was sent, the end.
     LogPosition sent() const { return at_; }
 

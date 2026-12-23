@@ -12,6 +12,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cassert>
+#include <csignal>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>

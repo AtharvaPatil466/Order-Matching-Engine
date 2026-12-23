@@ -9,7 +9,7 @@
 //   QuorumModelTest [seed [steps]]   one run, to look at a failure again
 
 #include "QuorumCore.h"
-#include "ReplicationTestNode.h"
+#include "QuorumTestNode.h"
 
 #include <cstdarg>
 #include <dlfcn.h>
@@ -53,41 +53,12 @@ using Log = std::vector<Rec>;   // index i is at [i - 1]
         }                                                                                    \
     } while (0)
 
-struct Sink : ReplicationSink {
-    Journal& journal;
-    std::vector<uint64_t>* applied;   // how far, each time
-    uint64_t through{0};
-    explicit Sink(Journal& j, std::vector<uint64_t>* a) : journal(j), applied(a) {}
-    LogPosition last() override { return journal.lastPosition(); }
-    uint64_t term() override { return 0; }
-    bool append(std::span<const JournalEntry> e, std::string& err) override {
-        return journal.appendReplicated(e, err);
-    }
-    bool truncateTo(uint64_t index, std::string& err) override {
-        assert(index >= through && "a record the book holds was cut");
-        return journal.truncateTo(index, err);
-    }
-    bool commit(uint64_t index, std::string&) override {
-        assert(index > through && index <= journal.lastIndex());
-        through = index;
-        applied->push_back(index);
-        return true;
-    }
-    bool beginTerm(uint64_t term, std::string& err) override {
-        if (!journal.setTerm(term)) return (err = "term"), false;
-        journal.logTermStart();
-        journal.flush();
-        return true;
-    }
-};
-
 struct Node {
     std::string path;
     std::unique_ptr<Journal> journal;
-    std::unique_ptr<Sink> sink;
+    std::unique_ptr<QuorumSink> sink;
     std::unique_ptr<QuorumCore> core;
     std::map<int, QuorumFeed> feeds;
-    std::vector<uint64_t> applied;
     Log log;              // durable, a checkpoint's dropped records included
 };
 
@@ -147,8 +118,7 @@ private:
         n.journal = std::make_unique<Journal>(n.path, Journal::SyncPolicy::GroupCommit, 1u << 20);
         n.journal->setMaxCommitDelay(std::chrono::nanoseconds::max());
         assert(!n.journal->recoveryFailed());
-        n.applied.clear();
-        n.sink = std::make_unique<Sink>(*n.journal, &n.applied);
+        n.sink = std::make_unique<QuorumSink>(*n.journal);
         std::vector<std::string> others;
         for (int o = 0; o < 3; ++o)
             if (o != i) others.push_back(id(o));
@@ -445,7 +415,7 @@ private:
             const uint64_t common = std::min<uint64_t>(c, released_.size());
             HOLDS(std::equal(n.log.begin(), n.log.begin() + static_cast<std::ptrdiff_t>(common),
                              released_.begin()), "BookIsCommitted: another record was committed there");
-            HOLDS(n.applied.empty() || n.applied.back() <= c, "applied what is not committed");
+            HOLDS(n.sink->through <= c, "applied what is not committed");
             if (n.core->role() == QuorumCore::Role::Primary) {
                 for (uint64_t k = 0; k < released_.size(); ++k) {
                     if (releasedIn_[k] > n.core->term()) break;
@@ -534,8 +504,7 @@ void answersOfAnOldTermDoNotCount() {
     const std::string path = freshPath("model_old");
     {
         Journal journal(path, Journal::SyncPolicy::Immediate);
-        std::vector<uint64_t> applied;
-        Sink sink(journal, &applied);
+        QuorumSink sink(journal);
         QuorumCore core(journal, sink, "a", {"b", "c"}, false);
         std::string err;
         uint64_t term = 0;

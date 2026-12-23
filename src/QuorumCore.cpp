@@ -120,7 +120,9 @@ bool QuorumCore::hear(uint64_t term, std::string& err) {
 bool QuorumCore::lastDurable(LogPosition& out, std::string& err) {
     uint32_t digest = 0;
     out = {journal_.durableIndex(), 0};
-    return log_.at(out.index, out.term, digest, err) == JournalTail::Got::Ok;
+    const bool ok = log_.at(out.index, out.term, digest, err) == JournalTail::Got::Ok;
+    log_.tail().close();   // a primary may not ask again for months, and checkpoints replace the file
+    return ok;
 }
 
 // ── A replica ───────────────────────────────────────────────────────────────
@@ -295,11 +297,10 @@ bool QuorumCore::win(std::string& err) {
     for (const std::string& v : votes_) voters += (voters.empty() ? "\"" : ",\"") + v + "\"";
     termStart_ = sink_.last().index + 1;
     trace("Elect", ",\"voters\":[" + voters + "],\"len\":" + num(termStart_ - 1));
-    if (!sink_.beginTerm(term(), err)) return false;
-    if (journal_.durableIndex() < termStart_) {
-        err = "the record that starts term " + num(term()) + " is not durable";
-        return false;
-    }
+    // What a failed attempt left in the journal is not known to be durable, so
+    // this node may not vouch for it to another primary either.
+    if (!sink_.beginTerm(term(), err) || journal_.durableIndex() < termStart_)
+        return fail("the record that starts term " + num(term()) + " is not durable: " + err, err);
     traced_ = termStart_ - 1;
     role_.store(Role::Primary, std::memory_order_release);
     advance();

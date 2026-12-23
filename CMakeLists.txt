@@ -221,6 +221,7 @@ add_library(OrderMatcher
     src/TcpGateway.cpp
     src/Replication.cpp
     src/QuorumCore.cpp
+    src/ReplicationQuorum.cpp
     src/FaultInjector.cpp
 )
 target_link_libraries(OrderMatcher PUBLIC Threads::Threads)

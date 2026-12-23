@@ -3262,6 +3262,8 @@ bool MatchingEngine::applyRecord(uint64_t index, const JournalEntry& entry) {
             book->replayOutcome(journaledOutcome(entry));
         break;
     }
+    case JournalEntry::Type::TermStart:
+        break;   // a new primary's first record: it changes no book
     case JournalEntry::Type::Snapshot: {
         auto* book = getOrderBook(entry.symbolId);
         if (!book) {

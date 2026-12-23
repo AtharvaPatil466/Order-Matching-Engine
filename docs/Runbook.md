@@ -1665,6 +1665,8 @@ same node id, certificate name and address, and an empty data directory:
   "A lost quorum".
 - **Do not remove `<journal>.blank`.** It is what keeps an empty node from electing
   one that lacks acknowledged orders.
+- **Remove all of a node's files or none.** With its journal gone and `<journal>.term`
+  left, it looks like a node that never had a record, and votes at once.
 - A **witness's journal** is never checkpointed. To shorten it, replace the witness this
   way, with its data directory moved aside, while both engines are up.
 - **A new cluster** starts the same way: three empty nodes. Its first promotion needs all

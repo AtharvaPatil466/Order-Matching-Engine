@@ -418,7 +418,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 7. A replica that is told to cut a committed record stops and cannot be promoted. That can only be a broken quorum, so it is not followed.
 8. A node of a quorum keeps its standby mark for good, so it does not start without `--peers`.
 9. After a vote is won, `POST /promote` still answers false until a quorum has the new term's first record (up to 5 s for each call), and is asked again. The node opens nothing in between.
-10. A session that waits longer than the idle timeout (60 s) without sending anything is closed, as with a stalled disk today.
+10. A session that waits longer than the idle timeout (60 s) is closed if it sends nothing, or if it has reached its 256 waiting answers and is no longer read, as with a stalled disk today. Its orders stand and commit if a quorum comes back; it learns of them from its report stream.
 
 ---
 

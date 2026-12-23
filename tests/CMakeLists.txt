@@ -2155,3 +2155,17 @@ set_tests_properties(StandbyPromoteTest PROPERTIES TIMEOUT 300 LABELS "project;i
 add_test(NAME EngineStandbyTest
          COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/engine_standby.py $<TARGET_FILE:OrderEngine>)
 set_tests_properties(EngineStandbyTest PROPERTIES TIMEOUT 900 LABELS "project;integration;recovery")
+
+# Lane gate (phase 2): nothing leaves for a record no quorum has, a deposed
+# primary tells nobody anything, and a replica applies committed records only.
+foreach(gate_test QuorumAckTest DeposedPrimaryCannotAckTest UncommittedNeverLeavesTest
+                  ReplicaAppliesCommittedOnlyTest)
+    if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${gate_test}.cpp)
+        continue()
+    endif()
+    add_executable(${gate_test} ${gate_test}.cpp)
+    target_link_libraries(${gate_test} PRIVATE OrderMatcher)
+    enable_assertions(${gate_test})
+    add_test(NAME ${gate_test} COMMAND ${gate_test})
+    set_tests_properties(${gate_test} PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")
+endforeach()

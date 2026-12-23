@@ -374,6 +374,11 @@ jobs:
           for _ in $(seq 1 30); do curl -sf localhost:8080/health && exit 0; sleep 1; done
           docker logs ob; exit 1
 
+      - name: The floating address follows the primary
+        # deploy/ha/keepalived.conf on three containers: a promotion, a dead
+        # host, one that comes back, one that freezes and wakes up.
+        run: python3 scripts/floating_address_test.py ob-engine:ci
+
   compose:
     name: Docker compose end to end
     # The shipped docker-compose.yml with a throwaway certificate and

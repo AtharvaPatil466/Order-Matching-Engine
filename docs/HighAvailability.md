@@ -339,6 +339,8 @@ Each phase is one lane. Every phase keeps existing clients working unchanged and
 
 ### Phase 3: clients and outputs across a failover
 
+> **Built** (2026-12-23), decisions 7 and 8 of §13 as recommended there. A node that replicates publishes each term in a session named by it, with files of its own (`itchFeedOfTerm`, `include/ConfigValidator.h`; MatchingRules Rule 13.12). The Ack of a login carries the primary's term, which §7 lacked: "no report names it" says an order never committed only if the primary is a **later** one than it was sent to; on the same primary the order may still be on its way. `deploy/ha/keepalived.conf` moves the floating address to the node whose `/readyz` is 200. `FailoverClientsTest.cpp` holds the three tests below, `scripts/floating_address_test.py` runs the address on containers, and the chaos suite's clients resend by the rule while one subscriber follows every primary's feed.
+
 - **What:** a new MoldUDP64 session per term with the snapshot service on the new primary; report streams resumed against any node; the order port opened only on the primary; the floating address and its runbook; drop copies.
 - **Files:** `include/ItchVenueFeed.h` (session from the term), `src/main.cpp`, `src/TcpGateway.cpp`, `deploy/` (keepalived or the operator's script), `docs/Runbook.md`.
 - **Tests:** `FailoverReportResumeTest` (a client resumes on the new primary with no gap and no repeat), `FailoverItchSessionTest` (subscribers see the new session and a snapshot; no number reused), `ClientResendAfterFailoverTest` (an unacked order is found committed or resent exactly once), chaos-suite clients doing all three.
@@ -376,7 +378,7 @@ Each phase is one lane. Every phase keeps existing clients working unchanged and
 4. An ack waits for a majority (one of two replicas); a primary without a quorum stops acking and never falls back to asynchronous on its own (§5.2). **Confirmed by the author, 2026-12-23.**
 5. A deposed primary halts and restarts as a replica, rather than trying to roll its book back (§5.3). **Confirmed by the author, 2026-12-23.**
 6. Reports numbered in journal order, derived on every node, rather than a replicated report store (§6.2). **Confirmed by the author, 2026-12-22.**
-7. A new MoldUDP64 session per term, rather than continuing the old session's numbers; subscribers may miss the old primary's last trade messages (§6.3).
-8. One floating address rather than a client-side list, so existing clients need no change (§7).
+7. A new MoldUDP64 session per term, rather than continuing the old session's numbers; subscribers may miss the old primary's last trade messages (§6.3). Built so in phase 3; not yet confirmed by the author.
+8. One floating address rather than a client-side list, so existing clients need no change (§7). Built so in phase 3; not yet confirmed by the author.
 9. Phase 1 ships with a stated loss window (asynchronous) and a mandatory kill of the old primary; skip it and go to phase 2 if no loss window is acceptable even temporarily (§11).
 10. Cross-site disaster recovery is not in this design's quorum (§9).

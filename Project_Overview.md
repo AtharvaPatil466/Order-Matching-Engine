@@ -209,6 +209,7 @@ What that leaves:
   - A primary that has heard a newer term refuses every request, answers nothing that was waiting, sends nothing more and ends with exit code 75. <!-- claim:deposed-silent -->
   - A replica applies, reports and checkpoints only committed records, and is never cut below them. After a vote it opens only once its new term's first record is committed. <!-- claim:replica-committed-only -->
   - `--peers` names the other two nodes and `--journal-only` makes a node a witness; an even, repeated, half-given or unsafe set refuses to boot. <!-- claim:quorum-flags-refused --> The Runbook's procedures run on three real nodes: with two gone no order is acknowledged and one node back releases it, and a hung primary that was replaced exits 75 and follows. <!-- claim:quorum-rehearsed -->
+  - Clients and subscribers go on with the next primary (phase 3). Its feed is a session of its own, named by the term and numbered from 1, so no number is used twice; a client resumes its reports with no gap and no repeat; and of its unanswered orders it can tell the committed from those that never will be, and send only the latter again. <!-- claim:failover-clients --> `deploy/ha/keepalived.conf` keeps one address for clients on the node that trades.
   - `scripts/chaos_ha.sh` puts three nodes under load, kills, stops, cuts off and slows them, stalls their disks and promotes under them; then it checks everything the clients were told against every node's files, and TLC checks every node's trace against `spec/ReplicatedJournalVote.tla`. CI runs five minutes of it on every push and an hour of new seeds each night. The same checker fails the asynchronous pair.
 - **Docker.** The image loads `config/engine.conf.example` and journals to a volume; compose publishes TLS only: order entry on 9443 and, on the host's loopback, the admin port on 8443, both through its `tls-sidecar` service, which runs as uid 10001 in the engine's network namespace; the engine's own 9001 and 8080 stay on loopback there. CI's compose job (`scripts/compose_smoke.sh`) starts the shipped file, trades over TLS, finds 9001 and 8080 closed from the host and from another container, and rotates the certificate.
 - **Runbook.** `docs/Runbook.md`. A CI job, `runbook-smoke`, runs its bash blocks; it passed on the pull request at `88b8e32`.
@@ -351,8 +352,8 @@ Each lane of this round chose a rule where the review did not settle one. They a
 4. An ack waits until the record is durable on the primary and on one of two replicas; a primary without a quorum stops acking and never falls back to asynchronous replication by itself. **Confirmed by the author, 2026-12-23.**
 5. A primary that hears of a newer term halts its order port and restarts as a replica, rather than rolling its book back. **Confirmed by the author, 2026-12-23.**
 6. Execution reports are numbered in journal order (built, lane reports below) so every node derives the same streams and a client resumes against the new primary; this also lets a restart make again a report that was released but not stored. **Confirmed by the author, 2026-12-22.**
-7. Market data starts a new MoldUDP64 session per term, from 1, with the snapshot service; subscribers may miss the old primary's last trade messages.
-8. Clients find the new primary through one floating address, so existing clients need no change.
+7. Market data starts a new MoldUDP64 session per term, from 1, with the snapshot service; subscribers may miss the old primary's last trade messages. Built in phase 3.
+8. Clients find the new primary through one floating address, so existing clients need no change. Built in phase 3.
 9. Phase 1, a warm standby with an asynchronous stream, ships with a stated loss window and requires killing the old primary before promoting; skipping it for the quorum phase is the alternative.
 10. Cross-site disaster recovery stays outside the quorum (a later, asynchronous node with a stated loss window).
 
@@ -443,6 +444,13 @@ Each lane of this round chose a rule where the review did not settle one. They a
 7. A commit index may be behind what could be committed. The model's `Commit` allows it, as every implementation does.
 8. When a checkpoint has passed a node that was down, the chaos harness replaces it with a copy of the primary, as the Runbook has an operator do until phase 4, and says how often. Such a node keeps its own term file, because a copy of the primary's would forget whom it voted for.
 
+**Phase 3** (clients and market data across a failover; `docs/HighAvailability.md` §11)
+1. Every node that replicates names its feed's session by the term, a phase 1 pair too, so `--itch-session` is at most four characters there (six digits follow) and a longer one refuses to boot. The alternative, continuing one session, needs numbers derived from the journal and a store on every node.
+2. Each term has its own sequence file and store, and nothing deletes the old ones.
+3. A login's Ack carries the term in `sequenceId`, which was always 0 there. A client that ignores it works as before.
+4. An order nobody answered is sent again only under a later term, by the client: the engine keeps no memory of finished order ids, so it cannot refuse a second use of one.
+5. The floating address follows `/readyz` and keepalived elects nothing. A cut-off primary keeps it until an order has waited a second for the quorum.
+
 ---
 
 ## 10. Known gaps
@@ -480,6 +488,7 @@ Open on this commit.
 - `stop()` waits for the workers with no bound: a wedged worker hangs it, as the event thread's wait did before.
 
 **Market data (ITCH)**
+- Trade messages a primary had not sent when it died are never published (the books and the report streams have the trades).
 - No A/B line redundancy: one MoldUDP64 stream, so a loss is recovered only by re-request.
 - No conflated (top-of-book) feed.
 - The UDP re-request server answers whatever source address a request carries, so on a routable address it is an amplifier unless the network filters spoofed sources (MatchingRules Rule 13.8); it binds loopback by default. It has no "unavailable" answer: a range it does not hold gets nothing.

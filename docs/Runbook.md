@@ -879,7 +879,7 @@ the binary.
 | Flag | Environment | Default | Meaning |
 |---|---|---|---|
 | `--itch-dest IPV4:PORT` | `OB_ITCH_DEST` | off | Where every MoldUDP64 datagram goes: a multicast group or a unicast address. The feed is off unless this is set |
-| `--itch-session S` | `OB_ITCH_SESSION` | OBENGINE | The MoldUDP64 session: 1 to 10 printable characters, no spaces |
+| `--itch-session S` | `OB_ITCH_SESSION` | OBENGINE | The MoldUDP64 session: 1 to 10 printable characters, no spaces. On a node that replicates 1 to 4 (default OB), and the term follows: `OB000007` (below, "After a failover") |
 | `--itch-seq-file PATH` | `OB_ITCH_SEQ_FILE` | — | Where the feed keeps its sequence. Required unless `--no-journal`; its directory must be writable |
 | `--itch-retransmit-port P` | `OB_ITCH_RETRANSMIT_PORT` | 0 | The SoupBinTCP retransmission service; 0 runs none, and a lost datagram is then gone |
 | `--itch-retransmit-bind ADDR` | `OB_ITCH_RETRANSMIT_BIND` | 127.0.0.1 | The service's listen address, loopback like the admin port; only with a port |
@@ -1013,6 +1013,15 @@ crash lost, are answered with `Z` at once (MatchingRules Rule 13.7). Under
 sequence file every boot starts at 1 again under the same session, and a
 running subscriber drops the new messages as duplicates: give each boot a new
 `--itch-session`, or restart the subscribers with the engine.
+
+**After a failover.** On a node that replicates (§10) each primary publishes in a session of
+its own, named by its term: `OB000007`, then `OB000008`. A subscriber takes the highest it has
+seen, clears every book, expects number 1 again, and ignores every lower one, where a primary
+that was replaced may go on sending heartbeats (MatchingRules Rule 13.12). It asks the **new**
+primary for what it missed. Trade messages the old primary had not sent when it died are not
+sent by the new one; the books are right without them. The sequence file and the store get the
+session's name at the end (`itch.seq.OB000007`): those of terms before the current one can be
+deleted.
 
 **The retransmission store.** With `--itch-store PATH` (it requires
 `--itch-seq-file`), every message the feed
@@ -1321,8 +1330,8 @@ the standby, `connect` to the primary's host. Firewall 9444 to the other node.
    credentials and the configuration too. Not `<journal>.promotions` and not the
    ITCH files.
 3. **Start the standby** on the copies with `--cluster-id venue-1 --node-id
-   node-b --standby-of 127.0.0.1:9100`, the primary's other flags, and an
-   `--itch-session` and ITCH files of its own.
+   node-b --standby-of 127.0.0.1:9100` and the primary's other flags, the same
+   `--itch-session` included: each term's feed is a session of its own (§8).
 4. **Check it**: `GET /replication` on the standby says `"connected":true` and,
    within seconds, `"lagRecords":0`.
 
@@ -1585,6 +1594,48 @@ venue that is down.
 If the old primary is back before you began, promoting it is one step, and as
 good. Three engines do not have this case: the one with the longest journal can
 itself be promoted.
+
+#### One address for clients
+
+Clients should know one address, that of whichever node trades.
+`deploy/ha/keepalived.conf` gives it to the node whose `/readyz` answers 200, with
+`deploy/ha/check_primary.sh`; install both in `/etc/keepalived/` on each engine's
+host (not the witness's), change the addresses, and allow VRRP (IP protocol 112)
+between the two. It chooses nothing: you promote, and the address follows. Before a
+promotion nobody has it.
+
+- The order port's TLS sidecar must accept on every address (`accept = 0.0.0.0:9443`,
+  as shipped), not on the floating one, which is not there yet when it starts. On a
+  node that does not trade it finds no order port behind it and closes the connection.
+- `--itch-retransmit-bind`, `--itch-request-bind` and `--itch-snapshot-bind` likewise,
+  so that subscribers find the new primary's services at the same address.
+- A connection to the old primary may stay open and silent, if its host died. A client
+  that hears nothing for a few seconds (send a heartbeat, `include/TcpGateway.h`) must
+  hang up and connect again.
+- A primary that is cut off from the other nodes but not from clients keeps the
+  address until an order waits a second for its quorum. It acknowledges nothing in
+  that time.
+
+`scripts/floating_address_test.py` runs that file on three containers: a promotion, a
+dead host, one that comes back, and one that freezes and wakes up.
+
+#### What a client does after a failover
+
+It connects to the same address, logs in, and resumes each participant's reports after
+the last it processed (§8, "Report streams"): the numbers are the same on every node.
+What was acknowledged stands. For a new order that was **not answered**:
+
+1. **Remember the term.** The Ack of a login carries the primary's term in its
+   `sequenceId` (0 on a node that does not replicate). Keep, with each order in flight,
+   the term it was sent under.
+2. **If the new login's term is higher**, read the reports to the number the resume's
+   Ack names. If one names the order, that is what became of it. If none does, the order
+   does not exist and never will: send it again, under the same id.
+3. **If the term is the same**, it is the same primary and the order may still be on its
+   way. Do not send it again; wait for its report, or cancel it by id.
+
+Sending an order again without this can execute it twice: a second use of an id is
+refused only while the first order rests in the book.
 
 #### Replacing a node by hand
 

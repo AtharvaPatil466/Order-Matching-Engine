@@ -1852,7 +1852,8 @@ If you change a matching rule, change the rule here in the same commit. Two spec
 The order-level feed is `ItchVenueFeed` (`include/ItchVenueFeed.h`): one `ItchPublisher` per
 book (`include/ItchPublisher.h`), all of them on one MoldUDP64 session. These rules are pinned
 by `tests/ItchVenueFeedTest.cpp` and `tests/ItchPublisherTest.cpp`; Rules 13.8 to 13.10 by
-`tests/MoldRequestServerTest.cpp` and `tests/ItchVenueFeedBatchTest.cpp`; Rule 13.11 by `tests/ItchSnapshotTest.cpp`.
+`tests/MoldRequestServerTest.cpp` and `tests/ItchVenueFeedBatchTest.cpp`; Rule 13.11 by `tests/ItchSnapshotTest.cpp`; Rule 13.12 by
+`tests/FailoverClientsTest.cpp` and `tests/OrderEngineItchFlagsTest.cpp`.
 
 ### Rule 13.1 — The feed hears a book's events only once they are durable
 
@@ -2092,3 +2093,30 @@ once a second after that; a connection must log in within 5 s and receive everyt
 limit is dropped: a subscriber that stops reading never holds up the publisher or another
 subscriber. The kernel's send buffer is capped at 256 KiB per connection. There is no login
 authentication beyond the session name; bind the service to the venue's recovery interface.
+
+### Rule 13.12 — On a node that replicates, each term is a session of its own
+
+A new primary cannot know the last number the old one sent, and a number used twice in one
+session is dropped by every subscriber as a duplicate. So with `--replicate-listen`,
+`--standby-of` or `--peers` the session is a name of at most four characters (`--itch-session`,
+`OB` unless set) and the primary's term in six digits: `OB000007`. No two primaries share a
+term, so none shares a session. Each session starts at 1 with a start of day (Rule 13.3)
+without resync markers, and has a sequence file and a store of its own (`PATH.OB000007`): a
+primary that restarts in its own term continues its session (Rule 13.6), and a node that leads
+again later starts a new one. A term past 999999 is refused at the promotion. Every node of a
+venue has the same `--itch-session`.
+
+A subscriber:
+
+1. takes the session with the **highest** term it has seen: a datagram of a later one means a
+   new primary. It clears every book, expects number 1, and recovers what it missed since then
+   from the new primary's re-request or snapshot service;
+2. **ignores a session with a lower term**, whatever arrives on it. A primary that was replaced
+   and has not heard of it still sends heartbeats;
+3. does not take End of Session for the end of the day: an orderly stop sends it, and the next
+   primary's session follows.
+
+Everything a subscriber is told is committed (`docs/HighAvailability.md` §5.2), so the new
+session never takes back a trade. It can lack some: messages of trades that were committed and
+that the old primary had not sent when it died are not sent again. The books of the new session
+include their effect, and the participants' report streams carry the trades.

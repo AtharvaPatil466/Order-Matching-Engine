@@ -91,6 +91,7 @@ private:
     void promotedForNothing();
     void slowLinks();
     void divergentSuffix();
+    void promotedTwiceAtOnce();
 
     int pick(int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng_); }
     int otherWithBook(int not_) {
@@ -255,6 +256,34 @@ void Run::divergentSuffix() {
     cluster_.spawn(p);
 }
 
+// Two operators, or one who was impatient: both books are asked in the same
+// moment, with nobody leading and all journals level, so that each could win.
+// One vote a term is all that keeps them from leading the same one. Rounds,
+// because the two must meet; not in the deck, whose order the old seeds have.
+void Run::promotedTwiceAtOnce() {
+    constexpr int kRounds = 5;
+    cluster_.event("── two promotions at once");
+    for (int round = 0; round < kRounds && fail_.counts().empty(); ++round) {
+        venue_.load = false;
+        sleepSec(0.3);
+        if (!cluster_.settle(60)) return;
+        const int p = primary(), q = otherWithBook(p);
+        cluster_.kill(p);
+        cluster_.spawn(p);
+        for (const double end = monoSec() + 30; monoSec() < end && !cluster_.view(p).replica;) sleepSec(0.05);
+        std::string saidP, saidQ;
+        bool wonP = false, wonQ = false;
+        std::thread other([&] { wonP = cluster_.askPromote(p, saidP); });
+        wonQ = cluster_.askPromote(q, saidQ);
+        other.join();
+        if (!wonP && !wonQ) cluster_.promote(q, 60);   // the votes were split
+        venue_.load = true;
+        hold(1);
+    }
+    ++done_["two promotions at once"];
+    cluster_.settle(60);
+}
+
 void Run::faults() {
     static constexpr Fault kDeck[] = {
         {"primary killed", &Run::primaryKilled},
@@ -283,6 +312,7 @@ void Run::faults() {
         if (!cluster_.settle(60)) return;
         hold(1);
     }
+    if (fail_.counts().empty()) promotedTwiceAtOnce();
 }
 
 // node-a is cut off, goes on answering, and node-b is promoted under it.
@@ -312,7 +342,7 @@ void Run::vacuity(const History& h, const std::vector<NodeEnd>& nodes) {
     need(late > 0, "no order was sent while a primary was cut off");
     need(cluster_.stepDowns > 0, "no old primary ever stepped down");
     need(cutRecords_ > 0, "no old primary came back with records the others do not have");
-    need(done_.size() == 10, "not every fault was injected");
+    need(done_.size() == 11, "not every fault was injected");
     need(nodes.front().log.back().term >= 5, "fewer than five terms");
 }
 

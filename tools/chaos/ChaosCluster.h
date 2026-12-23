@@ -161,7 +161,7 @@ public:
         if (code == 200) {
             rec_.elected(i, uint64_t(soak::jsonNum(said, "term")), monoSec());
             ++promotions;
-            slowestPromotion = std::max(slowestPromotion, monoSec() - asked);
+            slowestPromotion = std::max(slowestPromotion.load(), monoSec() - asked);
         }
         said = std::to_string(code) + " " + said;
         if (code == 0) return lostAnswer(i, said);
@@ -310,7 +310,7 @@ public:
 
     std::atomic<uint64_t> promotions{0}, stepDowns{0}, blockedByWitness{0};
     std::atomic<uint64_t> failovers{0};     // promotions asked for during a fault
-    double slowestPromotion = 0;            // seconds; the vote and a quorum for the term's first record
+    std::atomic<double> slowestPromotion{0};   // seconds; the vote and a quorum for the term's first record
     std::atomic<uint64_t> lostAnswers{0};   // of POST /promote
     std::atomic<uint64_t> noQuorumYet{0};   // answers "won the vote, but no quorum has its first record"
 

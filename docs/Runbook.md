@@ -1615,7 +1615,10 @@ replaced witness and a hung primary on one machine in about ten seconds.
 stops, cuts off and slows them, and stalls their disks, in an order given by
 `SEED`; then it checks all that any client was told against every node's files, and
 every node's own trace against the protocol's specification. CI runs both on
-every push, and an hour of new seeds each night.
+every push, and an hour of new seeds each night. `scripts/chaos_ha.sh regress`
+reruns the seeds that found a bug. The second line of each summary, `WITNESS
+AHEAD`, says how many failovers could elect nobody until the old primary was back
+("The witness has the longest journal"): a run passes with it, a venue stops.
 
 <!-- runbook-smoke: skip — minutes of load, and needs ChaosHarness, which the smoke does not build -->
 ```bash

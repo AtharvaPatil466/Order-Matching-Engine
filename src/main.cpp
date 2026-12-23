@@ -11,6 +11,7 @@
 #include "Metrics.h"
 #include "MultiplexListener.h"
 #include "ParticipantAuth.h"
+#include "QuorumCore.h"
 #include "ReplicationNode.h"
 #include "ReportRebuild.h"
 #include "SessionScheduler.h"
@@ -557,6 +558,11 @@ int main(int argc, char* argv[]) {
         }
         engine.setReplayListener(&rebuild);
     }
+    if (std::string err; hasQuorum &&
+        !markIfBlank(flagOrEnv(argc, argv, "--journal", "OB_JOURNAL_PATH"), err)) {
+        std::cerr << "[Replication] FATAL: " << err << " — refusing to start.\n";
+        return 1;
+    }
     if (isWitness) {
         std::string err;
         if (!openWitnessJournal(engine, flagOrEnv(argc, argv, "--journal", "OB_JOURNAL_PATH"),
@@ -1005,7 +1011,7 @@ int main(int argc, char* argv[]) {
         std::string err;
         const auto follow = [&] {
             if (isWitness)
-                return replication.joinQuorum(engine, witness.emplace(*engine.getJournal()), commit, err);
+                return replication.joinQuorum(engine, witness.emplace(*engine.getJournal()), commit, "", err);
             standby.emplace(engine, &rebuild);
             return standby->start({.stopLink = [&] { replication.stopShipping(); },
                                    .linkStatus = [&] { return replication.quorum()->status(); },
@@ -1014,7 +1020,7 @@ int main(int argc, char* argv[]) {
                                    },
                                    .vote = requestPromotion},
                                   err) &&
-                   replication.joinQuorum(engine, *standby, commit, err);
+                   replication.joinQuorum(engine, *standby, commit, reportStore, err);
         };
         if (!follow()) {
             std::cerr << "[Replication] FATAL: " << err << " — refusing to start.\n";

@@ -12,11 +12,15 @@
 #include "ReplicationQuorum.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <string>
 
 namespace OrderMatcher {
+
+// EX_TEMPFAIL: start it again. It comes back as a replica.
+inline constexpr int kRestartExitCode = 75;
 
 class ReplicationNode {
 public:
@@ -68,12 +72,19 @@ public:
     // A node of a quorum (--peers): takes the primary's records into `sink`, or
     // the others' votes. Once the journal is open, and before the admin port.
     bool joinQuorum(MatchingEngine& engine, ReplicationSink& sink, CommitPoint& commit,
-                    std::string& err) {
+                    const std::string& reportStore, std::string& err) {
         QuorumOptions options;
         options.bindAddress = settings_.listenIp;
         options.port = settings_.listenPort;
         options.peers = settings_.peers;
         options.journalOnly = settings_.journalOnly;
+        options.reportStore = reportStore;
+        options.restart = [] {
+            std::cerr << "[Replication] This node lacked records that the primary has no more, and now has the\n"
+                         "              primary's files. This process stops; start it again (exit code "
+                      << kRestartExitCode << ")\n              and it goes on from them." << std::endl;
+            std::_Exit(kRestartExitCode);   // nothing in memory may reach the new files
+        };
         options.syncJournal = [&engine] { engine.syncDurableIndex(); };
         auto node = std::make_unique<QuorumNode>(*engine.getJournal(), sink, commit, identity(),
                                                  std::move(options));

@@ -51,7 +51,7 @@ def read(path):
                     if line.endswith("\n"):
                         raise Refused(f"{path}:{number}: not a trace line: {line[:120]!r}")
                     continue
-                if e.get("a") not in ("Restart", "Copy"):
+                if e.get("a") not in ("Restart", "Copy", "Lose"):
                     raise Refused(f"{path}:{number}: a torn line with no restart after it")
             e["where"] = f"{os.path.basename(os.path.dirname(path)) or path}:{number}"
             out.append(e)
@@ -63,14 +63,19 @@ def complete(events):
 
     A line is written after its step, so the last step before a kill may be
     missing. The restart says how long the journal was: that is the step.
-    A Copy is the operator's line: the dead node's journal was replaced with the
-    primary's. To the spec that is a restart, and the primary sending it all.
+    A Copy: the node's journal was replaced with the primary's, and it restarts.
+    To the spec that is a restart, and the primary sending it all.
+    A Lose is the harness's line: the dead node has an empty disk.
     """
     out, role, length, step_down, term, copied = [], "Replica", 0, None, 1, None
     for e in events:
         a = e["a"]
         if a == "Copy":
             copied = e
+            continue
+        if a == "Lose":
+            role, length, copied, term = "Replica", 0, None, 1
+            out.append(e)
             continue
         if a == "Restart" and copied:
             out += [dict(copied, a="Restart", len=length, t=term), dict(copied, i=e["len"])]
@@ -124,7 +129,7 @@ def order(nodes):
         for j, e in enumerate(nodes[n]):
             at[id(e)] = k
             e["news"] = e.get("ci", 0) if e.get("ci", 0) > known else 0
-            known = 0 if e["a"] == "Restart" else max(known, e.get("ci", 0))
+            known = 0 if e["a"] in ("Restart", "Lose") else max(known, e.get("ci", 0))
             if j:
                 edge(k - 1, k)
             if e["a"] == "Campaign":
@@ -132,7 +137,9 @@ def order(nodes):
             elif e["a"] == "Vote" and e["granted"]:
                 grants.setdefault((n, e["for"], e["rq"]), k)
             elif e["a"] == "Ack" and e["i"] > 0:
-                acks.setdefault(e["t"], {}).setdefault(n, []).append((e["i"], k))
+                mine = acks.setdefault(e["t"], {}).setdefault(n, [])
+                if not mine or e["i"] >= mine[-1][0]:   # less again after a lost disk
+                    mine.append((e["i"], k))
             elif e["a"] == "Elect":
                 # What it has and knows already needs no other cause.
                 primaries[e["t"]] = {"node": n, "first": k, "end": None, "from": j,
@@ -254,6 +261,7 @@ class State:
         self.cand = {n: False for n in nodes}
         self.requests, self.grants, self.elected = [], [], 1
         self.writer = {}
+        self.lost = False      # some node lost its disk
 
     def copy(self):
         s = State(self.nodes, self.witnesses)
@@ -392,6 +400,11 @@ def steps(e, s):
         s.role[n], s.cand[n] = "Replica", False
         s.voted[n] = "unknown" if s.voted[n] == "nobody" else s.voted[n]
         s.synced[n] = s.commit[n] = s.applied[n] = 0
+    elif a == "Lose":
+        out += [("lose", n), ("length", n, 0)]
+        s.log[n], s.term[n], s.voted[n], s.lost = Log(), 1, "unknown", True
+        s.role[n], s.cand[n] = "Replica", False
+        s.durable[n] = s.synced[n] = s.commit[n] = s.applied[n] = 0
     elif a != "StepDown":             # its vote or what it heard follows
         raise Refused(f"{e['where']}: no such action: {a}")
     return out
@@ -506,7 +519,8 @@ def write_module(out_dir, state, widest, windows):
                 f"}}\n    MaxTerm = {max(state.term.values()) + 1}\n    MaxLen = {widest + 1}\n"
                 '    BUG = "none"\n    VBUG = "none"\n    Witnesses = {'
                 + ", ".join(f'"{w}"' for w in sorted(state.witnesses)) + '}\nINVARIANTS\n    OnePrimaryPerTerm\n    OneAckerPerTerm\n'
-                "    AckedOnQuorum\n    AckedSurvives\n    DeposedCannotAck\n    ResyncedPrefix\n"
+                # While a disk is gone an acked record is on fewer (ReplicatedJournalReplace.tla).
+                + ("" if state.lost else "    AckedOnQuorum\n") + "    AckedSurvives\n    DeposedCannotAck\n    ResyncedPrefix\n"
                 "    BookMatchesLog\n    BooksAgree\n    CommittedAgrees\n    WitnessNeverTrades\n")
 
 

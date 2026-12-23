@@ -15,6 +15,12 @@
 // AppendReply. A candidate says VoteRequest and hears VoteGrant or Refuse. A
 // phase 1 build drops all of these as unknown types.
 //
+// A replica that lacks records the primary has no more (a checkpoint dropped
+// them) is sent the primary's files instead of an Append (QuorumCopy.h):
+// CopyBegin, then CopyData until all bytes are there, each answered by a
+// CopyAck. A node with an empty disk says Ask and hears Tell, or TellBlank from
+// one that is no better off (QuorumCore.h).
+//
 // A Batch carries journal records as the 150 bytes they are on disk
 // (JournalEntry), in host order like the file: the handshake compares the
 // journal format, and both ends are little-endian (asserted below).
@@ -50,13 +56,18 @@ inline constexpr size_t   kHelloFixedBytes  = 46;
 inline constexpr size_t   kBatchFixedBytes  = 36;
 inline constexpr size_t   kAppendFixedBytes = 48;
 inline constexpr size_t   kAppendReplyBytes = 28;
+inline constexpr size_t   kCopyBeginBytes   = 56;
+inline constexpr size_t   kMaxCopyBytes     = 128 * 1024;
 
 enum class FrameType : uint16_t {
     Hello = 1, Welcome = 2, Refuse = 3, Batch = 4, Ack = 5,
     // These three say what a Hello says. VoteRequest: `term` is the one asked
     // for, `last` the candidate's. VoteGrant: `term` is the one voted in.
     Join = 6, VoteRequest = 7, VoteGrant = 8,
-    Append = 9, AppendReply = 10
+    Append = 9, AppendReply = 10,
+    CopyBegin = 11, CopyData = 12, CopyAck = 13,
+    // As a Hello. Tell: the answering node's term and last durable record.
+    Ask = 14, Tell = 15, TellBlank = 16
 };
 
 struct Frame {
@@ -111,6 +122,17 @@ struct AppendReply {
     LogPosition at{};
 };
 
+// The primary's journal through `through`, a committed prefix that starts with
+// the checkpoint covering `covered`, then its report store. CopyData is their
+// bytes in that order; CopyAck how many have come, as a u64.
+struct CopyBegin {
+    static constexpr uint64_t kNoStore = UINT64_MAX;   // a witness leads
+    uint64_t    term{0};          // the primary's
+    LogPosition covered{}, through{};
+    uint64_t    journalBytes{0};
+    uint64_t    storeBytes{kNoStore};
+};
+
 // The longest payload a frame of this type can have; 0: no such type.
 inline constexpr size_t maxPayload(uint16_t type) {
     switch (static_cast<FrameType>(type)) {
@@ -118,12 +140,18 @@ inline constexpr size_t maxPayload(uint16_t type) {
     case FrameType::Join:
     case FrameType::VoteRequest:
     case FrameType::VoteGrant:
+    case FrameType::Ask:
+    case FrameType::Tell:
+    case FrameType::TellBlank:
     case FrameType::Welcome: return kHelloFixedBytes + 2 * kMaxIdBytes;
     case FrameType::Refuse:  return 8 + kMaxReasonBytes;
     case FrameType::Batch:   return kBatchFixedBytes + kMaxBatchRecords * sizeof(JournalEntry);
     case FrameType::Ack:     return 16;
     case FrameType::Append:  return kAppendFixedBytes + kMaxBatchRecords * sizeof(JournalEntry);
     case FrameType::AppendReply: return kAppendReplyBytes;
+    case FrameType::CopyBegin: return kCopyBeginBytes;
+    case FrameType::CopyData:  return kMaxCopyBytes;
+    case FrameType::CopyAck:   return 8;
     }
     return 0;
 }
@@ -240,6 +268,25 @@ inline std::vector<uint8_t> encode(const AppendReply& r) {
     return f;
 }
 
+inline std::vector<uint8_t> encode(const CopyBegin& c) {
+    auto f = newFrame(FrameType::CopyBegin, kCopyBeginBytes);
+    uint8_t* p = f.data() + kFrameHeaderBytes;
+    for (const uint64_t v : {c.term, c.covered.index, c.covered.term, c.through.index, c.through.term,
+                             c.journalBytes, c.storeBytes}) {
+        writeU64BE(p, v);
+        p += 8;
+    }
+    sealFrame(f);
+    return f;
+}
+
+inline std::vector<uint8_t> encodeCopyAck(uint64_t bytes) {
+    auto f = newFrame(FrameType::CopyAck, 8);
+    writeU64BE(f.data() + kFrameHeaderBytes, bytes);
+    sealFrame(f);
+    return f;
+}
+
 // ── Decoding: false for a payload no encoder above would have written ───────
 
 inline bool decode(const std::vector<uint8_t>& in, Hello& h) {
@@ -315,6 +362,13 @@ inline bool decode(const std::vector<uint8_t>& in, AppendReply& r) {
     r = {readU64BE(in.data()), readU32BE(in.data() + 24) == 1,
          {readU64BE(in.data() + 8), readU64BE(in.data() + 16)}};
     return true;
+}
+
+inline bool decode(const std::vector<uint8_t>& in, CopyBegin& c) {
+    if (in.size() != kCopyBeginBytes) return false;
+    const auto at = [&](size_t i) { return readU64BE(in.data() + 8 * i); };
+    c = {at(0), {at(1), at(2)}, {at(3), at(4)}, at(5), at(6)};
+    return c.covered.index <= c.through.index && c.journalBytes >= sizeof(JournalFileHeader);
 }
 
 inline bool decode(const std::vector<uint8_t>& in, Ack& a) {

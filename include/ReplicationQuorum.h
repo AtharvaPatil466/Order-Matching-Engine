@@ -86,6 +86,16 @@ struct QuorumOptions {
     std::chrono::milliseconds minBackoff{50};
     // Short: after a vote the new primary has no quorum until a replica finds it.
     std::chrono::milliseconds maxBackoff{500};
+    // The node's report store: sent with the journal to a replica that needs both
+    // (QuorumCopy.h), and replaced by the primary's when this one does. "" on a
+    // witness.
+    std::string reportStore;
+    // This node's files were replaced by the primary's, and nothing in memory is
+    // of them: end the process, at once, to be started again. Called on a thread
+    // of the node. Without it the node takes no copy, and says that it needs one.
+    std::function<void()> restart;
+    // After a copy a checkpoint is put off this long for the replica to come back.
+    std::chrono::milliseconds copyGrace{30000};
     // How long requestPromotion asks before it gives up. No safety rests on it.
     std::chrono::milliseconds voteTimeout{5000};
 };

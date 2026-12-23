@@ -51,6 +51,17 @@ private:
     JournalTail tail_;
 };
 
+// A node whose disk is empty: a new cluster's, or one that lost its disk and has
+// forgotten what it acknowledged and whom it voted for. It cannot tell by
+// itself, so the mark <journal>.blank is made before its first term file, and
+// while it is there the node votes for nobody and does not stand. It asks EVERY
+// other node (heardAll()) before it takes a record. If they are all as empty as
+// it is, the cluster is new and the mark goes. Otherwise it goes once this disk
+// has everything the primary had when that was asked: spec/
+// ReplicatedJournalReplace.tla. Call it before the journal is opened. False,
+// `err` saying why, when the mark cannot be written.
+bool markIfBlank(const std::string& journalPath, std::string& err);
+
 class QuorumCore {
 public:
     enum class Role : uint8_t { Follower, Candidate, Primary, Deposed };
@@ -84,6 +95,21 @@ public:
     };
     Took take(const std::string& from, const repl::Append& m, repl::AppendReply& reply,
               std::string& err);
+    // ── A node with an empty disk (markIfBlank) ──
+    bool blank() const { return blank_.load(std::memory_order_acquire); }
+    bool heardAll() const { return !blank() || heard_.size() == others_.size(); }
+    // What another node answered: its term, its last durable record, and whether
+    // its disk is empty too. False when this node's own disk fails.
+    bool told(const std::string& from, uint64_t term, LogPosition last, bool blankToo, std::string& err);
+
+    // ── The primary's files in place of records it has no more (QuorumCopy.h) ──
+    // May they replace this node's? Asked before the first byte is taken, and
+    // again when all are there.
+    bool mayCopy(const std::string& from, const repl::CopyBegin& c, std::string& err);
+    // They are about to: nothing more is taken from anyone, and nothing written.
+    void leaveForCopy(const std::string& from, const repl::CopyBegin& c);
+    bool lastDurable(LogPosition& out, std::string& err);
+
     // Hand the sink what is committed and it has not had. After the reply.
     bool applyCommitted(std::string& err);
 
@@ -116,7 +142,7 @@ public:
     void   trace(const char* action, const std::string& fields = {});
 
 private:
-    bool lastDurable(LogPosition& out, std::string& err);
+    bool cure(const char* why, std::string& err);
     bool moveTo(uint64_t term, const std::string& vote, std::string& err);
     bool fail(std::string why, std::string& err);
 
@@ -136,6 +162,9 @@ private:
     uint64_t              termStart_{0};   // a primary's first record of term_
     uint64_t              traced_{0};      // its journal, through here
     bool                  unvoted_{false}; // it learned of term_ in this process and voted for nobody in it
+    std::atomic<bool>     blank_{false};
+    std::set<std::string> heard_, empty_;  // while blank: who told its term; who has nothing
+    uint64_t              goal_{0};        // while blank: 1 + the primary's last record when it was met
     std::set<std::string> votes_;
     std::map<std::string, uint64_t> acked_;   // in term_
     std::string           fault_;
@@ -149,7 +178,8 @@ public:
     // `theirs`: the replica's last record.
     QuorumFeed(const std::string& journalPath, LogPosition theirs) : log_(journalPath), at_(theirs) {}
 
-    enum class Next : uint8_t { Message, Nothing, Failed };
+    // Copy: what it lacks is here no more; send it the files (`err` says what).
+    enum class Next : uint8_t { Message, Nothing, Failed, Copy };
     // `durable` is read before `commit`: a commit index past it is of records
     // this message does not vouch for.
     Next next(uint64_t term, uint64_t commit, uint64_t durable, size_t max, repl::Append& out,

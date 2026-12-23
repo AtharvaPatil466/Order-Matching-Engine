@@ -54,6 +54,17 @@ Arrived ==
     /\ elected = Last.elected
 
 Plain(A) == A /\ UNCHANGED voteVars
+Loses(n) ==
+    /\ term'    = [term    EXCEPT ![n] = 1]
+    /\ role'    = [role    EXCEPT ![n] = "Replica"]
+    /\ log'     = [log     EXCEPT ![n] = <<>>]
+    /\ durable' = [durable EXCEPT ![n] = 0]
+    /\ synced'  = [synced  EXCEPT ![n] = 0]
+    /\ commit'  = [commit  EXCEPT ![n] = 0]
+    /\ book'    = [book    EXCEPT ![n] = <<>>]
+    /\ voted'   = [voted   EXCEPT ![n] = "unknown"]
+    /\ cand'    = [cand    EXCEPT ![n] = FALSE]
+    /\ UNCHANGED <<ackSent, acked, ackers, elected, late, lateAcked, cut, requests, grants>>
 Holds(P) == P /\ UNCHANGED <<vars, voteVars>>
 
 Step ==
@@ -69,6 +80,9 @@ Step ==
     \/ St[1] = "hear"     /\ (\E q \in requests : q.t = St[3]) /\ Hear(St[2], St[3])
     \/ St[1] = "win"      /\ Win(St[2]) /\ term[St[2]] = St[3] /\ St[4] \subseteq Votes(St[2])
     \/ St[1] = "restart"  /\ VRestart(St[2])
+    \* Not a step of this spec: an empty disk (ReplicatedJournalReplace.tla). That
+    \* it then gives no vote it must not is the invariants' to show.
+    \/ St[1] = "lose"     /\ Loses(St[2])
     \* what a node said
     \/ St[1] = "length"   /\ Holds(Len(log[St[2]]) = St[3] /\ durable[St[2]] = St[3])
     \/ St[1] = "same"     /\ Holds(/\ Len(log[St[2]]) >= St[4] /\ Len(log[St[3]]) >= St[4]

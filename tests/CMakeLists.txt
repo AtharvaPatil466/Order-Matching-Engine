@@ -1165,6 +1165,12 @@ enable_assertions(QuorumCommitTest)
 add_test(NAME QuorumCommitTest COMMAND QuorumCommitTest)
 set_tests_properties(QuorumCommitTest PROPERTIES TIMEOUT 300 LABELS "project;recovery")
 
+add_executable(RejoinAfterCheckpointTest RejoinAfterCheckpointTest.cpp)
+target_link_libraries(RejoinAfterCheckpointTest PRIVATE OrderMatcher)
+enable_assertions(RejoinAfterCheckpointTest)
+add_test(NAME RejoinAfterCheckpointTest COMMAND RejoinAfterCheckpointTest)
+set_tests_properties(RejoinAfterCheckpointTest PROPERTIES TIMEOUT 300 LABELS "project;recovery")
+
 add_executable(VoteDurabilityTest VoteDurabilityTest.cpp)
 target_link_libraries(VoteDurabilityTest PRIVATE OrderMatcher ${CMAKE_DL_LIBS})
 enable_assertions(VoteDurabilityTest)

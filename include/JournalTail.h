@@ -74,6 +74,25 @@ public:
     // Where the open file's checkpoint left off.
     LogPosition covered() const { return covered_; }
 
+    // How many bytes of the open file hold its checkpoint and the records through
+    // `index`, which are durable; 0 when they are not there, `err` saying why.
+    // They never change: records are added after them, and a checkpoint or a cut
+    // makes another file. Read them with file().
+    uint64_t bytesThrough(uint64_t index, std::string& err) {
+        if (!ensureOpen(err)) return 0;
+        struct stat st{};
+        if (::fstat(::fileno(file_), &st) == 0 && index >= covered_.index) {
+            const uint64_t held = (static_cast<uint64_t>(st.st_size) - sizeof(JournalFileHeader)) /
+                                  sizeof(JournalEntry);
+            const bool any = firstLogRecord_ != kUnknown || findFirstLogRecord(::fileno(file_));
+            const uint64_t want = (any ? firstLogRecord_ : held) + (index - covered_.index);
+            if (want <= held) return static_cast<uint64_t>(offsetOf(want));
+        }
+        err = "journal " + path_ + " does not hold record " + std::to_string(index);
+        return 0;
+    }
+    int file() const { return file_ ? ::fileno(file_) : -1; }
+
     // Let go of a file a checkpoint has replaced: held open, it keeps its disk.
     void dropIfReplaced() {
         struct stat mine{}, now{};

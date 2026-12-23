@@ -33,7 +33,7 @@ struct ClusterConfig {
 struct View {   // GET /replication
     bool up{false}, primary{false}, replica{false}, connected{false};
     bool leadingWitness{false};   // elected, and nobody trades
-    bool needsCopy{false};        // the primary has checkpointed past what it holds; a witness too
+    bool diskWasEmpty{false};     // and it does not vote yet
     long long term{-1}, last{-1}, committed{-1};
 };
 
@@ -136,7 +136,7 @@ public:
         v.primary = body.find("\"role\":\"primary\"") != std::string::npos;
         v.replica = body.find("\"role\":\"replica\"") != std::string::npos;
         v.leadingWitness = body.find("\"role\":\"leading-witness\"") != std::string::npos;
-        v.needsCopy = !v.primary && body.find("a copy of the primary's journal is needed") != std::string::npos;
+        v.diskWasEmpty = body.find("\"diskWasEmpty\":true") != std::string::npos;
         v.connected = body.find("\"connected\":true") != std::string::npos;
         v.term = soak::jsonNum(body, "term");
         v.last = soak::jsonNum(body, "durableIndex");
@@ -248,6 +248,9 @@ public:
             if (!WIFEXITED(st) || WEXITSTATUS(st) != kDeposedExit) {
                 fail("node_died", n.name + ", wait status " + std::to_string(st) + "\n" +
                                       n.engine.logTail(12));
+            } else if (n.engine.logTail(6).find("primary's files. This process stops") != std::string::npos) {
+                event(n.name + " was behind a checkpoint, has the primary's files and is restarted");
+                ++copies;
             } else {
                 event(n.name + " stepped down and is restarted");
                 ++stepDowns;
@@ -256,31 +259,17 @@ public:
             spawn(i);
         }
     }
-    // The Runbook's "Replacing a node by hand": the primary has checkpointed past
-    // what a node holds, and no node sends a checkpoint yet (phase 4), so it can
-    // never catch up alone. Its disk is whole, so it keeps its own term and vote.
-    // Counted, and the checker holds the node to all that it holds the others to.
-    bool replaceWhoNeedsACopy() {
-        const int p = primary();
-        if (p < 0) return true;
-        for (int i = 0; i < size_; ++i) {
-            const View v = view(i);
-            if (!v.needsCopy || v.term != view(p).term) continue;
-            Node &from = node(p), &to = node(i);
-            event(to.name + " is behind a checkpoint and is replaced with a copy of " + from.name);
-            kill(i);
-            std::vector<std::string> files{"journal.wal"};   // first, as the Runbook says
-            if (to.hasBook) files.push_back("reports.store");
-            for (const std::string& f : files)
-                std::filesystem::copy_file(from.file(f), to.file(f),
-                                           std::filesystem::copy_options::overwrite_existing);
-            std::ofstream(to.file("trace.jsonl"), std::ios::app)
-                << "{\"ts\":" << uint64_t(monoSec() * 1e9) << ",\"a\":\"Copy\",\"n\":\"" << to.name
-                << "\",\"t\":" << v.term << ",\"from\":\"" << from.name << "\"}\n";
-            ++copies;
-            if (!spawn(i)) return false;
-        }
-        return true;
+    // The disk of `i`, which is not running, and a new one in its place: all that
+    // stays is what this harness keeps there.
+    void loseDisk(int i) {
+        Node& n = node(i);
+        event(n.name + " loses its disk");
+        for (const char* f : {"journal.wal", "journal.wal.term", "journal.wal.standby", "journal.wal.blank",
+                              "journal.wal.promotions", "reports.store"})
+            std::filesystem::remove(n.file(f));
+        std::ofstream(n.file("trace.jsonl"), std::ios::app)
+            << "{\"ts\":" << uint64_t(monoSec() * 1e9) << ",\"a\":\"Lose\",\"n\":\"" << n.name << "\",\"t\":1}\n";
+        n.leftBehind.clear();
     }
     // What `i` holds before the others make it cut anything.
     void keepJournal(int i) { node(i).leftBehind = log(i); }
@@ -320,7 +309,6 @@ public:
                 noPrimarySince = monoSec();
             }
             if (level(seen)) return true;
-            if (!replaceWhoNeedsACopy()) return false;
         }
         return fail("not_settled", seen);
     }
@@ -333,13 +321,13 @@ public:
         bool up = true;
         for (int i = 0; i < size_; ++i) {
             const View v = view(i);
-            up = up && v.up;
+            up = up && v.up && !v.diskWasEmpty;
             primaries += v.primary;
             low = low < 0 ? v.committed : std::min(low, v.committed);
             high = std::max(high, v.last);
             seen += node(i).name + (v.up ? v.primary ? " primary" : " replica" : " down") + " term " +
                     std::to_string(v.term) + " last " + std::to_string(v.last) + " committed " +
-                    std::to_string(v.committed) + "; ";
+                    std::to_string(v.committed) + (v.diskWasEmpty ? ", its disk was empty; " : "; ");
         }
         constexpr long long kInFlight = 200;
         return up && primaries == 1 && low >= 0 && high - low <= kInFlight;
@@ -396,7 +384,7 @@ public:
     std::atomic<uint64_t> promotions{0}, stepDowns{0}, witnessAhead{0}, handovers{0};
     std::atomic<uint64_t> failovers{0};     // promotions asked for during a fault
     std::atomic<double> slowestPromotion{0};   // seconds; the vote and a quorum for the term's first record
-    std::atomic<uint64_t> copies{0};        // nodes replaced: a checkpoint had passed them
+    std::atomic<uint64_t> copies{0};        // a checkpoint had passed them: they took the primary's files
     std::atomic<uint64_t> lostAnswers{0};   // of POST /promote
     std::atomic<uint64_t> noQuorumYet{0};   // answers "won the vote, but no quorum has its first record"
 

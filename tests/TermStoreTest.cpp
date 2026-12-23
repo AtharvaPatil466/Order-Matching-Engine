@@ -81,6 +81,33 @@ void storesAndNeverLowers(const std::string& path) {
     }
 }
 
+// The vote lives in the same line: one a term, and a restart remembers it.
+void keepsTheVote(const std::string& path) {
+    std::remove(path.c_str());
+    std::string error;
+    {
+        TermStore s(path);
+        assert(s.load(error) && s.advanceTo(1, error) && s.votedFor().empty());
+        assert(textOf(path).starts_with("ob-term v1 term=1 crc=") && "a term alone is a phase 1 file");
+        assert(!s.advanceTo(1, error, "b") && "whether it voted in this term is not known");
+        assert(s.advanceTo(2, error, "node b") && s.votedFor() == "node b");
+        assert(s.advanceTo(2, error, "node b") && s.advanceTo(2, error) && "the same again");
+        assert(!s.advanceTo(2, error, "c") && error.find("went to node b") != std::string::npos);
+    }
+    TermStore s(path);
+    assert(s.load(error) && s.term() == 2 && s.votedFor() == "node b");
+    assert(!s.advanceTo(2, error, "c") && "a restart forgot the vote");
+    assert(s.advanceTo(3, error) && s.votedFor().empty());
+    for (const char* odd : {"x crc=00000000", " vote=", "a vote=b", "term=9"}) {
+        assert(s.advanceTo(s.term() + 1, error, odd));
+        TermStore again(path);
+        assert(again.load(error) && again.term() == s.term() && again.votedFor() == odd);
+    }
+    const std::string widest(64, 'w');
+    assert(s.advanceTo(UINT64_MAX, error, widest));
+    assert(loaded(path) == UINT64_MAX);
+}
+
 // Every state a crash inside advanceTo(9) can leave, built by hand.
 void everyCrashStateKeepsATerm(const std::string& path) {
     std::string error;
@@ -143,12 +170,12 @@ void killNeverLowersTheTerm(const std::string& path) {
     }
 }
 
-void damageIsRefused(const std::string& path) {
+void damageIsRefused(const std::string& path, const std::string& vote = {}) {
     std::remove(path.c_str());
     std::string error;
     {
         TermStore s(path);
-        assert(s.load(error) && s.advanceTo(15, error));
+        assert(s.load(error) && (vote.empty() ? s.advanceTo(15, error) : s.advanceTo(15, error, vote)));
     }
     const std::string good = textOf(path);
     for (size_t i = 0; i < good.size(); ++i) {
@@ -243,6 +270,8 @@ int main() {
     everyCrashStateKeepsATerm(path);
     killNeverLowersTheTerm(path);
     damageIsRefused(path);
+    damageIsRefused(path, "node-b");
+    keepsTheVote(path);
     std::remove(path.c_str());
     theBootUsesIt(uniqueTempPath("term_boot.wal"));
     std::puts("TermStoreTest passed");

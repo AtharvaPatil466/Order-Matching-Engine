@@ -164,9 +164,24 @@ public:
             slowestPromotion = std::max(slowestPromotion, monoSec() - asked);
         }
         said = std::to_string(code) + " " + said;
+        if (code == 0) return lostAnswer(i, said);
         noQuorumYet += said.find(", but no quorum") != std::string::npos;
         event("promote " + n.name + ": " + said);
         return code == 200;
+    }
+    // The connection ended without an answer. What became of the promotion is
+    // the node's to say, as an operator would ask it: it may be the primary.
+    bool lostAnswer(int i, const std::string& said) {
+        event("promote " + node(i).name + ": " + said);
+        ++lostAnswers;
+        for (const double end = monoSec() + 5; monoSec() < end; sleepSec(0.2))
+            if (const View v = view(i); v.up && v.primary) {
+                event(node(i).name + " is the primary of term " + std::to_string(v.term) + " all the same");
+                rec_.elected(i, uint64_t(v.term), monoSec());
+                ++promotions;
+                return true;
+            }
+        return false;
     }
     // Ask `first`, then every other node with a book, until one is promoted.
     //
@@ -296,6 +311,7 @@ public:
     std::atomic<uint64_t> promotions{0}, stepDowns{0}, blockedByWitness{0};
     std::atomic<uint64_t> failovers{0};     // promotions asked for during a fault
     double slowestPromotion = 0;            // seconds; the vote and a quorum for the term's first record
+    std::atomic<uint64_t> lostAnswers{0};   // of POST /promote
     std::atomic<uint64_t> noQuorumYet{0};   // answers "won the vote, but no quorum has its first record"
 
 private:

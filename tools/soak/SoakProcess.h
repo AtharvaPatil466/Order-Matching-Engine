@@ -82,21 +82,31 @@ inline int dialLoopback(uint16_t port, int timeoutSec) {
     return fd;
 }
 
-// `method` `path` with the admin token; the body, and the status in `status` (0: no answer).
+// `method` `path` with the admin token; the body, and the status in `status` (0: no answer,
+// and the text says why). Without `status` no answer is an empty body.
 inline std::string httpAsk(const char* method, uint16_t port, const std::string& path,
                            const std::string& token, const std::string& send, int* status) {
     if (status) *status = 0;
     const int fd = dialLoopback(port, 30);   // a promotion replays nothing, but syncs
-    if (fd < 0) return {};
+    if (fd < 0 && !status) return {};
+    if (fd < 0) return std::string("no answer: cannot connect: ") + std::strerror(errno);
     const std::string req = std::string(method) + " " + path + " HTTP/1.0\r\nAuthorization: Bearer " +
                             token + "\r\nContent-Length: " + std::to_string(send.size()) +
                             "\r\nConnection: close\r\n\r\n" + send;
-    std::string reply;
+    std::string reply, why = "not all sent";
     if (::send(fd, req.data(), req.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(req.size())) {
         char buf[8192];
-        for (ssize_t n; (n = ::recv(fd, buf, sizeof buf, 0)) > 0;) reply.append(buf, size_t(n));
+        for (;;) {
+            const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+            if (n > 0) reply.append(buf, size_t(n));
+            else if (n == 0 || errno != EINTR) {
+                why = n == 0 ? "closed" : std::strerror(errno);
+                break;
+            }
+        }
     }
     ::close(fd);
+    if (reply.empty()) return status ? "no answer: " + why : std::string{};
     if (status && reply.rfind("HTTP/1.", 0) == 0) *status = std::atoi(reply.c_str() + 9);
     const size_t body = reply.find("\r\n\r\n");
     return body == std::string::npos ? std::string{} : reply.substr(body + 4);

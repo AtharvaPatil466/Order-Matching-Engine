@@ -356,6 +356,7 @@ int Run::finish() {
         << "\nreports heard: " << h.reports.size() << "\nfeed messages naming an order: " << h.md.size()
         << "\npromotions: " << cluster_.promotions << "\nstep-downs: " << cluster_.stepDowns
         << "\nvotes won with no quorum yet (asked again): " << cluster_.noQuorumYet
+        << "\npromotions whose answer was lost: " << cluster_.lostAnswers
         << "\nslowest promotion that was answered 200: " << cluster_.slowestPromotion << " s"
         << "\nrecords an old primary had to cut: " << cutRecords_ << "\n";
     for (const NodeEnd& n : nodes)

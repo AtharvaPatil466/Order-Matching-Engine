@@ -32,6 +32,7 @@ struct ClusterConfig {
 
 struct View {   // GET /replication
     bool up{false}, primary{false}, replica{false}, connected{false};
+    bool leadingWitness{false};   // elected, and nobody trades
     long long term{-1}, last{-1}, committed{-1};
 };
 
@@ -133,6 +134,7 @@ public:
         v.up = code == 200;
         v.primary = body.find("\"role\":\"primary\"") != std::string::npos;
         v.replica = body.find("\"role\":\"replica\"") != std::string::npos;
+        v.leadingWitness = body.find("\"role\":\"leading-witness\"") != std::string::npos;
         v.connected = body.find("\"connected\":true") != std::string::npos;
         v.term = soak::jsonNum(body, "term");
         v.last = soak::jsonNum(body, "durableIndex");
@@ -183,25 +185,50 @@ public:
             }
         return false;
     }
+    // The Runbook's two steps, the first: the witness leads, tells everyone who
+    // asks that nobody trades, and `i` gets what it lacks. True once it has.
+    bool witnessHandsOver(int i, double end) {
+        Node& w = node(2);
+        if (w.engine.pid <= 0 || w.stopped) return false;
+        std::string said;
+        if (!askPromote(2, said) && !view(2).leadingWitness) return false;
+        int code = 0;
+        const std::string ready = soak::httpGet(w.engine.adminPort, "/readyz", w.engine.token, &code);
+        if (view(2).leadingWitness && (code != 503 || ready.find("nobody_trades") == std::string::npos))
+            return fail("witness_looks_ready", std::to_string(code) + " " + ready);
+        for (; monoSec() < end; sleepSec(0.05)) {
+            tend();
+            const View from = view(2), to = view(i);
+            if (!from.leadingWitness) return false;   // another was elected over it
+            if (to.up && to.replica && to.last >= from.last && from.committed >= from.last) {
+                event(node(i).name + " has the witness's records");
+                ++handovers;
+                return true;
+            }
+        }
+        return false;
+    }
     // Ask `first`, then every other node with a book, until one is promoted.
     //
-    // With a witness that can be impossible while the old primary is away: an
-    // order needs the primary and one more disk, and when that was the witness's,
-    // the only other book lacks it and must not win (docs/Runbook.md §10). So
-    // `during` a fault it is counted, once the two journals say it is so, and
-    // the fault ends; with every node back it is a failure like any other.
+    // An order needs the primary and one more disk. When that was the witness's,
+    // the only other book lacks it and must not win: then the witness leads
+    // first, hands it on, and the book is asked again (docs/Runbook.md §10). It
+    // is counted, once the two journals say it is so, and whether or not the old
+    // primary is back somebody must be promoted within `limit`.
     bool promote(int first, double limit, bool during = true) {
         std::string said;
         failovers += during;
+        bool counted = false;
         int i = first;
         for (const double end = monoSec() + limit; monoSec() < end; sleepSec(0.3)) {
             tend();
             if (node(i).hasBook && node(i).engine.pid > 0 && !node(i).stopped && view(i).replica) {
                 if (askPromote(i, said)) return true;
-                if (during && lacksWhatTheWitnessHas(i)) {
-                    event(node(i).name + " lacks records that only the witness and the old primary have");
-                    ++blockedByWitness;
-                    return false;
+                if (lacksWhatTheWitnessHas(i)) {
+                    if (!counted) ++witnessAhead;
+                    counted = true;
+                    event(node(i).name + " lacks records the witness has");
+                    if (witnessHandsOver(i, end)) continue;   // ask it again, at once
                 }
             }
             i = (i + 1) % size_;
@@ -308,7 +335,7 @@ public:
         return out;
     }
 
-    std::atomic<uint64_t> promotions{0}, stepDowns{0}, blockedByWitness{0};
+    std::atomic<uint64_t> promotions{0}, stepDowns{0}, witnessAhead{0}, handovers{0};
     std::atomic<uint64_t> failovers{0};     // promotions asked for during a fault
     std::atomic<double> slowestPromotion{0};   // seconds; the vote and a quorum for the term's first record
     std::atomic<uint64_t> lostAnswers{0};   // of POST /promote
@@ -404,11 +431,19 @@ private:
             pollers_.emplace_back([this, i] {
                 const uint16_t port = node(i).engine.adminPort;
                 const std::string token = node(i).engine.token;
+                const uint16_t orders = node(i).hasBook ? 0 : node(i).engine.gatewayPort;
                 while (polling_) {
                     const std::string body = soak::httpGet(port, "/replication", token);
                     const long long term = soak::jsonNum(body, "term");
-                    if (body.find("\"role\":\"primary\"") != std::string::npos && term >= 0)
+                    const bool leads = body.find("\"role\":\"leading-witness\"") != std::string::npos;
+                    if ((leads || body.find("\"role\":\"primary\"") != std::string::npos) && term >= 0)
                         rec_.elected(i, uint64_t(term), monoSec());
+                    if (orders) {   // a client would find nobody there, leading or not
+                        if (const int fd = soak::dialLoopback(orders, 1); fd >= 0) {
+                            ::close(fd);
+                            rec_.witnessTook(node(i).name + " took a connection on its order port");
+                        }
+                    }
                     sleepSec(0.05);
                 }
             });

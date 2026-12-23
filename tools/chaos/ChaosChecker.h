@@ -19,6 +19,8 @@
 //                           the same for a request sent while the node was cut off
 //                           from every other one, before it was let back
 //   md_uncommitted          a feed message names an order no final journal holds
+//   witness_spoke           a witness answered, reported, published or took a client's
+//                           connection, leading or not
 //   two_primaries_in_term   two nodes called themselves primary of one term
 //   stream_broken           a node could not resume a client after its last report,
 //                           or skipped one
@@ -54,6 +56,7 @@ struct History {
     std::vector<CutOff> cutOffs;
     std::vector<Elected> elections;         // in the order seen
     std::vector<std::string> streamsBroken;
+    std::vector<std::string> witnessTook;   // a client's connection
 };
 
 struct LogRecord { uint64_t index, term, digest; ClientOrder order; bool addsOrder, namesOrder; };
@@ -87,11 +90,22 @@ public:
         marketData();
         terms();
         for (const std::string& r : h_.streamsBroken) add("stream_broken", r);
+        for (const std::string& r : h_.witnessTook) add("witness_spoke", r);
+        silent(h_.acks, "answered");
+        silent(h_.reports, "reported");
+        silent(h_.md, "published");
         return std::move(found_);
     }
 
 private:
     void add(const std::string& kind, const std::string& what) { found_[kind].push_back(what); }
+    // A witness keeps no books, so whatever it tells anyone is made up.
+    template <typename Told>
+    void silent(const std::vector<Told>& told, const char* what) {
+        for (const Told& t : told)
+            if (!nodes_[size_t(t.node)].hasBook)
+                add("witness_spoke", at(t.node) + " " + what + " " + text(t.order));
+    }
     std::string at(int node) const { return nodes_[size_t(node)].name; }
 
     void journals() {
@@ -333,6 +347,10 @@ inline std::string selfTest() {
     must("report_without_quorum", [&](Case& c) { cutOff(c); c.h.reports[1].gotAt = 7; });
     must("md_without_quorum", [&](Case& c) { cutOff(c); c.h.md[1].gotAt = 7; });
     must("md_uncommitted", [&](Case& c) { c.h.md.push_back({late, 0, 2}); });
+    must("witness_spoke", [](Case& c) { c.h.acks[3].node = 2; });
+    must("witness_spoke", [](Case& c) { c.h.reports[3].node = 2; });
+    must("witness_spoke", [](Case& c) { c.h.md[3].node = 2; });
+    must("witness_spoke", [](Case& c) { c.h.witnessTook.push_back("node-c took a connection"); });
     must("two_primaries_in_term", [](Case& c) { c.h.elections.push_back({0, 2, 11}); });
     must("stream_broken", [](Case& c) { c.h.streamsBroken.push_back("x"); });
     return bad;

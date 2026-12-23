@@ -284,8 +284,18 @@ int main() {
     witness.setReplication(q);
     require(witness.start(), "admin start");
     require(has(get(witness.port(), "/replication"), "\"role\":\"witness\""), "/replication on a witness");
-    require(has(post(witness.port(), ""), "never promoted") && third.promotions == 0,
-            "a witness took a promotion");
+    // It leads to hand its records on, and nothing may take it for a primary that trades.
+    const std::string leads = post(witness.port(), "");
+    require(has(leads, "HTTP/1.1 200") && has(leads, "\"trading\":false") && third.promotions == 1,
+            "a witness asked to lead: " + leads);
+    keeps.role = ReplicationStatus::Role::Primary;
+    third.set(keeps);
+    witness.setReady(true);
+    require(has(get(witness.port(), "/replication"), "\"role\":\"leading-witness\""), "/replication on a leading witness");
+    const std::string ready = get(witness.port(), "/readyz");
+    require(has(ready, "HTTP/1.1 503") && has(ready, "witness_leads_nobody_trades"), "/readyz on a leading witness: " + ready);
+    require(has(get(witness.port(), "/metrics"), "\"replicationRole\":3"), "the gauge of a leading witness");
+    require(has(post(witness.port(), ""), "promote an engine now") && third.promotions == 1, "a leading witness, again");
     witness.stop();
 
     // A node that replicates nothing.

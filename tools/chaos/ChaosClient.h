@@ -48,6 +48,7 @@ public:
             h.elections.push_back({node, term, at});
         });
     }
+    void witnessTook(const std::string& what) { with([&](History& h) { h.witnessTook.push_back(what); }); }
     void cutOff(const CutOff& c) { with([&](History& h) { h.cutOffs.push_back(c); }); }
     History copy() const {
         std::lock_guard<std::mutex> l(m_);

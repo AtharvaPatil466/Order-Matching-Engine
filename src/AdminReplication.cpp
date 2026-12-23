@@ -34,8 +34,15 @@ std::string quoted(const std::string& s) {
     return out + "\"";
 }
 
-const char* roleName(ReplicationStatus::Role role) {
-    return role == ReplicationStatus::Role::Primary ? "primary" : "standby";
+// A node of a quorum has names of its own. A witness that was elected ships and
+// commits like a primary and serves no client, so it is never called one.
+const char* roleName(const ReplicationStatus& s, bool quorum) {
+    const bool primary = s.role == ReplicationStatus::Role::Primary;
+    if (!quorum) return primary ? "primary" : "standby";
+    // It has the newer term already, and exits once that is on its disk.
+    if (s.higherTermSeen) return "deposed";
+    if (s.journalOnly) return primary ? "leading-witness" : "witness";
+    return primary ? "primary" : "replica";
 }
 
 }  // namespace
@@ -45,8 +52,8 @@ void AdminServer::setReplication(ReplicationControl control) {
     const auto gauge = [this](const char* name, auto read) {
         addMetric(name, [this, read] { return static_cast<uint64_t>(read(replication_.status())); });
     };
-    gauge("replicationRole", [](const ReplicationStatus& s) {   // 1 primary, 2 standby
-        return s.role == ReplicationStatus::Role::Primary ? 1 : 2;
+    gauge("replicationRole", [](const ReplicationStatus& s) {   // 1 primary, 2 standby, 3 leading witness
+        return s.role != ReplicationStatus::Role::Primary ? 2 : s.journalOnly ? 3 : 1;
     });
     gauge("replicationConnected", [](const ReplicationStatus& s) { return s.connected; });
     gauge("replicationLagRecords", [](const ReplicationStatus& s) { return s.lagRecords; });
@@ -67,12 +74,7 @@ std::string AdminServer::generateReplicationResponse() const {
     const ReplicationStatus s = replication_.status();
     const ReplicationIdentity self = replication_.identity();
     std::ostringstream o;
-    const bool primary = s.role == ReplicationStatus::Role::Primary;
-    // A deposed primary has the newer term already and exits once that is on its disk.
-    o << "{\"role\":\"" << (replication_.quorum && s.higherTermSeen ? "deposed"
-                             : !replication_.quorum || primary ? roleName(s.role)
-                             : s.journalOnly                ? "witness"
-                                                           : "replica") << "\",\"clusterId\":" << quoted(self.clusterId)
+    o << "{\"role\":\"" << roleName(s, replication_.quorum) << "\",\"clusterId\":" << quoted(self.clusterId)
       << ",\"nodeId\":" << quoted(self.nodeId) << ",\"configHash\":\"" << hex64(self.configHash)
       << "\",\"term\":" << s.term << ",\"connected\":" << (s.connected ? "true" : "false")
       << ",\"peer\":" << quoted(s.peer) << ",\"shippedIndex\":" << s.shippedIndex
@@ -132,10 +134,9 @@ std::string AdminServer::handlePromote(const std::string& body, const std::strin
                        std::string("kill or power off the old primary first, then send the body: ") +
                            kPromoteConfirmation);
     const ReplicationStatus s = replication_.status();
-    if (s.journalOnly)
-        return audited("409 Conflict", "this node is a witness: it holds no book and is never promoted");
     if (s.role != ReplicationStatus::Role::Standby || !replication_.promote)
-        return audited("409 Conflict", "this node is not a standby");
+        return audited("409 Conflict", s.journalOnly ? "this witness leads already: promote an engine now"
+                                                     : "this node is not a standby");
     // The confirmation is about a process this node is still hearing from.
     if (!replication_.quorum && s.connected)
         return audited("409 Conflict", "the old primary is alive: " +
@@ -156,8 +157,12 @@ std::string AdminServer::handlePromote(const std::string& body, const std::strin
         auditPromotion("promote_failed", from, err);
         return refuse("500 Internal Server Error", err);
     }
-    auditPromotion("promoted", from, "term " + std::to_string(term));
-    return httpResponse("200 OK", "{\"promoted\":true,\"term\":" + std::to_string(term) + "}");
+    auditPromotion(s.journalOnly ? "witness_leads" : "promoted", from, "term " + std::to_string(term));
+    return httpResponse("200 OK", "{\"promoted\":true,\"term\":" + std::to_string(term) +
+                                      (s.journalOnly ? ",\"trading\":false,\"next\":\"nobody trades until an "
+                                                       "engine is promoted: ask one once its durableIndex is "
+                                                       "this node's\"}"
+                                                     : "}"));
 }
 
 }  // namespace OrderMatcher

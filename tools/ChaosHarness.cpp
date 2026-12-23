@@ -376,10 +376,10 @@ int Run::finish() {
     out << "VERDICT: " << (pass ? "PASS" : "FAIL") << "\n";
     for (const auto& [kind, all] : found) out << "reason: " << kind << " x" << all.size() << "\n";
     for (const auto& [kind, n] : harness) out << "reason: " << kind << " x" << n << "\n";
-    // Second line of every summary: not a failure of the checker, and an outage.
+    // Second line of every summary: how often a failover took the two steps.
     if (o_.cluster.witness && !o_.cluster.phase1)
-        out << "WITNESS AHEAD: " << cluster_.blockedByWitness << " of " << cluster_.failovers
-            << " failovers could elect nobody until the old primary was back\n";
+        out << "WITNESS AHEAD: " << cluster_.witnessAhead << " of " << cluster_.failovers
+            << " failovers; it led and handed its records on " << cluster_.handovers << " times\n";
     out << "seed: " << o_.cluster.seed << "\nseconds of faults: " << o_.seconds << "\nnodes: "
         << (o_.cluster.phase1 ? "phase 1 pair" : o_.cluster.witness ? "two and a witness" : "three books")
         << "\nacknowledged: " << h.acks.size() << "\nunanswered: " << unanswered

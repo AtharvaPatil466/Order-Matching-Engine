@@ -193,8 +193,8 @@ int main(int argc, char* argv[]) {
          "the other voting nodes of a quorum and where to dial each; this node listens on "
          "--replicate-listen and starts as a replica until POST /promote [OB_PEERS]"},
         {"--journal-only", nullptr,
-         "with --peers: a witness, which votes and keeps the journal, runs no book and is never "
-         "promoted [OB_JOURNAL_ONLY=1]"},
+         "with --peers: a witness, which votes and keeps the journal, runs no book and never "
+         "trades; promoted, it only hands its records to an engine [OB_JOURNAL_ONLY=1]"},
         {"--replicate-allow-plaintext", nullptr,
          "let --replicate-listen, --standby-of or --peers leave loopback: every order crosses the network "
          "unencrypted, unauthenticated [OB_REPLICATE_ALLOW_PLAINTEXT=1]"},
@@ -441,7 +441,8 @@ int main(int argc, char* argv[]) {
     // Follows a primary: recovers like one, then takes its journal and opens no
     // feed, worker, timer, scheduler or order port until it is promoted
     // (Standby.h, docs/HighAvailability.md §5.3). A node of a quorum starts as
-    // one whatever it was before: only a vote makes a primary. A witness never is.
+    // one whatever it was before: only a vote makes a primary. A witness
+    // may lead too, to hand its records on; it never trades.
     const bool hasQuorum = replicationSettings.hasQuorum();
     const bool isWitness = replicationSettings.journalOnly;
     const bool isStandby = replicationSettings.isStandby() || hasQuorum;
@@ -849,7 +850,8 @@ int main(int argc, char* argv[]) {
                                                    : standby->status();
                               },
                               [&](uint64_t& term, std::string& err) {
-                                  return standby->promote(term, err);
+                                  return isWitness ? replication.quorum()->requestPromotion(term, err)
+                                                   : standby->promote(term, err);
                               },
                               promotionLog, /*quorum=*/true});
         showQuorum(admin, gateway, commit);
@@ -1010,7 +1012,7 @@ int main(int argc, char* argv[]) {
                   << ":" << replication.quorum()->boundPort() << ", in term "
                   << replication.quorum()->status().term << " with "
                   << engine.getJournal()->lastIndex() << " records. "
-                  << (isWitness ? "It votes and keeps the journal, and is never promoted"
+                  << (isWitness ? "It votes and keeps the journal, and never trades"
                                 : "No order port, timer or session schedule until POST /promote")
                   << "\n              (docs/Runbook.md §10).\n";
     } else if (isStandby) {

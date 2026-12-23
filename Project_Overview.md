@@ -434,7 +434,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 8. **Open:** with two engines and a witness, a primary that dies may leave the witness ahead of the other engine, and then nobody can be promoted until the old primary's journal is back (`docs/HighAvailability.md` §4.1). Either run three engines, or let a witness be elected only to pass its journal on; the second is not built.
 
 **Lane chaos** (phase 2: flags, faults, checker, traces)
-1. **With a witness, losing the primary can leave no node that can be promoted.** The witness often has the last acknowledged order before the other engine does. The vote then rightly refuses that engine, and the venue waits for the old primary's disk, or for an operator to copy the witness's journal (Runbook §10). Three engines avoid it. So would letting a witness win a vote only to pass its journal on; that is a change to the protocol lane's code and is not made. The author has to choose.
+1. With a witness, a failover can take two promotions: the witness often has the last acknowledged order before the other engine does, and the vote rightly refuses that engine. The witness is then promoted to hand its records on, and the engine after it. **Confirmed by the author, 2026-12-23**, both started by the operator. While a witness leads it is called `leading-witness`, never `primary`, and its `/readyz` is 503, so nothing routes orders to it.
 2. `POST /promote` in a quorum asks for no confirmation phrase and does not refuse while the old primary is connected: the vote decides.
 3. `--peers` lists the other nodes, not all of them, so a node cannot be given a list that leaves out who it is.
 4. The number of nodes must be odd. Two would stop at the loss of either.

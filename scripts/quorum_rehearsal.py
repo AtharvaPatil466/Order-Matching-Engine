@@ -12,7 +12,7 @@ In this order, with one order book that has to survive all of it:
      from the primary's files is taken
   5. a hung primary is deposed: exit code 75
   6. the primary's disk is lost while only the witness has the last order: the
-     other engine cannot win, and can with the witness's journal
+     other engine cannot win; the witness leads, hands it on, and it can
   7. the last primary goes back to running alone
 Ports 30470-30479. Exit 0, or 1 with what did not go as the Runbook says.
 """
@@ -246,20 +246,25 @@ def rehearse(nodes: list) -> None:
     code, said = b.ask("/promote", b"")
     if code != 500 or "what it lacks may be committed" not in said:
         fail(f"an engine without an acknowledged order asked for votes: {code} {said}")
-    b.stop()
-    c.stop()
-    copy(c, b, "journal.wal", "journal.wal.term")
-    for n in (b, c):
-        n.start(*quorum(n))
+    until("the witness leads", lambda: c.ask("/promote", b"")[0] == 200)
+    code, ready = c.ask("/readyz")
+    if c.view()["role"] != "leading-witness" or code != 503 or "nobody_trades" not in ready:
+        fail(f"a leading witness looks like a primary: {c.view()['role']}, {code} {ready}")
+    with socket.socket() as s:
+        if s.connect_ex(("127.0.0.1", c.gateway)) == 0:
+            fail("a leading witness has an order port")
+    until("the engine has the witness's records", lambda: level(b, c))
     b.promote()
+    if c.view()["role"] != "witness" or c.process.poll() is not None:
+        fail(f"the witness did not give way: {c.view()['role']}")
     place(b, 10)
     if b.bids() != 10:
-        fail(f"after the witness's journal the book holds {b.bids()} of 10")
+        fail(f"after the witness's records the book holds {b.bids()} of 10")
     os.makedirs(a.dir)
     copy(b, a, "journal.wal", "journal.wal.term", "reports.store")
     a.start(*quorum(a))
     until("the new node level", lambda: level(a, b, c))
-    print("  ok  6. the engine was refused, and went on from the witness's journal with all 10 orders", flush=True)
+    print("  ok  6. the engine was refused; the witness led, traded nothing and handed on; all 10 orders", flush=True)
 
     # 7. Back to one node.
     a.stop()

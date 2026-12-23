@@ -474,7 +474,7 @@ inline void validateGatewayBind(const std::string& bind, bool allowPlaintext,
 // --peers makes it a node of a quorum instead (phase 2): it names the OTHER
 // voting nodes and where this one dials each. Every node listens, starts as a
 // replica, and may be promoted by a vote; --journal-only makes it a witness,
-// which votes and keeps the journal and never is.
+// which votes and keeps the journal; promoted, it only hands its records on.
 // The link carries the journal, so every order and participant, and
 // OrderEngine speaks no TLS: both ends stay on loopback behind the sidecars in
 // deploy/tls unless --replicate-allow-plaintext, as the order port does.

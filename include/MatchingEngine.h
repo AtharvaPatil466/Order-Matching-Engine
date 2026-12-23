@@ -519,7 +519,8 @@ public:
     // thread that submits to a SYNC engine calls this before it idles, as
     // TcpGateway's event loop does: an append commits an aged batch, but only
     // when one happens. Async workers do it themselves before they park.
-    void commitJournal();
+    // False: a cut-short write left some of it pending. Once halted, true.
+    bool commitJournal();
 
     // Async only. Called on a worker after each request it runs, once that
     // request's journal appends have returned. What the request produced is
@@ -844,6 +845,7 @@ private:
     static thread_local Step* tlsStep_;           // null off the workers
     std::atomic<uint64_t> durableIndex_{0};
     void noteRecordLocked(bool causesWhatFollows = true);   // journalMutex_ held
+    void noteDurableLocked();                               // the same
     ReplayListener* replayListener_{nullptr};
     std::function<bool(uint64_t)> checkpointGate_;          // under checkpointMutex_
     CommitPoint* commitPoint_{nullptr};

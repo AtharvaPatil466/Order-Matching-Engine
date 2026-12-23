@@ -1593,9 +1593,12 @@ journal is needed`:
 
 1. **Make sure the old process is stopped and stays so.** Two processes with one
    node id could vote twice.
-2. **Copy from the running primary**, in this order: the journal, `<journal>.term`
-   and, for an engine, the report store. The new node keeps the old node id,
-   certificate name and address.
+2. **Copy from the running primary while its `/readyz` is 200**, in this order:
+   the journal, `<journal>.term` and, for an engine, the report store; then
+   `sync`. The new node keeps the old node id, certificate name and address.
+   **If the old disk is whole** (the `lastRefusal` case), leave the node's own
+   `<journal>.term` in place: it says whom the node voted for, and the primary's
+   does not.
 3. Start it with the flags the old one had. `connected` turns true and
    `durableIndex` catches up.
 

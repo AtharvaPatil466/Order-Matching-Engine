@@ -51,7 +51,7 @@ def read(path):
                     if line.endswith("\n"):
                         raise Refused(f"{path}:{number}: not a trace line: {line[:120]!r}")
                     continue
-                if e.get("a") != "Restart":
+                if e.get("a") not in ("Restart", "Copy"):
                     raise Refused(f"{path}:{number}: a torn line with no restart after it")
             e["where"] = f"{os.path.basename(os.path.dirname(path)) or path}:{number}"
             out.append(e)
@@ -63,10 +63,18 @@ def complete(events):
 
     A line is written after its step, so the last step before a kill may be
     missing. The restart says how long the journal was: that is the step.
+    A Copy is the operator's line: the dead node's journal was replaced with the
+    primary's. To the spec that is a restart, and the primary sending it all.
     """
-    out, role, length, step_down, term = [], "Replica", 0, None, 1
+    out, role, length, step_down, term, copied = [], "Replica", 0, None, 1, None
     for e in events:
         a = e["a"]
+        if a == "Copy":
+            copied = e
+            continue
+        if a == "Restart" and copied:
+            out += [dict(copied, a="Restart", len=length, t=term), dict(copied, i=e["len"])]
+            role, length, copied = "Replica", e["len"], None
         if a == "Restart":
             extra = dict(ts=e["ts"], n=e["n"], where=e["where"] + " (before the kill)")
             if e["t"] > term:   # durable before it was told of; somebody must have asked for it
@@ -148,9 +156,9 @@ def order(nodes):
 
     for e in events:
         k, a = at[id(e)], e["a"]
-        if a in ("Receive", "Lost"):
+        if a in ("Receive", "Lost", "Copy"):
             p = primaries.get(e["t"])
-            if p is None or a == "Receive" and p["node"] != e["from"]:
+            if p is None or a != "Lost" and p["node"] != e["from"]:
                 raise Refused(f"{e['where']}: took records in term {e['t']}, whose primary "
                               f"{'is ' + p['node'] if p else 'nobody was'}")
             edge(p["first"], k)
@@ -309,8 +317,13 @@ def steps(e, s):
         sync()
         if "i" in e:
             out.append(("length", n, e["i"]))
-    elif a in ("Receive", "Lost"):
+    elif a in ("Receive", "Lost", "Copy"):
         p = primary_of(s, e["t"])
+        if a == "Copy":
+            out.append(("ship", p, n, 0, e["i"]))
+            s.ship(p, n, 0, e["i"])
+            sync()
+            return out + [("length", n, e["i"])]
         if a == "Lost":       # what it took, or cut, before the kill
             low = high = e["i"]
             if e["cut"]:
@@ -605,6 +618,11 @@ def story():
     say("a", "Campaign", 6, li=902, lt=5)
     say("c", "Vote", 6, **{"for": "a"}, rq=6, granted=True, li=902, lt=5)
     say("a", "Elect", 6, voters=["a", "c"], len=902)
+    say("a", "Write", 6, i=903, rt=6)
+    say("a", "Sync", 6, i=903)
+    say("b", "Hear", 6)
+    say("b", "Copy", 6, **{"from": "a"})      # three of its own are gone with its journal
+    say("b", "Restart", 6, len=903)
     return out
 
 
@@ -646,6 +664,9 @@ def self_test():
         "a vote in a term heard before a restart": insert(dict(a="Vote", n="c", rq=4), dict(a="Restart", n="c", t=4, len=901)),
         "a witness that writes an order": change(dict(a="Write", n="c"), i=903),
         "a witness that writes a second record": insert(dict(a="Commit", n="c"), dict(a="Write", n="c", t=5, i=903, rt=5)),
+        "a copy of a node that does not lead": change(dict(a="Copy"), **{"from": "c"}),
+        "a copy that holds more than the primary": change(dict(a="Restart", n="b", len=903), len=904),
+        "a copy nobody made": drop(a="Copy"),
         "a restart that lost synced records": change(dict(a="Restart", n="b", len=905), len=899),
     }
     failed = 0

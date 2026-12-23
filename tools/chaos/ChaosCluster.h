@@ -33,6 +33,7 @@ struct ClusterConfig {
 struct View {   // GET /replication
     bool up{false}, primary{false}, replica{false}, connected{false};
     bool leadingWitness{false};   // elected, and nobody trades
+    bool needsCopy{false};        // the primary has checkpointed past what it holds
     long long term{-1}, last{-1}, committed{-1};
 };
 
@@ -135,6 +136,7 @@ public:
         v.primary = body.find("\"role\":\"primary\"") != std::string::npos;
         v.replica = body.find("\"role\":\"replica\"") != std::string::npos;
         v.leadingWitness = body.find("\"role\":\"leading-witness\"") != std::string::npos;
+        v.needsCopy = v.replica && body.find("a copy of the primary's journal is needed") != std::string::npos;
         v.connected = body.find("\"connected\":true") != std::string::npos;
         v.term = soak::jsonNum(body, "term");
         v.last = soak::jsonNum(body, "durableIndex");
@@ -254,6 +256,32 @@ public:
             spawn(i);
         }
     }
+    // The Runbook's "Replacing a node by hand": the primary has checkpointed past
+    // what a node holds, and no node sends a checkpoint yet (phase 4), so it can
+    // never catch up alone. Its disk is whole, so it keeps its own term and vote.
+    // Counted, and the checker holds the node to all that it holds the others to.
+    bool replaceWhoNeedsACopy() {
+        const int p = primary();
+        if (p < 0) return true;
+        for (int i = 0; i < size_; ++i) {
+            const View v = view(i);
+            if (!v.needsCopy || v.term != view(p).term) continue;
+            Node &from = node(p), &to = node(i);
+            event(to.name + " is behind a checkpoint and is replaced with a copy of " + from.name);
+            kill(i);
+            std::vector<std::string> files{"journal.wal"};   // first, as the Runbook says
+            if (to.hasBook) files.push_back("reports.store");
+            for (const std::string& f : files)
+                std::filesystem::copy_file(from.file(f), to.file(f),
+                                           std::filesystem::copy_options::overwrite_existing);
+            std::ofstream(to.file("trace.jsonl"), std::ios::app)
+                << "{\"ts\":" << uint64_t(monoSec() * 1e9) << ",\"a\":\"Copy\",\"n\":\"" << to.name
+                << "\",\"t\":" << v.term << ",\"from\":\"" << from.name << "\"}\n";
+            ++copies;
+            if (!spawn(i)) return false;
+        }
+        return true;
+    }
     // What `i` holds before the others make it cut anything.
     void keepJournal(int i) { node(i).leftBehind = log(i); }
 
@@ -275,6 +303,7 @@ public:
                 noPrimarySince = monoSec();
             }
             if (level(seen)) return true;
+            if (!replaceWhoNeedsACopy()) return false;
         }
         return fail("not_settled", seen);
     }
@@ -338,6 +367,7 @@ public:
     std::atomic<uint64_t> promotions{0}, stepDowns{0}, witnessAhead{0}, handovers{0};
     std::atomic<uint64_t> failovers{0};     // promotions asked for during a fault
     std::atomic<double> slowestPromotion{0};   // seconds; the vote and a quorum for the term's first record
+    std::atomic<uint64_t> copies{0};        // nodes replaced: a checkpoint had passed them
     std::atomic<uint64_t> lostAnswers{0};   // of POST /promote
     std::atomic<uint64_t> noQuorumYet{0};   // answers "won the vote, but no quorum has its first record"
 

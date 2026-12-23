@@ -441,6 +441,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 5. The fault proxy never reorders within a connection, because TCP does not. `QuorumModelTest` covers reordered messages.
 6. The faults act on processes on one host, through loopback, not on containers: a stall, a signal and a cut are then exact in time, and the run needs no privileges. Clock jumps are not injected; the protocol reads no wall clock.
 7. A commit index may be behind what could be committed. The model's `Commit` allows it, as every implementation does.
+8. When a checkpoint has passed a node that was down, the chaos harness replaces it with a copy of the primary, as the Runbook has an operator do until phase 4, and says how often. Such a node keeps its own term file, because a copy of the primary's would forget whom it voted for.
 
 ---
 

@@ -350,8 +350,11 @@ void AdminServer::handleConnection(int clientSocket) {
 
     if (isPromote) {
         std::string confirmation;
+        const std::string length = headerValue("Content-Length");
+        // A quorum needs no confirmation, so a request to one may come without a body.
+        const bool bare = replication_.quorum && (length.empty() || length == "0");
         const std::string resp =
-            readBody(clientSocket, request, headerValue("Content-Length"), confirmation)
+            bare || readBody(clientSocket, request, length, confirmation)
                 ? handlePromote(confirmation, peerAddress(clientSocket))
                 : httpResponse("400 Bad Request", "{\"error\":\"a body with its Content-Length is needed\"}");
         ::send(clientSocket, resp.c_str(), resp.size(), MSG_NOSIGNAL);

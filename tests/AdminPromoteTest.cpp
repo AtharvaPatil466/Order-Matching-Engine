@@ -239,6 +239,47 @@ int main() {
             "promoted without an audit line");
     unaudited.stop();
 
+    // In a quorum the vote fences the old primary: no phrase, and it may be alive.
+    FakeNode voter;
+    ReplicationStatus follows = deadPrimary();
+    follows.connected = true;
+    voter.set(follows);
+    ReplicationControl q = voter.control();
+    q.quorum = true;
+    q.lastIndex = [] { return uint64_t{117}; };
+    q.committedIndex = [] { return uint64_t{115}; };
+    AdminServer member(engine, 0);
+    member.setAdminToken(kToken);
+    member.setReplication(q);
+    require(member.start(), "admin start");
+    const std::string membership = get(member.port(), "/replication");
+    require(has(membership, "\"role\":\"replica\"") && has(membership, "\"lastIndex\":117") &&
+                has(membership, "\"committedIndex\":115"), "/replication in a quorum: " + membership);
+    require(has(post(member.port(), "", "wrong-token-here"), "HTTP/1.1 401") && voter.promotions == 0,
+            "a quorum node was promoted without the token");
+    voter.failWith = "no quorum granted term 2";
+    require(has(post(member.port(), ""), "no quorum granted term 2") && voter.promotions == 1,
+            "a lost vote is not told");
+    voter.failWith.clear();
+    require(has(ask(member.port(), "POST /promote HTTP/1.1\r\n" + bearer(kToken) + "\r\n"),
+                "\"promoted\":true") && voter.promotions == 2, "a vote won, asked for without a body");
+    require(has(post(member.port(), ""), "HTTP/1.1 409") && voter.promotions == 2, "the primary, again");
+    member.stop();
+
+    FakeNode third;
+    third.set(deadPrimary());
+    q = third.control();
+    q.quorum = q.witness = true;
+    q.lastIndex = q.committedIndex = [] { return uint64_t{0}; };
+    AdminServer witness(engine, 0);
+    witness.setAdminToken(kToken);
+    witness.setReplication(q);
+    require(witness.start(), "admin start");
+    require(has(get(witness.port(), "/replication"), "\"role\":\"witness\""), "/replication on a witness");
+    require(has(post(witness.port(), ""), "never promoted") && third.promotions == 0,
+            "a witness took a promotion");
+    witness.stop();
+
     // A node that replicates nothing.
     AdminServer single(engine, 0);
     single.setAdminToken(kToken);

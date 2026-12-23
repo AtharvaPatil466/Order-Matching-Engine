@@ -67,7 +67,10 @@ std::string AdminServer::generateReplicationResponse() const {
     const ReplicationStatus s = replication_.status();
     const ReplicationIdentity self = replication_.identity();
     std::ostringstream o;
-    o << "{\"role\":\"" << roleName(s.role) << "\",\"clusterId\":" << quoted(self.clusterId)
+    const bool primary = s.role == ReplicationStatus::Role::Primary;
+    o << "{\"role\":\"" << (!replication_.quorum || primary ? roleName(s.role)
+                             : replication_.witness        ? "witness"
+                                                           : "replica") << "\",\"clusterId\":" << quoted(self.clusterId)
       << ",\"nodeId\":" << quoted(self.nodeId) << ",\"configHash\":\"" << hex64(self.configHash)
       << "\",\"term\":" << s.term << ",\"connected\":" << (s.connected ? "true" : "false")
       << ",\"peer\":" << quoted(s.peer) << ",\"shippedIndex\":" << s.shippedIndex
@@ -76,7 +79,11 @@ std::string AdminServer::generateReplicationResponse() const {
     if (s.secondsSinceAck < 0) o << "null";
     else o << s.secondsSinceAck;
     o << ",\"higherTermSeen\":" << (s.higherTermSeen ? "true" : "false")
-      << ",\"lastRefusal\":" << quoted(s.lastRefusal) << "}";
+      << ",\"lastRefusal\":" << quoted(s.lastRefusal);
+    if (replication_.quorum)
+        o << ",\"lastIndex\":" << replication_.lastIndex()
+          << ",\"committedIndex\":" << replication_.committedIndex();
+    o << "}";
     return o.str();
 }
 
@@ -112,15 +119,17 @@ std::string AdminServer::handlePromote(const std::string& body, const std::strin
         return refuse(status, why);
     };
     const size_t end = body.find_last_not_of(" \t\r\n");
-    if (body.substr(0, end == std::string::npos ? 0 : end + 1) != kPromoteConfirmation)
+    if (!replication_.quorum && body.substr(0, end == std::string::npos ? 0 : end + 1) != kPromoteConfirmation)
         return audited("400 Bad Request",
                        std::string("kill or power off the old primary first, then send the body: ") +
                            kPromoteConfirmation);
     const ReplicationStatus s = replication_.status();
+    if (replication_.witness)
+        return audited("409 Conflict", "this node is a witness: it holds no book and is never promoted");
     if (s.role != ReplicationStatus::Role::Standby || !replication_.promote)
         return audited("409 Conflict", "this node is not a standby");
     // The confirmation is about a process this node is still hearing from.
-    if (s.connected)
+    if (!replication_.quorum && s.connected)
         return audited("409 Conflict", "the old primary is alive: " +
                                            (s.peer.empty() ? "it" : s.peer) +
                                            " is still connected to this standby. Kill it or power it "

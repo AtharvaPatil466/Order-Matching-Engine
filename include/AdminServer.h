@@ -23,6 +23,11 @@ struct ReplicationControl {
     // One JSON line for each promotion asked for with the token and for its
     // outcome, synced before it is acted on.
     std::string auditPath;
+    // A node of a quorum (--peers): the vote decides a promotion, not the
+    // operator's word. The last record on this disk, and the last one a quorum
+    // is known to have.
+    bool quorum{false}, witness{false};
+    std::function<uint64_t()> lastIndex{}, committedIndex{};
 };
 
 class AdminServer {
@@ -78,6 +83,8 @@ public:
     // exactly kPromoteConfirmation, because two nodes cannot tell a dead primary
     // from an unreachable one and phase 1 has no quorum to fence it; a node
     // that is a standby; and one whose primary is not still connected to it.
+    // In a quorum the last two are not asked for: the vote moves a majority to
+    // the new term first, and the old primary can acknowledge nothing after it.
     static constexpr const char* kPromoteConfirmation = "old primary is dead";
     void setReplication(ReplicationControl control);
 

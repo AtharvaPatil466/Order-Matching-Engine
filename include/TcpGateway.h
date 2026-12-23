@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <functional>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <chrono>
@@ -194,6 +195,23 @@ struct GatewayResponse {
     OrderUpdate orderUpdate;
     char errorMessage[128];
 };
+
+// Zero the bytes of a response, `raw`, that belong to no field. A struct copied
+// from a stack slot brings that slot's old bytes with it (OrderBook's fill
+// buffer is raw storage), and a client may be sent none of this process's
+// memory; it also makes the same report the same bytes on every node.
+inline void clearReportPadding(void* raw) {
+    constexpr size_t kTrade = offsetof(GatewayResponse, trade);
+    constexpr size_t kUpdate = offsetof(GatewayResponse, orderUpdate);
+    constexpr struct { size_t from, to; } kGaps[] = {
+        {offsetof(GatewayResponse, padding), offsetof(GatewayResponse, orderId)},
+        {offsetof(GatewayResponse, rejectReason) + sizeof(RejectReason), offsetof(GatewayResponse, sequenceId)},
+        {kTrade + offsetof(Trade, auctionCross) + sizeof(bool), kUpdate},
+        {kUpdate + offsetof(OrderUpdate, status) + sizeof(OrderStatus), kUpdate + offsetof(OrderUpdate, filledQty)},
+        {kUpdate + offsetof(OrderUpdate, rejectReason) + sizeof(RejectReason), kUpdate + offsetof(OrderUpdate, timestamp)},
+    };
+    for (const auto& gap : kGaps) std::memset(static_cast<char*>(raw) + gap.from, 0, gap.to - gap.from);
+}
 
 #pragma pack(push, 1)
 struct GatewayResponseHeader {

@@ -126,6 +126,7 @@ public:
         std::memcpy(rec + 4, &who, sizeof who);
         std::memcpy(rec + 12, &seq, sizeof seq);
         std::memcpy(rec + kPrefixBytes, &r, kResponseBytes);
+        clearReportPadding(rec + kPrefixBytes);
         const uint32_t crc = computeCRC32(rec + 4, kRecordBytes - 4);
         std::memcpy(rec, &crc, sizeof crc);
         return seq;

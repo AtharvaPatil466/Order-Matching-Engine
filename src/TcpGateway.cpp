@@ -1853,6 +1853,9 @@ bool TcpGateway::writeResponse(int fd, ClientState& state, const GatewayResponse
     std::vector<char> buf(sizeof(uint32_t) + payloadLen);
     std::memcpy(buf.data(), &len, sizeof(uint32_t));
     std::memcpy(buf.data() + sizeof(uint32_t), payload, payloadLen);
+    // The response comes after the header, which V1 has not.
+    clearReportPadding(buf.data() + sizeof(uint32_t) +
+                       (version == GATEWAY_PROTOCOL_V2 ? sizeof(GatewayResponseHeader) : 0));
 
     // Refuse to queue past the per-client ceiling. Dropping the connection is
     // the only bound available: the client is not idle (it keeps sending, so

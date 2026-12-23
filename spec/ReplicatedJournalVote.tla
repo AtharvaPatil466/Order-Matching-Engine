@@ -16,6 +16,10 @@
 \*   * Hear(n, t): a node learns of a newer term without voting in it (from a
 \*     refusal, a handshake, a request it does not grant). A primary steps down.
 \*   * Win(c): c counts a quorum of grants of its present term.
+\*   * A node in Witnesses keeps the journal and no books. It votes, and may be
+\*     elected under the same rule, to hand its records to an engine: it writes
+\*     the one record that starts its term, never a client's, ships and commits
+\*     like any primary, and gives way to any later term.
 \* Everything else is ReplicatedJournal's, without Elect. A node that steps down
 \* restarts in the same step, as there; the engine's stops acting at once and
 \* restarts later, which is only a node that does nothing for a while.
@@ -29,13 +33,22 @@
 \*   "vote_any_log"    a voter does not compare journals -> AckedSurvives
 \*   "late_votes"      a candidate counts grants of its earlier terms too
 \*                     -> AckedSurvives
-\* and ReplicatedJournalVoteWitness.cfg, whose invariant must fail: something
-\* is acked by a primary that a vote made.
+\*   "witness_trades"  a witness that leads writes records like an engine
+\*                     -> WitnessNeverTrades
+\* and two cfgs whose invariant must fail: ReplicatedJournalVoteWitness.cfg
+\* (something is acked by a primary that a vote made) and
+\* ReplicatedJournalVoteHandoverReached.cfg (a record acked by one engine is
+\* passed on in a witness's term, and another engine leads with it).
 
 EXTENDS ReplicatedJournal
 
-CONSTANT VBUG
-ASSUME VBUG \in {"none", "vote_twice", "vote_forgotten", "vote_any_log", "late_votes"}
+CONSTANTS VBUG,
+          Witnesses   \* nodes that keep the journal only
+ASSUME VBUG \in {"none", "vote_twice", "vote_forgotten", "vote_any_log", "late_votes", "witness_trades"}
+ASSUME Witnesses \subseteq Nodes /\ First \notin Witnesses
+
+\* Perms where there is a witness: it is not interchangeable with an engine.
+VPerms == Permutations(Nodes \ Witnesses)
 
 VARIABLES
     voted,      \* durable but for "nobody": whom each node voted for in its term
@@ -128,8 +141,13 @@ VRestart(n) ==
                  ELSE [voted EXCEPT ![n] = IF @ = "nobody" THEN "unknown" ELSE @]
     /\ UNCHANGED <<requests, grants>>
 
+\* The first record of a term is its TermStart; a witness writes no other.
+VWrite(n) ==
+    /\ n \in Witnesses /\ VBUG # "witness_trades" => LastTerm(log[n]) # term[n]
+    /\ Write(n)
+
 VNext ==
-    \/ \E n \in Nodes : (Write(n) \/ Sync(n) \/ Commit(n) \/ Apply(n)) /\ UNCHANGED voteVars
+    \/ \E n \in Nodes : (VWrite(n) \/ Sync(n) \/ Commit(n) \/ Apply(n)) /\ UNCHANGED voteVars
     \/ \E n \in Nodes : Campaign(n) \/ Win(n) \/ VRestart(n)
     \/ \E n \in Nodes, q \in requests : Grant(n, q) \/ Hear(n, q.t)
     \/ \E p, r \in Nodes : \E k \in 1..MaxLen : VShip(p, r, k)
@@ -143,4 +161,19 @@ CommittedAgrees ==
         LET i == Min(commit[m], commit[n])
         IN /\ commit[n] <= Len(log[n])
            /\ SubSeq(log[m], 1, i) = SubSeq(log[n], 1, i)
+
+\* No journal holds more than the start of a witness's term by that witness.
+WitnessNeverTrades ==
+    \A n \in Nodes, w \in Witnesses, t \in 1..MaxTerm :
+        Cardinality({i \in 1..Len(log[n]) : log[n][i] = [t |-> t, w |-> w]}) <= 1
+
+\* Must FAIL: the handover is reached. An engine leads with a record that
+\* another engine released and one that a witness did, and wrote neither.
+NoHandover ==
+    ~ \E n \in Nodes \ Witnesses, a, b \in acked :
+        /\ role[n] = "Primary"
+        /\ a.i < b.i /\ b.i <= Len(log[n])
+        /\ a.e.w \notin Witnesses \cup {n} /\ b.e.w \in Witnesses
+\* Enough of the behaviours to reach it: no late writes, no cuts, two promotions.
+OnTheWay == late = {} /\ ~cut /\ Cardinality(requests) <= 2
 =============================================================================

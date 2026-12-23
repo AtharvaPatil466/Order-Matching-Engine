@@ -6,9 +6,14 @@
 // The books are not applied: that work is the standby's, on its own host.
 // With OB_BENCH_STANDBY_NO_DISK set it takes the records and writes nothing,
 // which leaves the shipper's own cost and takes away the shared disk's.
+//
+// Given a commit point it is the replica of a quorum: what it has synced is
+// committed there and then, so the acknowledgement's way back over loopback is
+// not in the figures. ponytail: use QuorumNode once it is there.
 
 #include "Journal.h"
 #include "ReplicationLink.h"
+#include "ReplicationQuorum.h"
 
 #include <chrono>
 #include <cstdio>
@@ -20,8 +25,9 @@
 
 class BenchStandby {
 public:
-    BenchStandby(OrderMatcher::Journal& primary, std::function<void()> syncJournal)
-        : path_(primary.path() + ".standby"), primary_(primary), sink_(path_),
+    BenchStandby(OrderMatcher::Journal& primary, std::function<void()> syncJournal,
+                 OrderMatcher::CommitPoint* commit = nullptr)
+        : path_(primary.path() + ".standby"), primary_(primary), sink_(path_, commit),
           shipper_(primary, {"bench", "primary", 0, OrderMatcher::JOURNAL_FORMAT_CURRENT},
                    options(std::move(syncJournal))) {
         std::string err;
@@ -50,14 +56,17 @@ public:
 
 private:
     struct Sink : OrderMatcher::ReplicationSink {
-        explicit Sink(const std::string& path) : journal((std::remove(path.c_str()), path)) {}
+        Sink(const std::string& path, OrderMatcher::CommitPoint* c)
+            : commitPoint(c), journal((std::remove(path.c_str()), path)) {}
         OrderMatcher::LogPosition last() override { return noDisk ? taken : journal.lastPosition(); }
         uint64_t term() override { return journal.term(); }
         bool append(std::span<const OrderMatcher::JournalEntry> e, std::string& err) override {
-            if (!noDisk) return journal.appendReplicated(e, err);
+            if (!noDisk && !journal.appendReplicated(e, err)) return false;
             taken = {e.back().logIndex, e.back().term};
+            if (commitPoint) commitPoint->advanceTo(taken.index);
             return true;
         }
+        OrderMatcher::CommitPoint* const commitPoint;
         const bool noDisk = std::getenv("OB_BENCH_STANDBY_NO_DISK") != nullptr;
         OrderMatcher::LogPosition taken{};
         OrderMatcher::Journal journal;

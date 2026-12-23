@@ -393,5 +393,5 @@ Each phase is one lane. Every phase keeps existing clients working unchanged and
 8. One floating address rather than a client-side list, so existing clients need no change (§7). Built so in phase 3; not yet confirmed by the author.
 9. Phase 1 ships with a stated loss window (asynchronous) and a mandatory kill of the old primary; skip it and go to phase 2 if no loss window is acceptable even temporarily (§11).
 10. Cross-site disaster recovery is not in this design's quorum (§9).
-11. A new cluster's first promotion waits for all three nodes, so that an empty disk is told from a lost one without a flag that somebody could set wrongly (§11, phase 4). The alternative is a flag for the first start. Built so in phase 4; not yet confirmed by the author.
-12. A replica that a checkpoint has passed takes the primary's files by itself and restarts, rather than waiting for an operator (§5.5). Built so in phase 4; not yet confirmed by the author.
+11. A new cluster's first promotion waits for all three nodes, so that an empty disk is told from a lost one without a flag that somebody could set wrongly (§11, phase 4). The alternative is a flag for the first start. **Confirmed by the author, 2026-12-24.**
+12. A replica that a checkpoint has passed takes the primary's files by itself and restarts, rather than waiting for an operator (§5.5). The files are sent whole each time, also after a broken connection, rather than from where it broke. **Confirmed by the author, 2026-12-24.**

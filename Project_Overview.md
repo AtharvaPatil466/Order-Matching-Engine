@@ -453,8 +453,8 @@ Each lane of this round chose a rule where the review did not settle one. They a
 5. The floating address follows `/readyz` and keepalived elects nothing. A cut-off primary keeps it until an order has waited a second for the quorum.
 
 **Phase 4** (catching up and replacing a node; `docs/HighAvailability.md` §5.5, §11)
-1. A replica that a checkpoint has passed takes the primary's journal and report store by itself, whole, and ends with exit code 75 to start on them. Exchanging the books of a running engine is the alternative.
-2. A node that finds neither journal nor term file takes its disk for a lost one, and neither votes nor counts until both others have answered and it has what the primary has. So a new cluster's first promotion waits for all three nodes. A flag for the first start would avoid that, and lose acknowledged orders if it were set on a replaced node.
+1. A replica that a checkpoint has passed takes the primary's journal and report store by itself, whole, and ends with exit code 75 to start on them. A copy that breaks starts again from the beginning. Exchanging the books of a running engine is the alternative. **Confirmed by the author, 2026-12-24.**
+2. A node that finds neither journal nor term file takes its disk for a lost one, and neither votes nor counts until both others have answered and it has what the primary has. So a new cluster's first promotion waits for all three nodes. A flag for the first start would avoid that, and lose acknowledged orders if it were set on a replaced node. **Confirmed by the author, 2026-12-24.**
 3. A replaced node keeps its node id. The set of nodes is still fixed by `--peers` and changes only with a restart of all.
 
 ---

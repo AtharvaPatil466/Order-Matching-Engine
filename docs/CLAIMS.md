@@ -219,6 +219,8 @@ the assertion a row depends on, so editing it out of the test fails the check.
 | `standby-promotes-durably` | `aCrashAtAnyStepIsSafe`, `theTermIsDurableBeforeItIsUsed` |
 | `deposed-silent` | `depose` |
 | `failover-clients` | `sameBook`, `oneTo`, `added` |
+| `rejoin-by-copy` | `aReplicaBehindACheckpointGetsTheFiles`, `sameLogs`, `aDiskThatIsFull` |
+| `empty-disk` | `anEmptyDiskElectsNobody`, `votesOnlyWithWhatThePrimaryHad`, `diskWasEmpty` |
 | `quorum-ack` | `waitsForOneReplica` |
 | `replica-committed-only` | `truncateTo`, `beginTerm` |
 | `uncommitted-bounded` | `setMaxHeld`, `no_quorum` |

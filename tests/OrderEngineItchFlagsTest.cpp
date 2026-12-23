@@ -131,6 +131,35 @@ TEST(ItchFeedFlags, ASessionMustFitMoldUdp64sTenPrintableCharacters) {
     }
 }
 
+// Rule 13.12: two primaries must never number messages in one session.
+TEST(ItchFeedFlags, AReplicatedNodesFeedHasASessionAndFilesForEachTerm) {
+    ItchFeedFlags f = withDest();
+    f.replicated = true;
+    f.seqFile = "/tmp/feed.seq";
+    f.store = "/tmp/feed.store";
+    ConfigValidationResult vr;
+    ItchFeedSettings s = check(f, /*journalWaived=*/false, vr);
+    ASSERT_TRUE(vr.ok) << vr.errors.front();
+    ItchFeedSettings later = s;
+    std::string error;
+    ASSERT_TRUE(itchFeedOfTerm(s, 7, error)) << error;
+    EXPECT_EQ(s.session, "OB000007");
+    EXPECT_EQ(s.seqFile, "/tmp/feed.seq.OB000007");
+    EXPECT_EQ(s.storeFile, "/tmp/feed.store.OB000007");
+    ASSERT_TRUE(itchFeedOfTerm(later, 10, error)) << error;
+    EXPECT_GT(later.session, s.session) << "a later term must sort after an earlier one";
+
+    f.session = "ABCD";   // with six digits, the ten the wire has
+    s = check(f, false, vr);
+    ASSERT_TRUE(vr.ok) << vr.errors.front();
+    ASSERT_TRUE(itchFeedOfTerm(s, 999999, error)) << error;
+    EXPECT_EQ(s.session, "ABCD999999");
+    s.session = "ABCD";
+    EXPECT_FALSE(itchFeedOfTerm(s, 1000000, error)) << "a seventh digit would be cut on the wire";
+    f.session = "ABCDE";
+    EXPECT_TRUE(mentions(onlyError(f, false), "--itch-session"));
+}
+
 TEST(ItchFeedFlags, ASequenceFileIsRequiredWithAJournal) {
     EXPECT_TRUE(mentions(onlyError(withDest(), /*journalWaived=*/false), "--itch-seq-file"));
 

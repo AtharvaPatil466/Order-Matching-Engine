@@ -2133,6 +2133,21 @@ gtest_discover_tests(OrderEngineItchFlagsTest
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
     PROPERTIES LABELS "project\;security" TIMEOUT 60)
 
+# What clients and subscribers go through when the primary is replaced: two
+# engines and a witness, real processes (docs/HighAvailability.md 11, phase 3).
+# Fixed ports 30480-30499, so one case at a time.
+add_executable(FailoverClientsTest FailoverClientsTest.cpp)
+target_link_libraries(FailoverClientsTest PRIVATE OrderMatcher gtest_main)
+target_include_directories(FailoverClientsTest PRIVATE ${CMAKE_SOURCE_DIR}/tools ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(FailoverClientsTest PRIVATE
+    ORDER_ENGINE_BIN="$<TARGET_FILE:OrderEngine>")
+add_dependencies(FailoverClientsTest OrderEngine)
+enable_assertions(FailoverClientsTest)
+gtest_discover_tests(FailoverClientsTest
+    DISCOVERY_TIMEOUT 60
+    XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
+    PROPERTIES LABELS "project\;recovery" TIMEOUT 180 RESOURCE_LOCK failover_client_ports)
+
 # The ITCH feed of the shipped binary, end to end (OrderEngineItchFeedTest.cpp):
 # the client's rebuilt book equals /book, a restart continues the sequence and
 # rebuilds the book from the start-of-day snapshot, lost datagrams are recovered

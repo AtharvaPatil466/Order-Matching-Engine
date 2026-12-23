@@ -9,7 +9,7 @@ and the ITCH feed. Two nodes on loopback, every port picked by the kernel.
 
 Usage: engine_standby.py <path-to-OrderEngine>
 """
-import json, os, signal, socket, subprocess, sys, tempfile, time
+import glob, json, os, signal, socket, subprocess, sys, tempfile, time
 import urllib.error, urllib.request
 
 ENGINE = sys.argv[1]
@@ -130,7 +130,7 @@ def main(home):
         time.sleep(0.05)
     check('90' in b.http("/book?symbolId=0")[1], "a standby expired an order by its own clock")
     check(bytes_of(b.journal) == before, "a standby wrote to its journal")
-    check(not os.path.exists(b.seq), "a standby opened its ITCH feed")
+    check(not glob.glob(b.seq + "*"), "a standby opened its ITCH feed")
     for line in ("Starting async mode", "Scheduler on", "[ITCH]", "[MarketData]", "listening on"):
         check(line not in b.log(), "a standby's log says: " + line)
 
@@ -166,6 +166,8 @@ def main(home):
     b.start("--replicate-listen", "127.0.0.1:0")
     until("it restarts as the primary of term 2", lambda: b.replication().get("term") == 2, b)
     check('80' in b.http("/book?symbolId=0")[1], "with its orders")
+    check("session OB000002" in b.log() and glob.glob(b.seq + "*") == [b.seq + ".OB000002"],
+          "its feed goes on in term 2's session: %s\n%s" % (glob.glob(b.seq + "*"), b.log()[-2000:]))
     print("PASS: a standby opens and writes nothing of its own, and all of it once at promotion")
 
 

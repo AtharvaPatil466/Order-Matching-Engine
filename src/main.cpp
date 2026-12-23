@@ -151,8 +151,9 @@ int main(int argc, char* argv[]) {
          "session timetable, HH:MM UTC; the close cancels DAY orders [OB_SESSION_SCHEDULE]"},
         {"--itch-dest", "IPV4:PORT",
          "publish ITCH 5.0 over MoldUDP64 to this address; off unless set [OB_ITCH_DEST]"},
-        {"--itch-session", "S", "MoldUDP64 session, at most 10 characters (default OBENGINE) "
-                                "[OB_ITCH_SESSION]"},
+        {"--itch-session", "S", "MoldUDP64 session, at most 10 characters (default OBENGINE); on "
+                                "a node that replicates at most 4 (default OB), and the term "
+                                "follows [OB_ITCH_SESSION]"},
         {"--itch-seq-file", "PATH",
          "where the feed keeps its sequence; required unless --no-journal [OB_ITCH_SEQ_FILE]"},
         {"--itch-retransmit-port", "P",
@@ -382,7 +383,10 @@ int main(int argc, char* argv[]) {
              .requestBind = setting("--itch-request-bind", "itch_request_bind", ""),
              .snapshotPort = setting("--itch-snapshot-port", "itch_snapshot_port", ""),
              .snapshotBind = setting("--itch-snapshot-bind", "itch_snapshot_bind", ""),
-             .heartbeatMs = setting("--itch-heartbeat-ms", "itch_heartbeat_ms", "")},
+             .heartbeatMs = setting("--itch-heartbeat-ms", "itch_heartbeat_ms", ""),
+             .replicated = !setting("--replicate-listen", "replicate_listen", "").empty() ||
+                           !setting("--standby-of", "standby_of", "").empty() ||
+                           !setting("--peers", "peers", "").empty()},
             journalWaived, vr);
         if (!vr.ok) {
             std::cerr << "[ITCH] FATAL: refusing to start:\n";
@@ -485,6 +489,7 @@ int main(int argc, char* argv[]) {
     MarketDataPublisher mdPub("orderbook_md");
     std::vector<std::unique_ptr<MarketDataPublisher::MdListener>> mdListeners;
     std::unique_ptr<ItchVenueFeed> itchFeed;
+    ItchFeedSettings feed;   // `itch`, in this term's session on a node that replicates
     std::vector<MultiplexListener> bookFeeds(numSymbols);
     CommitPoint commit;   // with --peers: outlives all that waits on it (QuorumGate.h)
     MatchingEngine engine;
@@ -699,26 +704,33 @@ int main(int argc, char* argv[]) {
         // call is on the gateway's event thread (pumpReports, TcpGateway.cpp);
         // main hands the publisher over before that thread starts.
         if (itch.enabled) {
+            feed = itch;
+            if (replicationSettings.enabled() &&
+                !itchFeedOfTerm(feed, engine.getJournal()->term(), err)) {
+                part = "ITCH";
+                mdPub.stop();
+                return false;
+            }
             // Named, so a field added to the config can never take another's value.
             itchFeed = std::make_unique<ItchVenueFeed>(ItchVenueFeedConfig{
-                .session = itch.session,
-                .destIp = itch.destIp,
-                .destPort = itch.destPort,
-                .ttl = itch.ttl,
-                .seqFile = itch.seqFile,
+                .session = feed.session,
+                .destIp = feed.destIp,
+                .destPort = feed.destPort,
+                .ttl = feed.ttl,
+                .seqFile = feed.seqFile,
                 .seqReserveBlock = 65536,
                 .retransmitCapacity = size_t{1} << 16,
-                .retransmit = itch.retransmitPort != 0,
-                .retransmitBind = itch.retransmitBind,
-                .retransmitPort = itch.retransmitPort,
-                .retransmitStoreFile = itch.storeFile,
-                .snapshot = itch.snapshotPort != 0,
-                .snapshotBind = itch.snapshotBind,
-                .snapshotPort = itch.snapshotPort,
-                .moldRequest = itch.requestPort != 0,
-                .moldRequestBind = itch.requestBind,
-                .moldRequestPort = itch.requestPort,
-                .heartbeatIntervalNs = uint64_t{itch.heartbeatMs} * 1'000'000});
+                .retransmit = feed.retransmitPort != 0,
+                .retransmitBind = feed.retransmitBind,
+                .retransmitPort = feed.retransmitPort,
+                .retransmitStoreFile = feed.storeFile,
+                .snapshot = feed.snapshotPort != 0,
+                .snapshotBind = feed.snapshotBind,
+                .snapshotPort = feed.snapshotPort,
+                .moldRequest = feed.requestPort != 0,
+                .moldRequestBind = feed.requestBind,
+                .moldRequestPort = feed.requestPort,
+                .heartbeatIntervalNs = uint64_t{feed.heartbeatMs} * 1'000'000});
             std::vector<BookSnapshotEvent> startOfDay;
             try {
                 for (size_t s = 0; s < numSymbols; ++s) {
@@ -735,23 +747,23 @@ int main(int argc, char* argv[]) {
                 mdPub.stop();   // both again at the next call
                 return false;
             }
-            std::cout << "[ITCH] Publishing ITCH 5.0 over MoldUDP64 to " << itch.destIp << ":"
-                      << itch.destPort << ", session " << itch.session << ", start of day sent ("
+            std::cout << "[ITCH] Publishing ITCH 5.0 over MoldUDP64 to " << feed.destIp << ":"
+                      << feed.destPort << ", session " << feed.session << ", start of day sent ("
                       << itchFeed->messagesSent() << " messages, next sequence "
                       << itchFeed->nextSequence() << ")";
             if (itchFeed->retransmitPort() != 0)
-                std::cout << "; retransmission on " << itch.retransmitBind << ":"
+                std::cout << "; retransmission on " << feed.retransmitBind << ":"
                           << itchFeed->retransmitPort();
             if (const MoldRequestServer* r = itchFeed->moldRequestServer())
-                std::cout << "; UDP re-request on " << itch.requestBind << ":" << r->boundPort();
+                std::cout << "; UDP re-request on " << feed.requestBind << ":" << r->boundPort();
             if (itchFeed->snapshotPort() != 0)
-                std::cout << "; snapshots on " << itch.snapshotBind << ":" << itchFeed->snapshotPort();
+                std::cout << "; snapshots on " << feed.snapshotBind << ":" << itchFeed->snapshotPort();
             std::cout << "; "
-                      << (itch.storeFile.empty() ? "re-requests served from memory only"
-                                                 : "re-requests served from the store " + itch.storeFile)
+                      << (feed.storeFile.empty() ? "re-requests served from memory only"
+                                                 : "re-requests served from the store " + feed.storeFile)
                       << "; "
-                      << (itch.heartbeatMs == 0 ? std::string("no heartbeats")
-                                                : "heartbeat every " + std::to_string(itch.heartbeatMs) +
+                      << (feed.heartbeatMs == 0 ? std::string("no heartbeats")
+                                                : "heartbeat every " + std::to_string(feed.heartbeatMs) +
                                                       " ms idle")
                       << "\n";
             itchFeed->releasePublishThread();
@@ -951,6 +963,7 @@ int main(int argc, char* argv[]) {
     const auto openOrderPort = [&](std::string& err) {
         gateway.setBindAddress(gatewayBind);
         gateway.setParticipantAuth(participantAuth.enabled() ? &participantAuth : nullptr);
+        if (replicationSettings.enabled()) gateway.setTerm(engine.getJournal()->term());
         if (!gateway.start(gatewayPort)) {
             err = "Failed to start gateway on " + gatewayBind + ":" + std::to_string(gatewayPort);
             return false;
@@ -1063,7 +1076,7 @@ int main(int argc, char* argv[]) {
         // nothing more until a restart. Say so where an operator looks.
         if (isServing && itchFeed && !itchHaltReported && itchFeed->halted()) {
             itchHaltReported = true;
-            std::cerr << "[ITCH] HALTED: the sequence file " << itch.seqFile
+            std::cerr << "[ITCH] HALTED: the sequence file " << feed.seqFile
                       << " could not be written. The ITCH feed sends nothing until\n"
                          "        OrderEngine restarts; orders still trade. Fix the file's\n"
                          "        directory and restart (docs/Runbook.md §8).\n";

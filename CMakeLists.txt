@@ -220,6 +220,8 @@ add_library(OrderMatcher
     src/HierarchicalRiskManager.cpp
     src/TcpGateway.cpp
     src/Replication.cpp
+    src/QuorumCore.cpp
+    src/ReplicationQuorum.cpp
     src/FaultInjector.cpp
 )
 target_link_libraries(OrderMatcher PUBLIC Threads::Threads)

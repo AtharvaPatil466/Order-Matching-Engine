@@ -87,6 +87,7 @@ void printTail(const std::string& journalPath, size_t count) {
         case JournalEntry::Type::Counters:       typeName = "Counters"; break;
         case JournalEntry::Type::Position:       typeName = "Position"; break;
         case JournalEntry::Type::Outcome:        typeName = "Outcome"; break;
+        case JournalEntry::Type::TermStart:      typeName = "TermStart"; break;
         default: break;
         }
 

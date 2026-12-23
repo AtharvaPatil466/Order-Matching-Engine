@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 RECORD_BYTES = 150          # sizeof(JournalEntry); term at 130, logIndex at 138
-HELLO, WELCOME, REFUSE, BATCH, ACK = 1, 2, 3, 4, 5
+HELLO, WELCOME, REFUSE, BATCH, ACK, JOIN, VOTE_REQUEST, VOTE_GRANT, APPEND, APPEND_REPLY = range(1, 11)
 
 
 def hello(cluster=b"venue", node=b"a"):
@@ -28,6 +28,10 @@ def batch(count, records, previous=0):
     return struct.pack(">QQQQI", 1, previous, 1 if previous else 0, 9, count) + b"".join(records)
 
 
+def append(count, records, previous=0):
+    return struct.pack(">QQQQQII", 1, previous, 1 if previous else 0, 2, 9, 7, count) + b"".join(records)
+
+
 SEEDS = {
     "hello": (HELLO, hello()),
     "welcome": (WELCOME, hello(node=b"b" * 64)),
@@ -38,7 +42,16 @@ SEEDS = {
     "batch": (BATCH, batch(2, [record(4), record(5)], previous=3)),
     "batch_wrong_count": (BATCH, batch(9, [record(1)])),
     "ack": (ACK, struct.pack(">QQ", 1, 3)),
-    "unknown_type": (6, b"x"),
+    "join": (JOIN, hello()),
+    "vote_request": (VOTE_REQUEST, hello(node=b"b")),
+    "vote_grant": (VOTE_GRANT, hello(node=b"c")),
+    "append_question": (APPEND, append(0, [], previous=3)),
+    "append": (APPEND, append(2, [record(4), record(5)], previous=3)),
+    "append_gap": (APPEND, append(2, [record(4), record(6)], previous=3)),
+    "append_wrong_count": (APPEND, append(9, [record(1)])),
+    "append_reply": (APPEND_REPLY, struct.pack(">QQQI", 1, 3, 0, 1)),
+    "append_reply_not_a_bool": (APPEND_REPLY, struct.pack(">QQQI", 1, 3, 0, 2)),
+    "unknown_type": (11, b"x"),
 }
 
 

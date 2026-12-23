@@ -61,7 +61,9 @@ The old `Replication.tla` passed only because its backup could never promote und
 
 ### 4.1 Nodes
 
-**Recommended: three nodes, one primary.** A quorum is two, so the primary plus the faster of two replicas acks an order, and one node can be lost without stopping. The third node can be a **journal-only witness**: it stores and syncs the journal and votes, but runs no engine and never becomes primary. That costs a disk and a modest host, not a second matching server.
+**Recommended: three nodes, one primary.** A quorum is two, so the primary plus the faster of two replicas acks an order, and one node can be lost without stopping. The third node can be a **journal-only witness**: it stores and syncs the journal and votes, but runs no engine and never trades. That costs a disk and a modest host, not a second matching server.
+
+> **With a witness, losing the primary can take two promotions** (found by the chaos suite, 2026-12-23; the author's decision of that day). A record acked by the primary and the witness may not be on the other engine yet. If the primary dies then, the vote refuses that engine, as it must. The operator then promotes the witness, by the ordinary vote: it adds nothing but its term's start record, opens no port, and ships what the engine lacks. Once the engine has every record, the operator promotes the engine; the witness votes for it and is a witness again, without a restart. No acked order is lost, and nothing trades in between. Promoting the engine too early is refused, and costs the witness its lead: promote the witness again. Three engines need none of this.
 
 **Alternatives.**
 - *Two nodes, synchronous, operator fencing*: every ack waits for the standby, and the standby promotes itself when the operator says so. Safe (the old primary needs the standby for every ack, and the standby refuses it once promoted), but the new primary then has no replica and must either stop acking or be switched to "alone", which is a membership change that must itself be fenced. Two nodes are where every "semi-synchronous with fallback" design has lost data; this design does not offer an automatic fallback.
@@ -308,6 +310,15 @@ Each phase is one lane. Every phase keeps existing clients working unchanged and
 - **What the operator gets:** recovery from a lost host in minutes, without restoring a journal from backup, with a measured and monitored loss window.
 
 ### Phase 2: the quorum protocol (the design of §5; RPO 0)
+
+> **Built, the protocol** (lane protocol, 2026-12-23): `include/QuorumCore.h` is §5 one message at a time, with no socket or thread; `include/ReplicationQuorum.h` and `src/ReplicationQuorum.cpp` are a node's sockets and threads around it; `Journal::truncateTo`, the `TermStart` record and the vote in `<journal>.term` are its durable parts. Where it differs from §5, or §5 left it open:
+> - A primary ships a record once it is durable on the primary, as phase 1 does, so the primary's sync and the replica's follow each other instead of overlapping (§9 assumed they could overlap).
+> - Every node starts as a replica, the last primary and a new cluster's first one too: an operator promotes one.
+> - A primary tells each peer that does not follow it its term, once a second. Without that a primary cut off and replaced would never learn of it: it and its successor dial nobody.
+> - A replica tells the primary where its journal could agree (the last index not above the question's and of a term not above it), and the primary answers with its own such position, so a divergent suffix costs a question a term, not one a record.
+> - The vote is modelled in steps, with a term heard without a vote, in `spec/ReplicatedJournalVote.tla`, which extends the model of §10.
+>
+> `QuorumModelTest` (three nodes, a network that loses, delays, repeats and reorders, crashes, and the model's properties after every step), `QuorumCommitTest` (sockets), `VoteDurabilityTest`, `ReplicaTruncatesDivergentSuffixTest`.
 
 - **What:** acknowledgements from replicas, the commit index, release of acks, reports and market data at the commit index (the pipeline lane's durable point), the consistency check and durable suffix truncation, the vote, the term-start record, step-down and restart of a deposed primary, a journal-only witness mode.
 - **Files:** `src/Replication.cpp`, `include/ReplicationLink.h`, `include/Journal.h` (`truncateTo(index)`, durable), `src/TcpGateway.cpp` (the release gate reads the commit index), `src/MatchingEngine.cpp` (a primary that steps down halts), `src/main.cpp` (`--peers`, `--journal-only`), `src/AdminServer.cpp` (`POST /promote` runs the vote).

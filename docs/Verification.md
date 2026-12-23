@@ -6,7 +6,9 @@
 
 > **Library-only specs**: Oco.tla · Risk.tla — each verified with a broken-variant sanity check (TLC finds a violation in under 1,000 states); 198 and 800 distinct states. They model code `OrderEngine` never calls (see Scope) <!-- claim:tla-small-specs -->
 
-> **ReplicatedJournal.tla** (the replicated journal of [HighAvailability.md](HighAvailability.md); a design, no engine code): zero violations at `ReplicatedJournal.cfg` (265,440 distinct states) and `ReplicatedJournalTerms.cfg` (579,685), and, run by hand, `ReplicatedJournalDeep.cfg` (13,469,529) · each of six broken cfgs, one per finding of the deleted replication's audit and one that commits an older term's record by count, fails on its property, and each of three witnesses fails, so promotion, acks after it, a deposed primary's writes and a resync that cuts a suffix are all reached · checked by CI on every push <!-- claim:tla-replicated-journal -->
+> **ReplicatedJournal.tla** (the replicated journal of [HighAvailability.md](HighAvailability.md) §5; the code is `QuorumCore`): zero violations at `ReplicatedJournal.cfg` (265,440 distinct states) and `ReplicatedJournalTerms.cfg` (579,685), and, run by hand, `ReplicatedJournalDeep.cfg` (13,469,529) · each of six broken cfgs, one per finding of the deleted replication's audit and one that commits an older term's record by count, fails on its property, and each of three witnesses fails, so promotion, acks after it, a deposed primary's writes and a resync that cuts a suffix are all reached · checked by CI on every push <!-- claim:tla-replicated-journal -->
+
+> **ReplicatedJournalVote.tla** (the same model with the vote taken in steps: asked for, granted one node at a time, counted late, terms heard without a vote, and a witness that may lead to hand its records over): zero violations at `ReplicatedJournalVote.cfg` (1,009,392 distinct states), `ReplicatedJournalVoteTerms.cfg` (1,370,749), and with a witness `ReplicatedJournalVoteHandover.cfg` (3,043,367) and `ReplicatedJournalVoteHandover2.cfg` (1,857,940) · its five broken cfgs (two votes in a term, a vote forgotten by a restart, a vote for any journal, a vote counted after its term, a witness that trades) and two cfgs that show what is reached (an ack after a vote, a handover) each fail on their property · run by hand on 2026-12-23
 
 ## Scope: what each spec models, and whether OrderEngine runs it
 
@@ -22,7 +24,7 @@ Checked by reading every caller in `src/` on 2026-11-14.
 | `EngineConsumer.tla` | `MatchingEngine::workerLoop` wake-up protocol | Yes |
 | `SnapshotLocked.tla` | `OrderBook::getSnapshot` under `bookLock_` | Yes, when the admin server serves `GET /book` or `/audit` |
 | `Oco.tla` | `ContingencyManager` behind `MatchingEngine::registerOco` | **No.** Nothing in `src/` outside `MatchingEngine.cpp` calls `registerOco`; no gateway message or admin route creates an OCO pair. Library code, exercised by tests |
-| `ReplicatedJournal.tla` | The replication protocol of [HighAvailability.md](HighAvailability.md) §5 | **No.** No code implements it: it is the design the implementation will be held to (trace validation against it is part of that design's phase 2) |
+| `ReplicatedJournal.tla`, `ReplicatedJournalVote.tla` | The replication protocol of [HighAvailability.md](HighAvailability.md) §5: `QuorumCore` (`src/QuorumCore.cpp`) | Only on a node with `--peers`. `QuorumModelTest` checks the models' properties on the code after every step of random runs |
 | `Risk.tla` | `HierarchicalRiskManager` and the position ledger (`tryReserveWorking`) | **No.** `mapParticipant`, `setRiskTierLimits` and `setPositionLimit` have no caller in `src/`, so `riskActive_` and `positionLimitsActive_` stay false and the checks return at their first line. Library code, exercised by tests. The spec has two tiers; the code has four |
 
 `Oco.tla` and `Risk.tla` stay in CI, in their own step labelled library-only,

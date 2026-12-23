@@ -1133,6 +1133,35 @@ enable_assertions(StandbyRefusesLowerTermTest)
 add_test(NAME StandbyRefusesLowerTermTest COMMAND StandbyRefusesLowerTermTest)
 set_tests_properties(StandbyRefusesLowerTermTest PROPERTIES TIMEOUT 300 LABELS "project;recovery;concurrency")
 
+# Quorum replication (ReplicationQuorum.h): a divergent suffix is cut durably
+# before anything is written after it.
+add_executable(ReplicaTruncatesDivergentSuffixTest ReplicaTruncatesDivergentSuffixTest.cpp)
+target_link_libraries(ReplicaTruncatesDivergentSuffixTest PRIVATE OrderMatcher ${CMAKE_DL_LIBS})
+enable_assertions(ReplicaTruncatesDivergentSuffixTest)
+add_test(NAME ReplicaTruncatesDivergentSuffixTest COMMAND ReplicaTruncatesDivergentSuffixTest)
+set_tests_properties(ReplicaTruncatesDivergentSuffixTest PROPERTIES TIMEOUT 300 LABELS "project;recovery;concurrency")
+
+# The quorum protocol without sockets: three nodes, a hostile network, and the
+# model's properties after every step.
+add_executable(QuorumModelTest QuorumModelTest.cpp)
+target_link_libraries(QuorumModelTest PRIVATE OrderMatcher ${CMAKE_DL_LIBS})
+enable_assertions(QuorumModelTest)
+add_test(NAME QuorumModelTest COMMAND QuorumModelTest)
+set_tests_properties(QuorumModelTest PROPERTIES TIMEOUT 600 LABELS "project;property;recovery")
+
+# The same protocol over sockets, and the vote across kill -9.
+add_executable(QuorumCommitTest QuorumCommitTest.cpp)
+target_link_libraries(QuorumCommitTest PRIVATE OrderMatcher)
+enable_assertions(QuorumCommitTest)
+add_test(NAME QuorumCommitTest COMMAND QuorumCommitTest)
+set_tests_properties(QuorumCommitTest PROPERTIES TIMEOUT 300 LABELS "project;recovery")
+
+add_executable(VoteDurabilityTest VoteDurabilityTest.cpp)
+target_link_libraries(VoteDurabilityTest PRIVATE OrderMatcher ${CMAKE_DL_LIBS})
+enable_assertions(VoteDurabilityTest)
+add_test(NAME VoteDurabilityTest COMMAND VoteDurabilityTest)
+set_tests_properties(VoteDurabilityTest PROPERTIES TIMEOUT 120 LABELS "project;recovery")
+
 # The node's durable term: never lower after a crash, and a damaged file stops
 # the boot.
 add_executable(TermStoreTest TermStoreTest.cpp)

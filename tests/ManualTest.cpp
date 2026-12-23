@@ -1062,6 +1062,7 @@ void testJournalReplay() {
                 case JournalEntry::Type::Counters:
                 case JournalEntry::Type::Position:
                 case JournalEntry::Type::Outcome:
+                case JournalEntry::Type::TermStart:
                     break;
             }
         }

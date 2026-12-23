@@ -427,7 +427,8 @@ int main(int argc, char* argv[]) {
              .journalWaived = flagOrEnv(argc, argv, "--journal", "OB_JOURNAL_PATH").empty(),
              .adminAuthDisabled = flagOrEnv(argc, argv, "--admin-token", "OB_ADMIN_TOKEN").empty() &&
                                   flagOrEnvBool(argc, argv, "--admin-no-auth", "OB_ADMIN_NO_AUTH"),
-             .hasOutputs = itch.enabled || !reportStore.empty()},
+             .hasReportStore = !reportStore.empty(),
+             .publishes = itch.enabled},
             vr);
         if (!vr.ok) {
             std::cerr << "[Replication] FATAL: refusing to start:\n";

@@ -488,7 +488,8 @@ struct ReplicationFlags {
     bool allowPlaintext = false;     // --replicate-allow-plaintext
     bool journalWaived = false;      // --no-journal
     bool adminAuthDisabled = false;  // --admin-no-auth
-    bool hasOutputs = false;         // --report-store or --itch-dest is set
+    bool hasReportStore = false;     // --report-store
+    bool publishes = false;          // --itch-dest
 };
 
 struct ReplicationSettings {
@@ -615,7 +616,11 @@ inline ReplicationSettings validateReplication(const ReplicationFlags& f,
     s.journalOnly = f.journalOnly;
     if (f.journalOnly && f.peers.empty())
         result.fail("--journal-only needs --peers: a witness only votes and keeps the journal");
-    if (f.journalOnly && f.hasOutputs)
+    // A client whose primary died asks the next one for what it did not hear.
+    if (!f.peers.empty() && !f.journalOnly && !f.hasReportStore)
+        result.fail("--peers needs --report-store: without one, the reports a primary had not "
+                    "delivered when it died are lost to the client that goes on with the next");
+    if (f.journalOnly && (f.hasReportStore || f.publishes))
         result.fail("--journal-only with --report-store or --itch-dest: a witness has no book to "
                     "report or publish from");
     if (f.journalWaived) {

@@ -358,7 +358,8 @@ void test_quorum_flags() {
     SECTION("quorum flags: an odd cluster, every peer named once, never with --standby-of");
     const ReplicationFlags node{.clusterId = "venue-1", .nodeId = "node-a",
                                 .listen = "127.0.0.1:30400",
-                                .peers = "node-b=127.0.0.1:30401,node-c=127.0.0.1:30402"};
+                                .peers = "node-b=127.0.0.1:30401,node-c=127.0.0.1:30402",
+                                .hasReportStore = true};
     const auto refused = [](ReplicationFlags f, const char* want) {
         ConfigValidationResult r;
         validateReplication(f, r);
@@ -374,7 +375,7 @@ void test_quorum_flags() {
     assert(r.ok && s.enabled() && s.hasQuorum() && !s.isStandby() && !s.journalOnly);
     assert(s.peers.size() == 2 && s.peers[0].nodeId == "node-b" && s.peers[0].host == "127.0.0.1" &&
            s.peers[0].port == 30401 && s.peers[1].nodeId == "node-c" && s.peers[1].port == 30402);
-    s = validateReplication(with([](auto& f) { f.journalOnly = true; }), r);
+    s = validateReplication(with([](auto& f) { f.journalOnly = true; f.hasReportStore = false; }), r);
     assert(r.ok && s.journalOnly);
 
     refused(with([](auto& f) { f.standbyOf = "127.0.0.1:30401"; }), "--peers and --standby-of");
@@ -402,11 +403,18 @@ void test_quorum_flags() {
     assert(open.ok);
     // Promotion takes the token; a witness is never promoted.
     refused(with([](auto& f) { f.adminAuthDisabled = true; }), "--admin-no-auth");
-    validateReplication(with([](auto& f) { f.adminAuthDisabled = f.journalOnly = true; }), open);
+    validateReplication(with([](auto& f) {
+        f.adminAuthDisabled = f.journalOnly = true;
+        f.hasReportStore = false;
+    }), open);
     assert(open.ok);
     refused(with([](auto& f) { f.journalWaived = true; }), "--no-journal");
     // A witness has no book: nothing to report or publish.
-    refused(with([](auto& f) { f.journalOnly = f.hasOutputs = true; }), "--journal-only");
+    refused(with([](auto& f) { f.journalOnly = true; }), "a witness has no book");
+    refused(with([](auto& f) { f.journalOnly = f.publishes = true; f.hasReportStore = false; }),
+            "a witness has no book");
+    // Every other node may be the primary a client resumes with.
+    refused(with([](auto& f) { f.hasReportStore = false; }), "--peers needs --report-store");
     PASS();
 }
 

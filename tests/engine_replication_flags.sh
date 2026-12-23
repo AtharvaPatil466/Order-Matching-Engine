@@ -61,6 +61,7 @@ refuses "exclude each other"           "$ENGINE" --journal "$J" $IDS --replicate
 refuses "needs --replicate-listen"     OB_PEERS=$P "$ENGINE" --journal "$J" $IDS
 refuses "an even number"               "$ENGINE" --journal "$J" $IDS --replicate-listen 127.0.0.1:0 --peers n2=127.0.0.1:30401
 refuses "--journal-only"               OB_JOURNAL_ONLY=1 "$ENGINE" --journal "$J" $IDS --replicate-listen 127.0.0.1:0
+refuses "needs --report-store"         "$ENGINE" --journal "$J" $IDS --replicate-listen 127.0.0.1:0 --peers $P
 refuses "a witness has no book"        "$ENGINE" --journal "$J" $IDS --replicate-listen 127.0.0.1:0 --peers $P --journal-only --report-store "$TMP/r.store"
 printf 'cluster_id = c1\nnode_id = n1\nreplicate_listen = 0.0.0.0:0\n' > "$TMP/engine.conf"
 refuses "--replicate-allow-plaintext"  "$ENGINE" --journal "$J" --config "$TMP/engine.conf"

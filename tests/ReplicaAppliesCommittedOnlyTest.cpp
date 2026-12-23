@@ -82,11 +82,20 @@ void follows(const char* name, uint32_t seed, bool diverges, bool restarts, size
             // Another primary was here before this one: its records come after the
             // commit index, and are cut when this one's do not follow them.
             CHECK(node->standby->truncateTo(committed, node->err), node->err.c_str());
-            const auto other = foreign(log, committed, 1 + rng() % 30);
+            // Some of this log's first: what commits, and perhaps checkpoints,
+            // with the other primary's records behind it in the file.
+            const size_t more = std::min<size_t>(rng() % 40, log.size() - committed);
+            if (more > 0)
+                CHECK(node->standby->append({log.data() + committed, more}, node->err), node->err.c_str());
+            const auto other = foreign(log, committed + more, 1 + rng() % 30);
             CHECK(node->standby->append(other, node->err), node->err.c_str());
+            committed += more;
+            commit->advanceTo(committed);
+            CHECK(node->standby->commit(committed, node->err), node->err.c_str());
+            CHECK(node->standby->last().index == other.back().logIndex, "a checkpoint keeps what follows it");
             if (restarts && rng() % 2) {
                 start();
-                CHECK(node->standby->last().index == other.back().logIndex, "it keeps them till told");
+                CHECK(node->standby->last().index == other.back().logIndex, "so does a restart");
                 CHECK(node->standby->applied() == covered(replica.journal), "and shows its checkpoint alone");
             }
             CHECK(node->standby->truncateTo(committed, node->err), node->err.c_str());

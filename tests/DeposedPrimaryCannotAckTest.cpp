@@ -63,8 +63,33 @@ void tellsNothingMore() {
     std::puts("PASS tells nothing more");
 }
 
-// Between the workers' record and its release: the depose comes while the event
-// thread is inside a release, with the commit already read.
+// Committed and deposed at once, before the event thread looks: the record is
+// safe, and still this node says nothing. Its client asks the new primary.
+void deposedBeforeTheRelease() {
+    Venue v("before");
+    Hold tick;
+    std::atomic<bool> hold{false};
+    v.gateway.setTickHandler([&] {
+        v.feed->tick();
+        ++v.passes;
+        if (hold.exchange(false)) tick.arrive();
+    });
+    v.start();
+    Session maker(v.port(), "maker", "m-secret");
+    CHECK(maker.c.sendOrderV2(limit(kMaker, 1, Side::Sell, 1000, 5), 1), "send");
+    const uint64_t last = v.settle();
+    hold = true;
+    tick.awaitArrival();
+    v.commit.advanceTo(last);
+    v.commit.depose();
+    tick.release();
+    (void)v.settle();
+    CHECK(quiet(maker) && v.subscriber.take().empty() && v.gateway.reportsStored() == 0,
+          "a deposed node released something");
+    std::puts("PASS deposed before the release");
+}
+
+// The depose comes while the event thread is inside a release.
 void deposedWhileReleasing() {
     Venue v("releasing");
     Hold sync;
@@ -127,6 +152,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     exits();
     tellsNothingMore();
+    deposedBeforeTheRelease();
     deposedWhileReleasing();
     return 0;
 }

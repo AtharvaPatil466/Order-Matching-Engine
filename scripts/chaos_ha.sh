@@ -6,7 +6,10 @@
 #   self-test  the checker's rules on planted violations, and the proxy (seconds)
 #   phase1     the asynchronous pair of phase 1: quiet, it must PASS; cut in two
 #              with a promotion, it must FAIL, for the orders it lost (a minute)
-#   run        $SECONDS_OF_FAULTS (default 300) of faults with seed $SEED
+#   run        $SECONDS_OF_FAULTS (default 300) of faults with seed $SEED; then
+#              TLC checks that the nodes' traces are a behaviour of the spec
+#              (spec/replication_trace.py). Without java and tla2tools.jar that
+#              is skipped, loudly, and is a failure with TRACE_CHECK=required
 #   all        the three (the default; CI on every push)
 #   nightly    $ROUNDS (default 12) runs, each with a new random seed, by turns
 #              with a witness and with three books, and with small checkpoints
@@ -59,7 +62,20 @@ phase1() {
 run() {   # NAME SEED FLAGS...
     local name="$1" seed="$2"; shift 2
     echo "seed $seed: replay with SEED=$seed scripts/chaos_ha.sh run $*"
-    harness "$name" --seconds "${SECONDS_OF_FAULTS:-300}" --seed "$seed" "$@"
+    harness "$name" --seconds "${SECONDS_OF_FAULTS:-300}" --seed "$seed" "$@" || return 1
+    traces "$name"
+}
+
+# The checker sees what clients see; this, whether each node kept to the model.
+traces() {   # NAME
+    local rc=0
+    echo "── $1: the nodes' traces against spec/ReplicatedJournalVote.tla"
+    python3 "$ROOT/spec/replication_trace.py" --keep "$OUT/$1/tlc" "$OUT/$1"/node-*/trace.jsonl || rc=$?
+    if [ "$rc" -eq 2 ] && [ "${TRACE_CHECK:-}" != required ]; then
+        echo "WARNING: the traces were NOT checked"
+        return 0
+    fi
+    return "$rc"
 }
 
 nightly() {

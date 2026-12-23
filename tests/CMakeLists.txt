@@ -2158,14 +2158,26 @@ set_tests_properties(EngineStandbyTest PROPERTIES TIMEOUT 900 LABELS "project;in
 
 # Lane gate (phase 2): nothing leaves for a record no quorum has, a deposed
 # primary tells nobody anything, and a replica applies committed records only.
-foreach(gate_test QuorumAckTest DeposedPrimaryCannotAckTest UncommittedNeverLeavesTest
-                  ReplicaAppliesCommittedOnlyTest)
-    if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${gate_test}.cpp)
-        continue()
-    endif()
-    add_executable(${gate_test} ${gate_test}.cpp)
-    target_link_libraries(${gate_test} PRIVATE OrderMatcher)
-    enable_assertions(${gate_test})
-    add_test(NAME ${gate_test} COMMAND ${gate_test})
-    set_tests_properties(${gate_test} PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")
-endforeach()
+add_executable(QuorumAckTest QuorumAckTest.cpp)
+target_link_libraries(QuorumAckTest PRIVATE OrderMatcher)
+enable_assertions(QuorumAckTest)
+add_test(NAME QuorumAckTest COMMAND QuorumAckTest)
+set_tests_properties(QuorumAckTest PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")
+
+add_executable(DeposedPrimaryCannotAckTest DeposedPrimaryCannotAckTest.cpp)
+target_link_libraries(DeposedPrimaryCannotAckTest PRIVATE OrderMatcher)
+enable_assertions(DeposedPrimaryCannotAckTest)
+add_test(NAME DeposedPrimaryCannotAckTest COMMAND DeposedPrimaryCannotAckTest)
+set_tests_properties(DeposedPrimaryCannotAckTest PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")
+
+add_executable(UncommittedNeverLeavesTest UncommittedNeverLeavesTest.cpp)
+target_link_libraries(UncommittedNeverLeavesTest PRIVATE OrderMatcher)
+enable_assertions(UncommittedNeverLeavesTest)
+add_test(NAME UncommittedNeverLeavesTest COMMAND UncommittedNeverLeavesTest)
+set_tests_properties(UncommittedNeverLeavesTest PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")
+
+add_executable(ReplicaAppliesCommittedOnlyTest ReplicaAppliesCommittedOnlyTest.cpp)
+target_link_libraries(ReplicaAppliesCommittedOnlyTest PRIVATE OrderMatcher)
+enable_assertions(ReplicaAppliesCommittedOnlyTest)
+add_test(NAME ReplicaAppliesCommittedOnlyTest COMMAND ReplicaAppliesCommittedOnlyTest)
+set_tests_properties(ReplicaAppliesCommittedOnlyTest PROPERTIES TIMEOUT 300 LABELS "project;integration;recovery")

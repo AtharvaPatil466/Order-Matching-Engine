@@ -87,6 +87,13 @@ public:
     // /readyz returns 200 when ready, 503 otherwise.
     void setReady(bool r) { ready_.store(r, std::memory_order_release); }
 
+    // Asked once the node is ready: null to say so, else the status /readyz
+    // answers 503 with ("no_quorum"). Admin thread. Call before start().
+    void setReadyCheck(std::function<const char*()> check) { readyCheck_ = std::move(check); }
+    // A deposed primary's books may hold records a newer primary cuts, so the
+    // views of them (/book, /auction, /audit) answer 503 once this says so.
+    void setDeposedCheck(std::function<bool()> deposed) { deposedCheck_ = std::move(deposed); }
+
     // One more counter or gauge on /metrics, as "name":value, and on
     // /prometheus as an untyped sample of the same name, read on every
     // request from the admin thread (so `read` must be safe there: an atomic).
@@ -165,6 +172,8 @@ private:
     // Readiness flag — starts false. Set via setReady(true) once the
     // engine has completed start-up (journal replay, warm-up, etc.).
     std::atomic<bool> ready_{false};
+    std::function<const char*()> readyCheck_;
+    std::function<bool()> deposedCheck_;
 };
 
 } // namespace OrderMatcher

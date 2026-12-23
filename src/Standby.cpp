@@ -3,6 +3,7 @@
 #include "Journal.h"
 #include "StructuredLog.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <iostream>
@@ -13,7 +14,8 @@
 namespace OrderMatcher {
 
 Standby::Standby(MatchingEngine& engine, ReportRebuild* reports)
-    : engine_(engine), reports_(reports), terms_(engine.getJournal()->path() + ".term") {}
+    : engine_(engine), reports_(reports), commit_(engine.commitPoint()),
+      tail_(engine.getJournal()->path()), terms_(engine.getJournal()->path() + ".term") {}
 
 Standby::~Standby() {   // not close(): the link is gone before its sink is
     if (reports_ && !promoted()) engine_.setCheckpointGate(nullptr);
@@ -27,7 +29,19 @@ bool Standby::start(Owner owner, std::string& err) {
               ". Copy the primary's store, after its journal, and start again";
         return false;
     }
-    const uint64_t last = engine_.getJournal()->lastIndex();
+    uint64_t last = engine_.getJournal()->lastIndex();
+    if (commit_) {   // the boot applied the checkpoint alone (replayJournal)
+        uint32_t digest = 0;
+        std::string why;
+        // An empty journal says so and covers nothing.
+        if (tail_.at(0, appliedTerm_, digest, why) == JournalTail::Got::Unreadable) {
+            err = why;
+            return false;
+        }
+        last = tail_.covered().index;
+        appliedTerm_ = tail_.covered().term;
+        engine_.setAppliedThrough(LogPosition{last, appliedTerm_});
+    }
     if (reports_ && last > 0 && !reports_->store(last, /*evenIfNone=*/true, err)) return false;
     term_.store(terms_.term(), std::memory_order_release);
     applied_.store(last, std::memory_order_release);
@@ -55,23 +69,75 @@ bool Standby::append(std::span<const JournalEntry> entries, std::string& err) {
     if (engine_.getJournal()->halted()) return stop("the journal cannot be written: " + err, err);
     // What is durable is applied, also when the disk took only a part: the
     // primary sends the rest from last(), never this again.
+    if (commit_) return taken;   // applyCommitted() applies them
     const uint64_t durable = last().index;
     for (const JournalEntry& e : entries) {
-        const uint64_t index = e.logIndex;
-        if (index <= applied_.load(std::memory_order_relaxed) || index > durable) continue;
-        if (!engine_.applyRecord(index, e))
-            return stop("the books refuse record " + std::to_string(index) +
-                        ", which the primary applied: the two nodes differ", err);
-        if (reports_ && reports_->mismatch())
-            return stop("the reports of record " + std::to_string(index) +
-                        " are not the stored ones: " + reports_->mismatch(), err);
-        applied_.store(index, std::memory_order_release);
+        if (e.logIndex <= applied_.load(std::memory_order_relaxed) || e.logIndex > durable) continue;
+        if (!apply(e, err)) return false;
     }
     std::string why;
     if (reports_ && !reports_->store(durable, /*evenIfNone=*/false, why)) return stop(why, err);
     if (!taken) return false;
     engine_.checkpointIfDue();
     if (engine_.getJournal()->halted()) return stop("the journal halted at a checkpoint", err);
+    return true;
+}
+
+bool Standby::apply(const JournalEntry& e, std::string& err) {
+    const uint64_t index = e.logIndex;
+    if (!engine_.applyRecord(index, e))
+        return stop("the books refuse record " + std::to_string(index) +
+                    ", which the primary applied: the two nodes differ", err);
+    if (reports_ && reports_->mismatch())
+        return stop("the reports of record " + std::to_string(index) +
+                    " are not the stored ones: " + reports_->mismatch(), err);
+    applied_.store(index, std::memory_order_release);
+    return true;
+}
+
+bool Standby::applyThrough(uint64_t index, std::string& err) {
+    constexpr size_t kBatch = 1024;
+    while (applied() < index) {
+        std::string why;
+        if (tail_.read(applied() + 1, index, kBatch, read_, why) != JournalTail::Got::Ok)
+            return stop("record " + std::to_string(applied() + 1) +
+                        " does not read back from its journal: " + why, err);
+        for (const JournalEntry& e : read_) {
+            if (!apply(e, err)) return false;
+            appliedTerm_ = e.term;
+        }
+    }
+    engine_.setAppliedThrough(LogPosition{applied(), appliedTerm_});
+    return true;
+}
+
+bool Standby::applyCommitted(std::string& err) {
+    if (leaving_.load(std::memory_order_acquire)) {
+        err = "this node has stopped following";
+        return false;
+    }
+    if (err = fault(); !err.empty()) return false;
+    const uint64_t durable = last().index;
+    const uint64_t through = std::min(commit_->committed(), durable);
+    if (through <= applied()) return true;
+    if (!applyThrough(through, err)) return false;
+    std::string why;
+    if (reports_ && !reports_->store(through, /*evenIfNone=*/false, why)) return stop(why, err);
+    // Only when it drops at least as many records as it copies: just after a
+    // boot nearly the whole file is still to be applied, and every batch would
+    // rewrite it.
+    if (through - tail_.covered().index < durable - through) return true;
+    engine_.checkpointIfDue();
+    // The replaced file still holds records that may be cut from the new one.
+    tail_.dropIfReplaced();
+    if (engine_.getJournal()->halted()) return stop("the journal halted at a checkpoint", err);
+    return true;
+}
+
+bool Standby::raiseTerm(uint64_t term) {
+    if (term < term_.load(std::memory_order_acquire) || !engine_.getJournal()->setTerm(term))
+        return false;
+    term_.store(term, std::memory_order_release);
     return true;
 }
 
@@ -122,8 +188,44 @@ bool Standby::promote(uint64_t& newTerm, std::string& err) {
     return true;
 }
 
+// Every step before MarkGone, for a node of a quorum. Nothing is told here, not
+// even to the report store, before the new term's first record is committed.
+bool Standby::advanceByVote(std::string& err) {
+    if (step_ == Step::Follow) {
+        if (err = fault(); !err.empty()) return false;
+        uint64_t won = 0;
+        if (!owner_.vote(won, err)) return false;   // still a replica, and following
+        newTerm_ = won;
+        leaving_.store(true, std::memory_order_release);
+        if (owner_.stopLink) owner_.stopLink();     // no append or apply is running after it
+        reached(Step::TermDurable, "term_durable");
+    }
+    if (err = fault(); !err.empty()) return false;
+    if (!raiseTerm(newTerm_)) {
+        err = "the journal holds a record of a term above " + std::to_string(newTerm_);
+        return false;
+    }
+    // It is the primary now: it keeps its whole journal and cuts nothing (5.4).
+    if (!applyThrough(last().index, err) || !owner_.lead(newTerm_, err) ||
+        !applyThrough(last().index, err))
+        return false;
+    const uint64_t first = last().index;
+    if (!engine_.awaitCommitted(first)) {
+        err = commit_->deposed()
+                  ? "a newer primary was elected meanwhile"
+                  : "elected in term " + std::to_string(newTerm_) + ", but no quorum has record " +
+                        std::to_string(first) + " yet (committed: " +
+                        std::to_string(commit_->committed()) + "); ask again";
+        return false;
+    }
+    engine_.setAppliedThrough(std::nullopt);
+    reached(Step::MarkGone, "term_committed");
+    return true;
+}
+
 bool Standby::advance(std::string& err) {
     Journal& journal = *engine_.getJournal();
+    if (commit_ && step_ < Step::MarkGone && !advanceByVote(err)) return false;
     if (step_ == Step::Follow) {
         if (err = fault(); !err.empty()) return false;   // and keeps what it shows
         leaving_.store(true, std::memory_order_release);

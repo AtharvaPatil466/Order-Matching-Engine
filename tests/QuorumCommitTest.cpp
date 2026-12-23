@@ -96,6 +96,27 @@ void aReplacedPrimaryStepsDown() {
     sameLogs(pathsOf(t));
 }
 
+// A connection to a primary that is over and says nothing, neither closed: the
+// voter leaves it for its vote's sake, not for the silence, which here would take
+// longer than ctest waits. Until it does, the new primary has no quorum.
+void aVoterLeavesTheOldPrimaryAtOnce() {
+    Trio t("voter");
+    for (int i = 0; i < 3; ++i) t.halt(i);
+    t.options.peerTimeout = std::chrono::hours(1);
+    for (int i = 0; i < 3; ++i) t.boot(i);
+    t.promote(0);
+    t.settle(0);
+    until([&] { return t[2].quorum->status().peer == "a"; });
+    t.alone(0, State::Stalled);
+    assert(t[2].quorum->status().peer == "a");
+    t.promote(1);
+    t[1].write(1, 3);
+    until([&] { return t[1].committed() == t[1].journal->lastIndex(); });
+    assert(t[2].quorum->status().peer == "b");
+    t.alone(0, State::Up);
+    until([&] { return t[0].commit->deposed(); });
+}
+
 void aWitnessCountsAndIsNeverElected() {
     Trio t("witness", 2);
     uint64_t term = 0;
@@ -212,6 +233,8 @@ int main() {
     std::puts("a stalled replica holds nobody up: ok");
     aReplacedPrimaryStepsDown();
     std::puts("a replaced primary steps down: ok");
+    aVoterLeavesTheOldPrimaryAtOnce();
+    std::puts("a voter leaves the old primary at once: ok");
     aWitnessCountsAndIsNeverElected();
     std::puts("a witness counts: ok");
     noQuorumNoPromotion();

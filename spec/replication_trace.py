@@ -235,7 +235,7 @@ class State:
         for name in ("durable", "synced", "commit", "applied"):
             setattr(self, name, {n: 0 for n in nodes})
         self.acks = {}         # (node, term): what it acknowledged in that term
-        self.voted = {n: "nobody" for n in nodes}
+        self.voted = {n: "unknown" for n in nodes}   # "nobody": known to this process only
         self.cand = {n: False for n in nodes}
         self.requests, self.grants, self.elected = [], [], 1
         self.writer = {}
@@ -367,6 +367,7 @@ def steps(e, s):
         out += [("restart", n), ("length", n, e["len"]), ("term", n, e["t"])]
         s.log[n] = s.log[n].upto(s.durable[n])
         s.role[n], s.cand[n] = "Replica", False
+        s.voted[n] = "unknown" if s.voted[n] == "nobody" else s.voted[n]
         s.synced[n] = s.commit[n] = s.applied[n] = 0
     elif a != "StepDown":             # its vote or what it heard follows
         raise Refused(f"{e['where']}: no such action: {a}")
@@ -561,6 +562,9 @@ def story():
     take("a", "b", 3, 900, 2, 901, 901, 901, cut=901)
     say("a", "Apply", 3, i=901)
     say("b", "Restart", 3, len=905)           # and four it had not written down
+    say("a", "Campaign", 4, li=901, lt=3)
+    say("c", "Hear", 4)                       # the term came before the request
+    say("c", "Vote", 4, **{"for": "a"}, rq=4, granted=True, li=901, lt=3)
     return out
 
 
@@ -582,7 +586,7 @@ def self_test():
     falsified = {
         "a commit nobody acknowledged": drop(a="Ack", n="b", i=900),
         "a commit past what a quorum has": change(dict(a="Commit", n="a", i=900), i=950),
-        "a commit by the deposed primary": lambda l: l[:-5] + [dict(l[-5], a="Commit", n="a", t=2, i=950)] + l[-5:],
+        "a commit by the deposed primary": lambda l: l[:-8] + [dict(l[-8], a="Commit", n="a", t=2, i=950)] + l[-8:],
         "an acknowledgement of what is not on the disk": change(dict(a="Receive", n="b", i=900), i=890, dur=890),
         "a vote for a journal that lacks records": change(dict(a="Campaign", n="b"), li=1),
         "a voter that was not asked": change(dict(a="Elect", n="b"), voters=["a", "b"]),
@@ -592,6 +596,8 @@ def self_test():
         "a restart in an older term": change(dict(a="Restart", n="b", len=905), t=2),
         "a record applied before it was committed": change(dict(a="Apply", n="c"), i=900),
         "records in a term nobody asked for": change(dict(a="Hear", n="c", t=2), t=7),
+        "a vote in a term heard before a restart": lambda l: l[:-1] + [dict(ts=l[-1]["ts"], a="Restart", n="c", t=4, len=901),
+                                                                      dict(l[-1], ts=l[-1]["ts"] + 1)],
         "a restart that lost synced records": change(dict(a="Restart", n="b", len=905), len=899),
     }
     failed = 0

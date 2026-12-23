@@ -261,10 +261,10 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 
 | Where | Numbers | Source | Raw artifact |
 |---|---|---|---|
-| Project_Overview.md:106,321 | 1 MiB | CODE | `TcpGateway::kMaxWriteBufBytes` |
+| Project_Overview.md:106,326 | 1 MiB | CODE | `TcpGateway::kMaxWriteBufBytes` |
 | Project_Overview.md:135 | 4 bytes | CODE | `ReportStore` index: one `uint32_t` record number per report |
-| Project_Overview.md:353 | 16 bytes | CODE | `JournalEntry::term` and `logIndex`, two `uint64_t` |
-| Project_Overview.md:276 | 100 ms · 400k/s | PARAM | n/a: `SustainedLoadTest --max-backlog-ms` default and the offered rate |
+| Project_Overview.md:358 | 16 bytes | CODE | `JournalEntry::term` and `logIndex`, two `uint64_t` |
+| Project_Overview.md:281 | 100 ms · 400k/s | PARAM | n/a: `SustainedLoadTest --max-backlog-ms` default and the offered rate |
 | Project_Overview.md:165 | ~41 ns | ARM-M3 | none: a property of the M3 clock |
 | Project_Overview.md:180 | 95% · 86% | NOT-PERF | line and branch coverage of `OrderBook.cpp`, measured by the adversarial review on `main` (its §8) |
 | Project_Overview.md:145 | 143 ns · 596 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path A, median of five |
@@ -281,8 +281,9 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 | Project_Overview.md:160 | 119 ns · 152 ns · 28.9k orders/s | X86-71B332F-VM | `results/71b332f…/honest-pgo-*.txt` and `honest-native-*.txt` Path A, median of five; `honest-native-3.txt` Path C |
 | Project_Overview.md:161 | 100 ms · 400k/s · 107k/s | PARAM, X86-ADC7B5B-VM | `SustainedLoadTest --max-backlog-ms` default and the offered rate; the decayed rate is from the review copy `benchx86/bench-x86-adc7b5b…/sustained-400k.txt`, outside the repository |
 | Project_Overview.md:103 | 60 s · 60 s | CODE | `TcpGateway::idleTimeout_` |
-| Project_Overview.md:370 | 60 s | CODE | `TcpGateway::idleTimeout_` |
-| Project_Overview.md:124,402 | 5 s · 256 MiB | CODE | `ReplicationShipperOptions::checkpointWait`, `checkpointHoldBytes` |
+| Project_Overview.md:375,421 | 60 s | CODE | `TcpGateway::idleTimeout_` |
+| Project_Overview.md:124,407 | 5 s · 256 MiB | CODE | `ReplicationShipperOptions::checkpointWait`, `checkpointHoldBytes` |
+| Project_Overview.md:420 | 5 s | CODE | `MatchingEngine::commitWait_` |
 
 ### docs/CapacityPlanning.md
 

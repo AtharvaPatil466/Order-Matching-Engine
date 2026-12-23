@@ -426,6 +426,60 @@ jobs:
             failover_results/ci/*/*.log
           if-no-files-found: ignore
 
+  chaos-ha:
+    name: Quorum under faults
+    # Three real nodes under load for five minutes: kills, stops, partitions,
+    # disk stalls, promotions, each fault at least once. Everything a client was
+    # told is then checked against every node's files, and every node's trace
+    # against spec/ReplicatedJournalVote.tla. First, the same checker must fail
+    # the asynchronous pair of phase 1. A failure prints its seed.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Cache tla2tools.jar
+        uses: actions/cache@v4
+        with:
+          path: spec/tla2tools.jar
+          key: tla2tools-jar-v1.7.4
+
+      - name: Install the compiler and liburing
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-13 cmake liburing-dev
+
+      - name: Fetch TLC and check its hash
+        run: spec/check.sh MpscQueue
+
+      - name: Build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DBUILD_BENCHMARKS=OFF \
+                -DCMAKE_CXX_COMPILER=g++-13
+          cmake --build build --parallel 4 --target OrderEngine ChaosHarness SlowDisk
+
+      - name: Five minutes of faults
+        env:
+          TRACE_CHECK: required
+        run: OUT="$PWD/chaos_results/ci" SEED="$GITHUB_RUN_NUMBER" scripts/chaos_ha.sh all
+
+      - name: Keep the run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-ha
+          path: |
+            chaos_results/ci/*/*.txt
+            chaos_results/ci/*/*.log
+            chaos_results/ci/*/node-*/trace.jsonl
+            chaos_results/ci/*/tlc/tlc.log
+          if-no-files-found: ignore
+
   runbook-smoke:
     name: Runbook smoke
     # docs/Runbook.md says every bash block in it is executed; this is what

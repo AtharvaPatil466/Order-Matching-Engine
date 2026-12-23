@@ -224,6 +224,15 @@ add_test(NAME EngineReplicationFlagsTest
 set_tests_properties(EngineReplicationFlagsTest PROPERTIES TIMEOUT 300
                      LABELS "project;security")
 
+# Lane chaos: the Runbook's quorum procedures on three real nodes: a pair moved
+# to a quorum, a planned promotion, a lost quorum, a replaced witness, a hung
+# primary (exit 75), an engine behind the witness, and back to one node.
+# Fixed ports 30470-30479, so one at a time.
+add_test(NAME QuorumRehearsalTest
+         COMMAND python3 ${CMAKE_SOURCE_DIR}/scripts/quorum_rehearsal.py $<TARGET_FILE:OrderEngine>)
+set_tests_properties(QuorumRehearsalTest PROPERTIES TIMEOUT 300 LABELS "project"
+                     RESOURCE_LOCK quorum_ports)
+
 # The admin port listens on loopback unless --admin-bind / OB_ADMIN_BIND widens
 # it; it used to bind INADDR_ANY. Probed from one of the host's non-loopback
 # addresses, the way another machine would reach it; skips (77) on a host

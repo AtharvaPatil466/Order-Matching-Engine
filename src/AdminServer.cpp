@@ -360,8 +360,11 @@ void AdminServer::handleConnection(int clientSocket) {
 
     if (isPromote) {
         std::string confirmation;
+        const std::string length = headerValue("Content-Length");
+        // A quorum needs no confirmation, so a request to one may come without a body.
+        const bool bare = replication_.quorum && (length.empty() || length == "0");
         const std::string resp =
-            readBody(clientSocket, request, headerValue("Content-Length"), confirmation)
+            bare || readBody(clientSocket, request, length, confirmation)
                 ? handlePromote(confirmation, peerAddress(clientSocket))
                 : httpResponse("400 Bad Request", "{\"error\":\"a body with its Content-Length is needed\"}");
         ::send(clientSocket, resp.c_str(), resp.size(), MSG_NOSIGNAL);
@@ -480,8 +483,12 @@ std::string AdminServer::generateReadyzResponse() const {
     // can send a 503 without going through buildHttpResponse, which
     // always emits a 200.
     // A standby is up and well, and nobody may be routed to it.
-    if (replication_.status && replication_.status().role == ReplicationStatus::Role::Standby)
-        return serviceUnavailable("{\"status\":\"standby\"}");
+    // Nor to a witness, which serves nobody even while it leads.
+    if (replication_.status) {
+        const ReplicationStatus s = replication_.status();
+        if (s.role == ReplicationStatus::Role::Standby) return serviceUnavailable("{\"status\":\"standby\"}");
+        if (s.journalOnly) return serviceUnavailable("{\"status\":\"witness_leads_nobody_trades\"}");
+    }
     if (ready_.load(std::memory_order_acquire)) {
         if (const char* status = readyCheck_ ? readyCheck_() : nullptr)
             return serviceUnavailable(std::string("{\"status\":\"") + status + "\"}");

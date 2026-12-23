@@ -38,6 +38,7 @@
 #include "Config.h"
 #include "FlatPriceMap.h"
 #include "MoldUDP64.h"  // MOLD_SESSION_BYTES
+#include "ReplicationQuorum.h"  // QuorumPeer
 #include "Types.h"
 #include "Utils.h"
 
@@ -45,6 +46,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <set>
 #include <string>
 #include <unistd.h>   // access(), W_OK
 #include <utility>
@@ -468,6 +470,11 @@ inline void validateGatewayBind(const std::string& bind, bool allowPlaintext,
 // Off unless one of the two is set (docs/HighAvailability.md §11, phase 1). A
 // primary listens for its standby; a standby dials the primary and serves no
 // orders until POST /promote. With both, the node listens once it is promoted.
+//
+// --peers makes it a node of a quorum instead (phase 2): it names the OTHER
+// voting nodes and where this one dials each. Every node listens, starts as a
+// replica, and may be promoted by a vote; --journal-only makes it a witness,
+// which votes and keeps the journal; promoted, it only hands its records on.
 // The link carries the journal, so every order and participant, and
 // OrderEngine speaks no TLS: both ends stay on loopback behind the sidecars in
 // deploy/tls unless --replicate-allow-plaintext, as the order port does.
@@ -476,9 +483,13 @@ struct ReplicationFlags {
     std::string nodeId{};            // --node-id S                (OB_NODE_ID)
     std::string listen{};            // --replicate-listen IP:PORT (OB_REPLICATE_LISTEN)
     std::string standbyOf{};         // --standby-of IP:PORT       (OB_STANDBY_OF)
+    std::string peers{};             // --peers ID=IP:PORT,...     (OB_PEERS)
+    bool journalOnly = false;        // --journal-only             (OB_JOURNAL_ONLY)
     bool allowPlaintext = false;     // --replicate-allow-plaintext
     bool journalWaived = false;      // --no-journal
     bool adminAuthDisabled = false;  // --admin-no-auth
+    bool hasReportStore = false;     // --report-store
+    bool publishes = false;          // --itch-dest
 };
 
 struct ReplicationSettings {
@@ -487,9 +498,12 @@ struct ReplicationSettings {
     uint16_t listenPort = 0;
     std::string primaryIp;   // "": not a standby
     uint16_t primaryPort = 0;
+    std::vector<QuorumPeer> peers;   // the other voters; empty: no quorum
+    bool journalOnly = false;
 
     bool ships() const { return !listenIp.empty(); }
     bool isStandby() const { return !primaryIp.empty(); }
+    bool hasQuorum() const { return !peers.empty(); }
     bool enabled() const { return ships() || isStandby(); }
 };
 
@@ -531,20 +545,53 @@ inline void checkReplicationAddress(const char* flag, const std::string& text, b
     }
 }
 
+// "ID=IPV4:PORT,ID=IPV4:PORT", the voters besides this node.
+inline std::vector<QuorumPeer> parsePeers(const ReplicationFlags& f, const ReplicationSettings& self,
+                                          ConfigValidationResult& result) {
+    std::vector<QuorumPeer> peers;
+    std::set<std::string> ids{self.nodeId}, addresses;
+    const std::string listen = self.listenIp + ":" + std::to_string(self.listenPort);
+    for (size_t at = 0, end; at <= f.peers.size(); at = end + 1) {
+        end = std::min(f.peers.find(',', at), f.peers.size());
+        const std::string item = f.peers.substr(at, end - at);
+        const size_t eq = item.find('=');
+        if (eq == std::string::npos || eq + 1 == item.size()) {
+            result.fail("--peers '" + item + "': expected ID=IPV4:PORT for each other node, "
+                        "separated by commas");
+            continue;
+        }
+        QuorumPeer peer{item.substr(0, eq), {}, 0};
+        checkReplicationId("--peers", peer.nodeId, result);
+        checkReplicationAddress("--peers", item.substr(eq + 1), f.allowPlaintext, 1, peer.host,
+                                peer.port, result);
+        if (peer.nodeId == self.nodeId || item.substr(eq + 1) == listen)
+            result.fail("--peers '" + item + "' is this node: name only the others");
+        else if (!ids.insert(peer.nodeId).second || !addresses.insert(item.substr(eq + 1)).second)
+            result.fail("--peers '" + item + "': that node or address is there twice, and one "
+                        "node would count as two votes");
+        peers.push_back(std::move(peer));
+    }
+    if (peers.size() % 2 != 0)
+        result.fail("--peers names " + std::to_string(peers.size()) + ": the others must be an even "
+                    "number (two, for a cluster of three), so that a majority survives a loss");
+    return peers;
+}
+
 }  // namespace detail
 
 inline ReplicationSettings validateReplication(const ReplicationFlags& f,
                                                ConfigValidationResult& result) {
     ReplicationSettings s;
-    if (f.listen.empty() && f.standbyOf.empty()) {
+    if (f.listen.empty() && f.standbyOf.empty() && f.peers.empty()) {
         const std::pair<const char*, bool> options[] = {
+            {"--journal-only", f.journalOnly},
             {"--cluster-id", !f.clusterId.empty()}, {"--node-id", !f.nodeId.empty()},
             {"--replicate-allow-plaintext", f.allowPlaintext}};
         for (const auto& [flag, isSet] : options) {
             if (isSet) {
                 result.fail(std::string(flag) + " is set but this node replicates nothing: set "
-                            "--replicate-listen (a primary) or --standby-of (a standby), or "
-                            "remove it");
+                            "--replicate-listen (a primary), --standby-of (a standby) or "
+                            "--peers (a node of a quorum), or remove it");
             }
         }
         return s;
@@ -557,13 +604,32 @@ inline ReplicationSettings validateReplication(const ReplicationFlags& f,
                                     s.listenIp, s.listenPort, result);
     detail::checkReplicationAddress("--standby-of", f.standbyOf, f.allowPlaintext, 1,
                                     s.primaryIp, s.primaryPort, result);
+    if (!f.peers.empty()) {
+        if (!f.standbyOf.empty())
+            result.fail("--peers and --standby-of exclude each other: a node of a quorum finds its "
+                        "primary among its peers");
+        if (f.listen.empty())
+            result.fail("--peers needs --replicate-listen: any node may become the primary, and "
+                        "the others dial it there");
+        s.peers = detail::parsePeers(f, s, result);
+    }
+    s.journalOnly = f.journalOnly;
+    if (f.journalOnly && f.peers.empty())
+        result.fail("--journal-only needs --peers: a witness only votes and keeps the journal");
+    // A client whose primary died asks the next one for what it did not hear.
+    if (!f.peers.empty() && !f.journalOnly && !f.hasReportStore)
+        result.fail("--peers needs --report-store: without one, the reports a primary had not "
+                    "delivered when it died are lost to the client that goes on with the next");
+    if (f.journalOnly && (f.hasReportStore || f.publishes))
+        result.fail("--journal-only with --report-store or --itch-dest: a witness has no book to "
+                    "report or publish from");
     if (f.journalWaived) {
         result.fail("--no-journal with replication: the journal is what is replicated; set "
                     "--journal PATH");
     }
-    if (!f.standbyOf.empty() && f.adminAuthDisabled) {
-        result.fail("--admin-no-auth on a standby: POST /promote takes the admin token, so this "
-                    "node could never be promoted; set --admin-token (OB_ADMIN_TOKEN)");
+    if ((!f.standbyOf.empty() || !f.peers.empty()) && f.adminAuthDisabled) {
+        result.fail("--admin-no-auth on a node that can be promoted: POST /promote takes the admin "
+                    "token, so this node could never be promoted; set --admin-token (OB_ADMIN_TOKEN)");
     }
     return s;
 }

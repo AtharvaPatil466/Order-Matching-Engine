@@ -59,7 +59,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 | Headers in `include/` | 76 |
 | Sources in `src/` | 11 (`OrderBook.cpp` and `MatchingEngine.cpp` are each over 3,000 lines) |
 | Binaries | `OrderEngine`, plus `MdSubscriber` (a feed reader) and the research library `OrderMatcherResearch` |
-| TLA+ specifications | 8, plus one trace-validation module; all 8 in `tla.yml` (one, `ReplicatedJournal`, models a design no code implements yet) |
+| TLA+ specifications | 9, plus two trace-validation modules; all 9 in `tla.yml` (`ReplicatedJournal` and `ReplicatedJournalVote` model the quorum that runs with `--peers`) |
 | Tests | `ctest -N` lists them; 715 on macOS at `a48cc27` (§11) |
 
 ---
@@ -112,7 +112,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 
 ## 4. Durability and recovery
 
-> **One node, or one and a warm standby.** Recovery is from the journal on local disk. A standby (§7) follows it asynchronously and is promoted by hand, so it can be missing the last acknowledged orders. A replicated journal that cannot (three nodes, an ack once a record is durable on two, operator-triggered promotion fenced by a durable term) is designed in `docs/HighAvailability.md`, with a phased plan, and its protocol is model-checked (`spec/ReplicatedJournal.tla`, §6); no code implements it.
+> **One node, a pair, or a quorum of three.** Recovery is from the journal on local disk. A standby (§7) follows it asynchronously and is promoted by hand, so it can be missing the last acknowledged orders. With `--peers`, three nodes acknowledge an order once two disks have it, and a promotion, still by hand, wins a vote that takes the old primary's quorum away (`docs/HighAvailability.md` §5, phase 2; §7).
 
 - **Journal.** A CRC-32-checked log of requests with a 48-byte header (magic, version, record size, epoch, what the checkpoint covers, its own CRC). `OrderEngine` syncs it in groups by default (`--journal-sync immediate`: one sync per entry): either way each entry is synced before the order port answers. <!-- claim:gw-durable-ack --> A torn final write is cut and kept in `<journal>.torn`; anything else that does not decode refuses boot. <!-- claim:journal-torn-tail --> A new journal file's directory is synced before its first record.
 - **Term and log index** (journal format v4). Every record carries the index it was given when it was appended, 1 for the first a journal ever held, and it keeps that number across checkpoints, restarts and `kill -9`; replay refuses a gap, a repeat or a term that falls. <!-- claim:journal-log-index --> A checkpoint used to renumber the log from 1. A v3 file is read, and appended to as v3, until the next checkpoint rewrites it as v4; after that no older build reads it (Runbook §2). The term is the node's, durable in `<journal>.term`, never lowered by a crash; a damaged term file, or one below the journal's records, stops the boot. <!-- claim:node-term --> A single node stays at term 1.
@@ -184,7 +184,7 @@ What that leaves:
 - `MatchingEngine.tla`: price-time matching with STP, modify and replace; 2,732,033 distinct states at `MatchingEngine.cfg` (three orders) and 10,637,301 at `MatchingEngineDeep.cfg` (four orders at one price, so a fill reaches a level three deep). Eight broken configurations must fail. <!-- claim:tla-matching-engine -->
 - `Auction.tla` (199,348 distinct), `MpscQueue` (3,672), `EngineConsumer` (323), `SnapshotLocked` (221,140). <!-- claim:tla-concurrency-specs --> The queue property is "nothing invented or duplicated, per-producer FIFO, everything consumed" under sequentially consistent interleavings, not linearizability; the C++ uses weaker atomics.
 - `Oco` (198) and `Risk` (800) model library code the binary never calls. <!-- claim:tla-small-specs -->
-- `ReplicatedJournal` models the replicated journal of `docs/HighAvailability.md`, which no code implements yet: one primary per term, one acker per term, every acked record durable on a quorum and held by every later primary, nothing a deposed primary writes acked in its term, resynced replicas a prefix of the primary. A broken configuration per finding of the deleted replication's audit, and one that commits an older term's record by counting replicas, must fail on its property, and three witnesses must fail too, so promotion, acks after it, a deposed primary's writes and a resync that cuts a suffix are all reached; the deleted `Replication.tla` passed only because its backup could never promote. <!-- claim:tla-replicated-journal -->
+- `ReplicatedJournal` models the replicated journal of `docs/HighAvailability.md`, which runs with `--peers` and whose traces from the chaos runs TLC checks against it: one primary per term, one acker per term, every acked record durable on a quorum and held by every later primary, nothing a deposed primary writes acked in its term, resynced replicas a prefix of the primary. A broken configuration per finding of the deleted replication's audit, and one that commits an older term's record by counting replicas, must fail on its property, and three witnesses must fail too, so promotion, acks after it, a deposed primary's writes and a resync that cuts a suffix are all reached; the deleted `Replication.tla` passed only because its backup could never promote. <!-- claim:tla-replicated-journal -->
 - **Trace validation, first cut.** `TraceValidationTest` runs 300 seeded `OrderBook` flows (limit orders, cancel, modify, replace) and has TLC check each trace against `MatchingEngine.tla`; a reordered sweep is rejected. It covers only what the spec models, drives `OrderBook` directly, and skips without Java.
 - What TLA+ does not give: a refinement proof. The specs model the design at small bounds; the trace check is sampled, not exhaustive.
 - `tla.yml` passed on the pull request at `88b8e32`, trace validation included, with the pinned `v1.7.4` TLC jar. Its first two runs failed for reasons in the workflow, not the specs: the hash first pinned was of a `v1.8.0` pre-release jar that is rebuilt in place, and one check expected a newer TLC's wording. The figures above are from one local run on 2026-11-14 and were reproduced with the pinned jar.
@@ -208,6 +208,8 @@ What that leaves:
   - Without a quorum requests wait, up to a limit for each session and one for all; past it they are refused, and `/readyz` says `no_quorum`. <!-- claim:uncommitted-bounded -->
   - A primary that has heard a newer term refuses every request, answers nothing that was waiting, sends nothing more and ends with exit code 75. <!-- claim:deposed-silent -->
   - A replica applies, reports and checkpoints only committed records, and is never cut below them. After a vote it opens only once its new term's first record is committed. <!-- claim:replica-committed-only -->
+  - `--peers` names the other two nodes and `--journal-only` makes a node a witness; an even, repeated, half-given or unsafe set refuses to boot. <!-- claim:quorum-flags-refused --> The Runbook's procedures run on three real nodes: with two gone no order is acknowledged and one node back releases it, and a hung primary that was replaced exits 75 and follows. <!-- claim:quorum-rehearsed -->
+  - `scripts/chaos_ha.sh` puts three nodes under load, kills, stops, cuts off and slows them, stalls their disks and promotes under them; then it checks everything the clients were told against every node's files, and TLC checks every node's trace against `spec/ReplicatedJournalVote.tla`. CI runs five minutes of it on every push and an hour of new seeds each night. The same checker fails the asynchronous pair.
 - **Docker.** The image loads `config/engine.conf.example` and journals to a volume; compose publishes TLS only: order entry on 9443 and, on the host's loopback, the admin port on 8443, both through its `tls-sidecar` service, which runs as uid 10001 in the engine's network namespace; the engine's own 9001 and 8080 stay on loopback there. CI's compose job (`scripts/compose_smoke.sh`) starts the shipped file, trades over TLS, finds 9001 and 8080 closed from the host and from another container, and rotates the certificate.
 - **Runbook.** `docs/Runbook.md`. A CI job, `runbook-smoke`, runs its bash blocks; it passed on the pull request at `88b8e32`.
 
@@ -344,7 +346,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 
 **Lane ha** (high availability; the design and its model: `docs/HighAvailability.md` §13)
 1. Replication is to be hand-written and held to `spec/ReplicatedJournal.tla`, not taken from NuRaft or braft: the journal is already the engine's total order with its own durability rules. **Confirmed by the author, 2026-12-22.**
-2. Three nodes, the third a journal-only witness that votes and stores the journal but never leads. **Confirmed by the author, 2026-12-23.**
+2. Three nodes, the third a journal-only witness that votes and stores the journal and never trades. It may lead only to hand its records to an engine (a later decision of the same day, lane protocol 8). **Confirmed by the author, 2026-12-23.**
 3. The operator triggers a promotion (`POST /promote`, which runs a vote); automatic elections are an optional last phase. Safety does not depend on the trigger: the model promotes any node at any moment. **Confirmed by the author, 2026-12-23.**
 4. An ack waits until the record is durable on the primary and on one of two replicas; a primary without a quorum stops acking and never falls back to asynchronous replication by itself. **Confirmed by the author, 2026-12-23.**
 5. A primary that hears of a newer term halts its order port and restarts as a replica, rather than rolling its book back. **Confirmed by the author, 2026-12-23.**
@@ -431,6 +433,16 @@ Each lane of this round chose a rule where the review did not settle one. They a
 9. After a vote is won, `POST /promote` still answers false until a quorum has the new term's first record (up to 5 s for each call), and is asked again. The node opens nothing in between.
 10. A session that waits longer than the idle timeout (60 s) is closed if it sends nothing, or if it has reached its 256 waiting answers and is no longer read, as with a stalled disk today. Its orders stand and commit if a quorum comes back; it learns of them from its report stream.
 
+**Lane chaos** (phase 2: flags, faults, checker, traces)
+1. With a witness, a failover can take two promotions: the witness often has the last acknowledged order before the other engine does, and the vote rightly refuses that engine. The witness is then promoted to hand its records on, and the engine after it. **Confirmed by the author, 2026-12-23**, both started by the operator. While a witness leads it is called `leading-witness`, never `primary`, and its `/readyz` is 503, so nothing routes orders to it.
+2. `POST /promote` in a quorum asks for no confirmation phrase and does not refuse while the old primary is connected: the vote decides.
+3. `--peers` lists the other nodes, not all of them, so a node cannot be given a list that leaves out who it is.
+4. The number of nodes must be odd. Two would stop at the loss of either.
+5. The fault proxy never reorders within a connection, because TCP does not. `QuorumModelTest` covers reordered messages.
+6. The faults act on processes on one host, through loopback, not on containers: a stall, a signal and a cut are then exact in time, and the run needs no privileges. Clock jumps are not injected; the protocol reads no wall clock.
+7. A commit index may be behind what could be committed. The model's `Commit` allows it, as every implementation does.
+8. When a checkpoint has passed a node that was down, the chaos harness replaces it with a copy of the primary, as the Runbook has an operator do until phase 4, and says how often. Such a node keeps its own term file, because a copy of the primary's would forget whom it voted for.
+
 ---
 
 ## 10. Known gaps
@@ -503,7 +515,7 @@ Open on this commit.
 - Trace validation is sampled, limited to limit orders and their amendments, and drives `OrderBook` only.
 
 **High availability (lane ha)**
-- Losing a host stops trading until its warm standby is promoted by hand, or, without one, until the journal is recovered on another machine; orders acknowledged and not yet shipped are lost, and nothing but the operator stops an old primary. The replicated journal that would remove this is designed in `docs/HighAvailability.md` (phases 0 to 5, each sized for one lane) and only its protocol is model-checked, at three nodes and journals of one or two records. Phase 0, which makes one node's journal replicable, and phase 1, the warm standby, are built.
+- Losing the primary's host stops trading until somebody promotes another node: nothing elects one by itself. In a quorum (`--peers`) no acknowledged order is lost by it, and with a witness it can take two promotions (Runbook §10). In a pair, orders acknowledged and not yet shipped are lost and nothing but the operator stops the old primary. Without either, trading stops until the journal is recovered on another machine. A client is not told which node is the primary, and a node behind a checkpoint, or new, is copied by hand (phases 3 to 5 of `docs/HighAvailability.md`).
 
 **Research**
 - The BCS paper's Exp 4 does not reproduce on the current engine, and its headline is gross of fees (§8).

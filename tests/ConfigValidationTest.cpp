@@ -353,6 +353,70 @@ void test_replication() {
     PASS();
 }
 
+// Lane chaos: --peers and --journal-only, the three nodes of phase 2.
+void test_quorum_flags() {
+    SECTION("quorum flags: an odd cluster, every peer named once, never with --standby-of");
+    const ReplicationFlags node{.clusterId = "venue-1", .nodeId = "node-a",
+                                .listen = "127.0.0.1:30400",
+                                .peers = "node-b=127.0.0.1:30401,node-c=127.0.0.1:30402",
+                                .hasReportStore = true};
+    const auto refused = [](ReplicationFlags f, const char* want) {
+        ConfigValidationResult r;
+        validateReplication(f, r);
+        expectError(r, want);
+    };
+    const auto with = [&](auto change) {
+        ReplicationFlags f = node;
+        change(f);
+        return f;
+    };
+    ConfigValidationResult r;
+    ReplicationSettings s = validateReplication(node, r);
+    assert(r.ok && s.enabled() && s.hasQuorum() && !s.isStandby() && !s.journalOnly);
+    assert(s.peers.size() == 2 && s.peers[0].nodeId == "node-b" && s.peers[0].host == "127.0.0.1" &&
+           s.peers[0].port == 30401 && s.peers[1].nodeId == "node-c" && s.peers[1].port == 30402);
+    s = validateReplication(with([](auto& f) { f.journalOnly = true; f.hasReportStore = false; }), r);
+    assert(r.ok && s.journalOnly);
+
+    refused(with([](auto& f) { f.standbyOf = "127.0.0.1:30401"; }), "--peers and --standby-of");
+    refused(with([](auto& f) { f.listen = ""; }), "--replicate-listen");
+    refused({.clusterId = "venue-1", .nodeId = "node-a", .listen = "127.0.0.1:30400",
+             .journalOnly = true}, "--journal-only");
+    refused({.journalOnly = true}, "--journal-only");
+    // Two voters lose their quorum with either one: no better than phase 1, and it looks it.
+    refused(with([](auto& f) { f.peers = "node-b=127.0.0.1:30401"; }), "an even number");
+    refused(with([](auto& f) { f.peers += ",node-d=127.0.0.1:30403"; }), "an even number");
+    // A node counted twice would be a quorum of one.
+    refused(with([](auto& f) { f.peers = "node-b=127.0.0.1:30401,node-b=127.0.0.1:30402"; }), "twice");
+    refused(with([](auto& f) { f.peers = "node-b=127.0.0.1:30401,node-c=127.0.0.1:30401"; }), "twice");
+    refused(with([](auto& f) { f.peers = "node-a=127.0.0.1:30401,node-c=127.0.0.1:30402"; }), "this node");
+    refused(with([](auto& f) { f.peers = "node-b=127.0.0.1:30400,node-c=127.0.0.1:30402"; }), "this node");
+    for (const char* bad : {"node-b", "node-b=", "=127.0.0.1:30401", "node-b=127.0.0.1:0", "node b=127.0.0.1:1",
+                            "node-b=localhost:30401", "", "node-c=127.0.0.1:30402,"})
+        refused(with([&](auto& f) { f.peers = std::string(bad) + ",node-c=127.0.0.1:30402"; }), "--peers");
+    refused(with([](auto& f) { f.peers = "node-b=192.0.2.1:9100,node-c=127.0.0.1:30402"; }), "is not loopback");
+    ConfigValidationResult open;
+    validateReplication(with([](auto& f) {
+        f.peers = "node-b=192.0.2.1:9100,node-c=127.0.0.1:30402";
+        f.allowPlaintext = true;
+    }), open);
+    assert(open.ok);
+    // Promotion takes the token, a witness's too: it may lead to hand its records on.
+    refused(with([](auto& f) { f.adminAuthDisabled = true; }), "--admin-no-auth");
+    refused(with([](auto& f) {
+        f.adminAuthDisabled = f.journalOnly = true;
+        f.hasReportStore = false;
+    }), "--admin-no-auth");
+    refused(with([](auto& f) { f.journalWaived = true; }), "--no-journal");
+    // A witness has no book: nothing to report or publish.
+    refused(with([](auto& f) { f.journalOnly = true; }), "a witness has no book");
+    refused(with([](auto& f) { f.journalOnly = f.publishes = true; f.hasReportStore = false; }),
+            "a witness has no book");
+    // Every other node may be the primary a client resumes with.
+    refused(with([](auto& f) { f.hasReportStore = false; }), "--peers needs --report-store");
+    PASS();
+}
+
 int main() {
     std::cout << "\n═══ Config Validation (P3-7) Tests ═══\n\n";
 
@@ -371,6 +435,7 @@ int main() {
     test_gateway_bind();
     test_journal_sync();
     test_replication();
+    test_quorum_flags();
 
     std::cout << "\n─── Results: " << passed << " passed ───\n";
     std::cout << "\nAll config validation tests passed.\n\n";

@@ -87,7 +87,7 @@ All endpoints are on OrderEngine's admin port (`src/main.cpp:474`).
 
 ## Formal Verification
 
-8 TLA+ specifications model parts of the engine at small bounds. None is linked to the C++ by a refinement proof. Five model code `OrderEngine` runs; `Oco.tla` and `Risk.tla` model library code it never calls; `ReplicatedJournal.tla` models a replication design ([HighAvailability.md](HighAvailability.md)) that no code implements yet. See [Verification.md](Verification.md) ("Scope") for what each checks and covers.
+9 TLA+ specifications model parts of the engine at small bounds. None is linked to the C++ by a refinement proof. Five model code `OrderEngine` runs; `Oco.tla` and `Risk.tla` model library code it never calls; `ReplicatedJournal.tla` and `ReplicatedJournalVote.tla` model the quorum that runs with `--peers` ([HighAvailability.md](HighAvailability.md)), and the traces of the chaos runs are checked against them. See [Verification.md](Verification.md) ("Scope") for what each checks and covers.
 
 | Component | Spec File | Invariants Verified |
 |-----------|-----------|-------------------|

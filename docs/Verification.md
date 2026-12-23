@@ -6,9 +6,9 @@
 
 > **Library-only specs**: Oco.tla · Risk.tla — each verified with a broken-variant sanity check (TLC finds a violation in under 1,000 states); 198 and 800 distinct states. They model code `OrderEngine` never calls (see Scope) <!-- claim:tla-small-specs -->
 
-> **ReplicatedJournal.tla** (the replicated journal of [HighAvailability.md](HighAvailability.md) §5; the code is `QuorumCore`): zero violations at `ReplicatedJournal.cfg` (265,440 distinct states) and `ReplicatedJournalTerms.cfg` (579,685), and, run by hand, `ReplicatedJournalDeep.cfg` (13,469,529) · each of six broken cfgs, one per finding of the deleted replication's audit and one that commits an older term's record by count, fails on its property, and each of three witnesses fails, so promotion, acks after it, a deposed primary's writes and a resync that cuts a suffix are all reached · checked by CI on every push <!-- claim:tla-replicated-journal -->
+> **ReplicatedJournal.tla** (the replicated journal of [HighAvailability.md](HighAvailability.md) §5; the code is `QuorumCore`): zero violations at `ReplicatedJournal.cfg` (301,500 distinct states) and `ReplicatedJournalTerms.cfg` (579,685), and, run by hand, `ReplicatedJournalDeep.cfg` (15,672,623) · each of six broken cfgs, one per finding of the deleted replication's audit and one that commits an older term's record by count, fails on its property, and each of three witnesses fails, so promotion, acks after it, a deposed primary's writes and a resync that cuts a suffix are all reached · checked by CI on every push <!-- claim:tla-replicated-journal -->
 
-> **ReplicatedJournalVote.tla** (the same model with the vote taken in steps: asked for, granted one node at a time, counted late, terms heard without a vote, and a witness that may lead to hand its records over): zero violations at `ReplicatedJournalVote.cfg` (1,009,392 distinct states), `ReplicatedJournalVoteTerms.cfg` (1,370,749), and with a witness `ReplicatedJournalVoteHandover.cfg` (3,043,367) and `ReplicatedJournalVoteHandover2.cfg` (1,857,940) · its five broken cfgs (two votes in a term, a vote forgotten by a restart, a vote for any journal, a vote counted after its term, a witness that trades) and two cfgs that show what is reached (an ack after a vote, a handover) each fail on their property · run by hand on 2026-12-23
+> **ReplicatedJournalVote.tla** (the same model with the vote taken in steps: asked for, granted one node at a time, counted late, terms heard without a vote, and a witness that may lead to hand its records over): zero violations at `ReplicatedJournalVote.cfg` (1,158,086 distinct states), `ReplicatedJournalVoteTerms.cfg` (1,370,749), and with a witness `ReplicatedJournalVoteHandover.cfg` (3,043,367) and `ReplicatedJournalVoteHandover2.cfg` (2,154,998) · its five broken cfgs (two votes in a term, a vote forgotten by a restart, a vote for any journal, a vote counted after its term, a witness that trades) and two cfgs that show what is reached (an ack after a vote, a handover) each fail on their property · checked by CI on every push · three real nodes' traces are checked against it ("Trace validation of the quorum" below)
 
 ## Scope: what each spec models, and whether OrderEngine runs it
 
@@ -331,7 +331,7 @@ without its uncross. Now `Halted` resumes only to the state it was halted
 from (or the session ends), `NoReopenAfterClose` is in `Auction.cfg`, and
 `AuctionBrokenHalt.cfg` puts the detour back and must fail it.
 
-## ReplicatedJournal.tla (a design, no engine code)
+## ReplicatedJournal.tla (`OrderEngine --peers`)
 
 ### What it models
 
@@ -340,7 +340,7 @@ The protocol of [HighAvailability.md](HighAvailability.md) §5: a term-fenced qu
 - `Write`: a primary writes a record and applies it to its book (journal first), releasing nothing yet.
 - `Sync`: a node syncs everything written (group commit); a replica then acknowledges the highest index that is both synced and known to match its primary.
 - `Ship(p, r, k)`: primary `p` sends record `k` to `r`. A replica in a newer term refuses and `p` steps down (and restarts); otherwise `r` adopts the term, checks it holds record `k - 1` from the same term, and if its record at `k` differs, cuts its journal there (durably) and takes `p`'s. `p` may send any record of its journal at any time, which covers a message delayed or repeated within its term.
-- `Commit`: a primary commits through the highest record of its own term that is synced on itself and acknowledged by enough replicas for a quorum, and releases (acks) everything up to it.
+- `Commit`: a primary commits through the highest record of its own term that is synced on itself and acknowledged by enough replicas for a quorum, or through any earlier one, since it hears of an acknowledgement after it was given. It releases (acks) everything up to there.
 - `Apply`: a replica's book takes the next committed record.
 - `Elect(c)`: `c` is promoted to a new term by a quorum that durably moves to it, each member's journal no more up to date than `c`'s. Any node, at any moment, while the old primary runs or not: who triggers it is not modelled and not trusted. A primary among the voters steps down and restarts.
 - `Restart(n)`: a crash; the synced journal and the term survive, nothing else.
@@ -372,45 +372,45 @@ Each broken cfg checks only the property it targets, so its failure is that prop
 
 ### Last run
 
-One run on 2026-12-22 of the files in this tree, through `spec/check.sh` (pinned `v1.7.4` jar, TLC 2.19, deadlock check on, `-workers auto`) on the Apple Silicon dev box (M3 Pro, 11 cores). Every cfg uses `SYMMETRY Perms` (the three nodes are interchangeable and every property is symmetric).
+One run on 2026-12-23 of the files in this tree, through `spec/check.sh` (pinned `v1.7.4` jar, TLC 2.19, deadlock check on, `-workers auto`) on the Apple Silicon dev box (M3 Pro, 11 cores). Every cfg uses `SYMMETRY Perms` (the three nodes are interchangeable and every property is symmetric).
 
 ```
 ReplicatedJournal.cfg
 CONSTANTS Nodes = {n1, n2, n3}, MaxTerm = 2, MaxLen = 2, BUG = "none"
 Model checking completed. No error has been found.
-1790598 states generated, 265440 distinct states found, 0 states left on queue.
+2052724 states generated, 301500 distinct states found, 0 states left on queue.
 The depth of the complete state graph search is 26.
-Finished in 04s   (exit 0)
+Finished in 03s   (exit 0)
 
 ReplicatedJournalTerms.cfg
 CONSTANTS Nodes = {n1, n2, n3}, MaxTerm = 4, MaxLen = 1, BUG = "none"
 Model checking completed. No error has been found.
-3530922 states generated, 579685 distinct states found, 0 states left on queue.
+3533667 states generated, 579685 distinct states found, 0 states left on queue.
 The depth of the complete state graph search is 31.
-Finished in 06s   (exit 0)
+Finished in 05s   (exit 0)
 
 ReplicatedJournalDeep.cfg
 CONSTANTS Nodes = {n1, n2, n3}, MaxTerm = 3, MaxLen = 2, BUG = "none"
 Model checking completed. No error has been found.
-93088499 states generated, 13469529 distinct states found, 0 states left on queue.
-The depth of the complete state graph search is 35.
-Finished in 02min 51s   (exit 0)
+108462621 states generated, 15672623 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 34.
+Finished in 03min 23s   (exit 0)
 ```
 
 | Cfg | Bound | TLC result | Distinct states | Exit |
 |---|---|---|---:|---:|
-| `ReplicatedJournal.cfg` | terms 1–2, 2 records | No error; complete, depth 26 | 265,440 | 0 |
+| `ReplicatedJournal.cfg` | terms 1–2, 2 records | No error; complete, depth 26 | 301,500 | 0 |
 | `ReplicatedJournalTerms.cfg` | terms 1–4, 1 record | No error; complete, depth 31 | 579,685 | 0 |
-| `ReplicatedJournalDeep.cfg` | terms 1–3, 2 records | No error; complete, depth 35 | 13,469,529 | 0 |
-| `ReplicatedJournalBrokenFence.cfg` | terms 1–2, 2 records | `DeposedCannotAck` violated, 8-state trace | 15,188 (at stop) | 12 |
-| `ReplicatedJournalBrokenOldStream.cfg` | terms 1–2, 2 records | `AckedSurvives` violated, 11-state trace | 10,855 (at stop) | 12 |
-| `ReplicatedJournalBrokenAck.cfg` | terms 1–2, 2 records | `AckedOnQuorum` violated, 6-state trace | 203 (at stop) | 12 |
-| `ReplicatedJournalBrokenResync.cfg` | terms 1–2, 2 records | `ResyncedPrefix` violated, 7-state trace | 365 (at stop) | 12 |
-| `ReplicatedJournalBrokenEpoch.cfg` | terms 1–2, 2 records | `OneAckerPerTerm` violated, 12-state trace | 75,415 (at stop) | 12 |
-| `ReplicatedJournalBrokenOldTerm.cfg` | terms 1–4, 1 record | `AckedSurvives` violated, 10-state trace | 26,097 (at stop) | 12 |
-| `ReplicatedJournalWitnessFailover.cfg` | terms 1–2, 2 records | `NoAckAfterFailover` violated, 7-state trace | 805 (at stop) | 12 |
-| `ReplicatedJournalWitnessDeposed.cfg` | terms 1–2, 2 records | `NoLateWrite` violated, 4-state trace | 128 (at stop) | 12 |
-| `ReplicatedJournalWitnessResync.cfg` | terms 1–2, 2 records | `NoDivergentSuffixCut` violated, 6-state trace | 309 (at stop) | 12 |
+| `ReplicatedJournalDeep.cfg` | terms 1–3, 2 records | No error; complete, depth 34 | 15,672,623 | 0 |
+| `ReplicatedJournalBrokenFence.cfg` | terms 1–2, 2 records | `DeposedCannotAck` violated, 8-state trace | 12,709 (at stop) | 12 |
+| `ReplicatedJournalBrokenOldStream.cfg` | terms 1–2, 2 records | `AckedSurvives` violated, 10-state trace | 9,842 (at stop) | 12 |
+| `ReplicatedJournalBrokenAck.cfg` | terms 1–2, 2 records | `AckedOnQuorum` violated, 6-state trace | 187 (at stop) | 12 |
+| `ReplicatedJournalBrokenResync.cfg` | terms 1–2, 2 records | `ResyncedPrefix` violated, 7-state trace | 319 (at stop) | 12 |
+| `ReplicatedJournalBrokenEpoch.cfg` | terms 1–2, 2 records | `OneAckerPerTerm` violated, 12-state trace | 86,105 (at stop) | 12 |
+| `ReplicatedJournalBrokenOldTerm.cfg` | terms 1–4, 1 record | `AckedSurvives` violated, 10-state trace | 24,075 (at stop) | 12 |
+| `ReplicatedJournalWitnessFailover.cfg` | terms 1–2, 2 records | `NoAckAfterFailover` violated, 7-state trace | 939 (at stop) | 12 |
+| `ReplicatedJournalWitnessDeposed.cfg` | terms 1–2, 2 records | `NoLateWrite` violated, 5-state trace | 176 (at stop) | 12 |
+| `ReplicatedJournalWitnessResync.cfg` | terms 1–2, 2 records | `NoDivergentSuffixCut` violated, 6-state trace | 278 (at stop) | 12 |
 
 The broken and witness cfgs use `ReplicatedJournal.cfg`'s bound, except `ReplicatedJournalBrokenOldTerm.cfg`, which uses `ReplicatedJournalTerms.cfg`'s; their distinct-state count is where TLC stopped, which varies with worker scheduling.
 
@@ -418,14 +418,22 @@ The broken and witness cfgs use `ReplicatedJournal.cfg`'s bound, except `Replica
 
 At `ReplicatedJournal.cfg` (terms 1–2, two records) one promotion can happen, while the first primary is alive, partitioned or crashed, and any of the three nodes can be promoted; both records can be written in either term, so a deposed primary can write after the election, and a replica can hold a record of term 1 that the term-2 primary cuts. `ReplicatedJournalTerms.cfg` (terms 1–4, one record) adds up to three promotions: a node deposed and re-elected, a term skipped, a record of term 1 carried by a later primary. `ReplicatedJournalDeep.cfg` (terms 1–3, two records) has two promotions and two records, and takes about three minutes on the 11-core dev box, too long for a required check.
 
-**Why `ReplicatedJournalTerms.cfg` has four terms.** Committing a record of an older term by counting the replicas that hold it (Raft §5.4.2, "Figure 8") loses an acked record only with four terms: the record is written in term 1, another node writes in term 2, the first is re-elected in term 3 and commits the term-1 record by count, and the term-2 node is elected in term 4 and cuts it. With `BUG = "commit_old_term"` the spec passes `ReplicatedJournal.cfg` (two terms; 528,019 distinct), passes terms 1–3 with one record (143,605), and fails at four terms with one record (`ReplicatedJournalBrokenOldTerm.cfg`, that trace, in about a second). It was not run at terms 1–3 with two records (`ReplicatedJournalDeep.cfg`'s bound): an earlier attempt was stopped unfinished, so whether two records let it fail in three terms is not known. So the second CI bound is four terms with one record, which is cheap.
+**Why `ReplicatedJournalTerms.cfg` has four terms.** Committing a record of an older term by counting the replicas that hold it (Raft §5.4.2, "Figure 8") loses an acked record only with four terms: the record is written in term 1, another node writes in term 2, the first is re-elected in term 3 and commits the term-1 record by count, and the term-2 node is elected in term 4 and cuts it. With `BUG = "commit_old_term"` the spec passes `ReplicatedJournal.cfg` (two terms; 532,881 distinct), passes terms 1–3 with one record (143,605), and fails at four terms with one record (`ReplicatedJournalBrokenOldTerm.cfg`, that trace, in about a second). It was not run at terms 1–3 with two records (`ReplicatedJournalDeep.cfg`'s bound): an earlier attempt was stopped unfinished, so whether two records let it fail in three terms is not known. So the second CI bound is four terms with one record, which is cheap.
 
 ### What it does NOT show
 
-- Anything about the C++: no code implements the design. Phase 2 of the plan adds trace validation of the implementation against this spec.
+- Anything about the C++ by itself: trace validation (below) checks the runs that were made, not every run.
 - Liveness: that a promotion eventually succeeds, or that a replica catches up.
 - Anything at scale: three nodes; two terms with two records, four terms with one, and three terms with two by hand.
 - The report store, market data, checkpoints and snapshot transfer, membership change, and client behaviour, which the design covers in prose ([HighAvailability.md](HighAvailability.md) §5.5–§7).
+
+### Trace validation of the quorum
+
+With `OB_REPLICATION_TRACE` set, a node writes a line for each protocol step it takes. `spec/replication_trace.py` puts three nodes' files in one order, each line after what caused it (host clock where nothing did), and TLC runs `spec/TraceReplicatedJournal.tla`, in which a step fires only as the `ReplicatedJournalVote.tla` action the line names, with its arguments. A step the spec cannot take stops TLC. A run is cut into windows of 40 lines, numbered from their own smallest index; each must end in the state the next begins in, so together they are one behaviour. `scripts/chaos_ha.sh` does this after every run: seed 2's five minutes of faults are 89,238 lines, and all are steps of the spec (2026-12-23, on the dev box).
+
+Its self-test (in `tla.yml`) takes a hand-written run with a deposed primary, a cut, three kills and a replaced node, and must refuse 20 falsified copies, among them a commit nobody acknowledged, a vote for a shorter journal, a cut that was not made, a restart in an older term and a witness that writes an order.
+
+**What it does not show.** Only steps the code says it took: a step that leaves no line is caught when a later line disagrees with it. A kill can lose the last line, so what the restart reports, its length and term, supplies that step. A node replaced with a copy of the primary's journal (the harness does it when a checkpoint has passed a node, writes a `Copy` line and counts it in the summary) is taken as that primary sending it every record. A message delivered after its sender stepped down is taken as delivered before. The invariants about acknowledged records start again in each window.
 
 ## Spec Files
 
@@ -448,8 +456,9 @@ At `ReplicatedJournal.cfg` (terms 1–2, two records) one promotion can happen, 
 | `spec/Oco.cfg` / `spec/OcoBroken.cfg` | Config + broken variant |
 | `spec/Risk.tla` | Risk limit enforcement, two tiers: one Firm over Traders T1, T2. Library only |
 | `spec/Risk.cfg` / `spec/RiskBroken.cfg` | Config + broken variant |
-| `spec/ReplicatedJournal.tla` | The replicated journal of HighAvailability.md: a design, no engine code (section above) |
+| `spec/ReplicatedJournal.tla` | The replicated journal of HighAvailability.md (section above) |
 | `spec/ReplicatedJournal.cfg`, `spec/ReplicatedJournalTerms.cfg` | The two bounds CI checks |
+| `spec/TraceReplicatedJournal.tla`, `spec/replication_trace.py` | Trace validation: `ReplicatedJournalVote.tla` constrained to follow three nodes' traces |
 | `spec/ReplicatedJournalDeep.cfg` | The deeper bound, run by hand |
 | `spec/ReplicatedJournalBroken*.cfg` | Six non-vacuity variants, one per audit finding and one for the own-term commit rule; CI requires each to fail on its property |
 | `spec/ReplicatedJournalWitness*.cfg` | Three witnesses; CI requires each invariant to fail |

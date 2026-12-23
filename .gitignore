@@ -59,6 +59,7 @@ graphify-out/
 # scripts/soak_test.sh output
 /soak_results/
 /failover_results/
+/chaos_results/
 
 # Certificates and keys for docker-compose.yml, never committed.
 /certs/

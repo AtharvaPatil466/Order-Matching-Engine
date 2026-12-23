@@ -84,7 +84,8 @@ struct QuorumOptions {
     std::function<void()> syncJournal;   // as ReplicationShipperOptions'
     std::chrono::milliseconds peerTimeout{10000};
     std::chrono::milliseconds minBackoff{50};
-    std::chrono::milliseconds maxBackoff{2000};
+    // Short: after a vote the new primary has no quorum until a replica finds it.
+    std::chrono::milliseconds maxBackoff{500};
     // How long requestPromotion asks before it gives up. No safety rests on it.
     std::chrono::milliseconds voteTimeout{5000};
 };

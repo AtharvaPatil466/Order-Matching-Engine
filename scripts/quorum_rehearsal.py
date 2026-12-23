@@ -178,7 +178,7 @@ def rehearse(nodes: list) -> None:
         fail(f"after the move the book holds {a.bids()} of 3")
     place(a, 4)
     until("all three level", lambda: level(a, b, c))
-    if c.view()["role"] != "witness" or c.ask("/promote", b"")[0] != 409:
+    if c.view()["role"] != "witness":
         fail("node-c is not a witness")
     print("  ok  1. the pair is a quorum of three, with its book", flush=True)
 

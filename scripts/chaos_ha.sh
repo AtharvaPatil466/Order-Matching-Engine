@@ -86,12 +86,19 @@ traces() {   # NAME
 #                             old one never stepped down (not_settled)
 #   voter-stays-with-old      a voter kept following the primary it had voted
 #                             out, so the new one had no quorum for up to 10 s
+# Seed 2, 100 s, a witness:
+#   witness-ahead             the witness alone had the last orders, and with the
+#                             old primary gone nobody could be promoted
 regress() {
     local name=regress-two-primaries-after-heal-and-voter-stays-with-old
     SECONDS_OF_FAULTS=100 run "$name" 1 "$@" || return 1
     # The harness asks again, so the second would pass unseen: here it may not.
     grep -q '^votes won with no quorum yet (asked again): 0$' "$OUT/$name/summary.txt" ||
         { echo "FAIL: $name: a node won a vote and then waited for a quorum" >&2; return 1; }
+    name=regress-witness-ahead
+    SECONDS_OF_FAULTS=100 run "$name" 2 "$@" || return 1
+    grep -q 'handed its records on [1-9]' "$OUT/$name/summary.txt" ||
+        { echo "FAIL: $name: the witness was never ahead, so this run shows nothing" >&2; return 1; }
 }
 
 nightly() {

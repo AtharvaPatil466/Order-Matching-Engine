@@ -1567,7 +1567,8 @@ lacks that order and is refused: `node-c: its journal ends at ...: what it lacks
 may be committed`, where node-c is the witness. Two promotions then take the place
 of one. The old primary is not needed, nor its disk.
 
-1. **Promote the witness.** `POST /promote` on its admin port answers
+1. **Promote the witness**, and only after that refusal: beside a primary that
+   trades, it would take over and stop the venue. `POST /promote` on its admin port answers
    `{"promoted":true,"term":T,"trading":false,...}`. It now leads only to hand its
    records on. **Nobody trades yet**: it has no order port, `/replication` says
    `"role":"leading-witness"` and its `/readyz` stays 503

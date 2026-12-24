@@ -1246,7 +1246,7 @@ record; so does a store written by a build with another report layout.
 |---|---|---|
 | Process exits at start | The `FATAL` line on stderr | Each names its cause and the fix: §3 for flags and config, §8 for the order port, §7 for the journal |
 | An acked order is not on `/book` | The execution reports the client received | A reject decided while matching still answers Ack; the outcome follows as an `OrderUpdateNotification` (§8) |
-| `OrderEngine` probes refused for a long time after a restart | Journal size | Replay runs before the admin port opens; check `JournalReplayCLI --stats` on a copy |
+| `OrderEngine` probes refused for a long time after a restart | Journal size, `--report-store` and `--itch-store` size | Replay runs before the admin port opens, and so does a check of every record in both stores; check `JournalReplayCLI --stats` on a copy. A build without the CRC instructions makes it over 50 times slower (`docs/BUILD.md`; configure warns) |
 | `[Journal] HALTED: ... failed`, every request answered `JournalHalted` | Disk space, I/O errors | §7 "Write failures": fix the disk and restart |
 | `[Journal] REFUSING TO APPEND` | The repair line in the message | §7; keep a copy of the file before truncating |
 | Clients cannot connect, or their TLS handshake fails | stunnel's log; `openssl s_client -connect HOST:9443` | §8, "TLS on the order port": the sidecar down, a certificate expired or not naming the host clients dial, or mTLS on without a client certificate |

@@ -23,11 +23,12 @@ COPY . .
 #   docker build --build-arg OB_ARCH=x86-64-v2 .
 # Empty picks the baseline for the architecture actually being built, so an
 # arm64 build (a dev box running docker compose) does not try an x86 -march.
+# +crc: plain armv8-a leaves out the CRC32-C instructions the checksums use.
 ARG OB_ARCH=
 RUN ARCH="$OB_ARCH"; \
     if [ -z "$ARCH" ]; then \
         case "$(uname -m)" in \
-            aarch64|arm64) ARCH=armv8-a ;; \
+            aarch64|arm64) ARCH=armv8-a+crc ;; \
             *)             ARCH=x86-64-v3 ;; \
         esac; \
     fi; \

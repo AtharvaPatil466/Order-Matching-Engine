@@ -652,6 +652,24 @@ start (`[Engine] FATAL: <n> journal entries ... could not be replayed`). Under
 `--replay-legacy-journal` on a legacy journal it warns and starts instead. A
 cancel that finds no order is not a refusal.
 
+### Before the disk fills
+
+A full disk halts trading (below), so the engine watches the disks it writes to.
+`journalDiskFreeBytes`, and with those features on `reportStoreDiskFreeBytes`
+and `itchStoreDiskFreeBytes`, are what is left on each:
+
+```bash
+curl -sf -H "Authorization: Bearer $OB_ADMIN_TOKEN" http://127.0.0.1:8080/metrics \
+    | grep '"journalDiskFreeBytes":[1-9]'
+```
+
+Below 10% free it prints `[Disk] LOW: ...` once, sends a critical webhook alert
+and logs `disk_low`; it does so again only after 15% was free in between. 0 also
+means that the disk could not be asked. The engine frees nothing by itself
+except the journal at its checkpoints, and a checkpoint writes the new journal
+before it drops the old one. The report store and `--itch-store` only grow: §8
+says how to start new ones.
+
 ### Write failures
 
 If a write, flush or sync of the journal fails (a full disk, for one), the
@@ -1432,6 +1450,7 @@ record; so does a store written by a build with another report layout.
 | An acked order is not on `/book` | The execution reports the client received | A reject decided while matching still answers Ack; the outcome follows as an `OrderUpdateNotification` (§8) |
 | `OrderEngine` probes refused for a long time after a restart | Journal size, `--report-store` and `--itch-store` size | Replay runs before the admin port opens, and so does a check of every record in both stores; check `JournalReplayCLI --stats` on a copy. A build without the CRC instructions makes it over 50 times slower (`docs/BUILD.md`; configure warns) |
 | `[Journal] HALTED: ... failed`, every request answered `JournalHalted` | Disk space, I/O errors | §7 "Write failures": fix the disk and restart |
+| `[Disk] LOW: ...` | `df -h` on the directory it names | §7 "Before the disk fills": free space before it is full |
 | `[Journal] REFUSING TO APPEND` | The repair line in the message | §7; keep a copy of the file before truncating |
 | Clients cannot connect, or their TLS handshake fails | stunnel's log; `openssl s_client -connect HOST:9443` | §8, "TLS on the order port": the sidecar down, a certificate expired or not naming the host clients dial, or mTLS on without a client certificate |
 | Compose: `engine-primary` restarting after an upgrade: `not writable by this process (uid 10002`, `opening it for writing failed`, or `cannot open credentials file: ... (Permission denied)` | Who owns the volume and the file | The engine is no longer root: the one-time `chown` of §11, "The engine's user" |

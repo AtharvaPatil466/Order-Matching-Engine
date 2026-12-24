@@ -1925,6 +1925,13 @@ set_tests_properties(AdminAuthTest PROPERTIES TIMEOUT 30
 
 # Lane ops: POST /promote refuses everything but a confirmed request with the
 # token on a standby whose primary is gone; GET /replication and its gauges.
+# The warning before a disk fills: once per disk, again after it recovered.
+add_executable(DiskWatchTest DiskWatchTest.cpp)
+target_link_libraries(DiskWatchTest PRIVATE OrderMatcher)
+enable_assertions(DiskWatchTest)
+add_test(NAME DiskWatchTest COMMAND DiskWatchTest)
+set_tests_properties(DiskWatchTest PROPERTIES TIMEOUT 30 LABELS "project;ops;unit")
+
 add_executable(AdminControlsTest AdminControlsTest.cpp)
 target_link_libraries(AdminControlsTest PRIVATE OrderMatcher)
 enable_assertions(AdminControlsTest)

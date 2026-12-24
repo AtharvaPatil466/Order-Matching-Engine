@@ -273,16 +273,17 @@ void AdminServer::handleConnection(int clientSocket) {
         return;
     }
 
-    // Minimal HTTP parser: GET everywhere, POST for /promote alone.
+    // Minimal HTTP parser: GET everywhere, POST for /promote and /controls alone.
     const bool isPromote = request.compare(0, 14, "POST /promote ") == 0;
-    if (request.compare(0, 3, "GET") != 0 && !isPromote) {
+    const bool isControl = request.compare(0, 15, "POST /controls?") == 0;
+    if (request.compare(0, 3, "GET") != 0 && !isPromote && !isControl) {
         std::string resp = buildHttpResponse("{\"error\":\"Method not allowed\"}");
         ::send(clientSocket, resp.c_str(), resp.size(), MSG_NOSIGNAL);
         return;
     }
 
     // Extract path: "GET /path?query HTTP/1.1"
-    size_t pathStart = isPromote ? 5 : 4; // skip "GET " or "POST "
+    size_t pathStart = isPromote || isControl ? 5 : 4; // skip "GET " or "POST "
     if (pathStart >= request.size()) return;
     size_t pathEnd = request.find(' ', pathStart);
     if (pathEnd == std::string::npos) {
@@ -371,6 +372,12 @@ void AdminServer::handleConnection(int clientSocket) {
         return;
     }
 
+    if (isControl) {
+        const std::string resp = handleControls(query, peerAddress(clientSocket));
+        ::send(clientSocket, resp.c_str(), resp.size(), MSG_NOSIGNAL);
+        return;
+    }
+
     std::string body;
     const char* contentType = "application/json";
 
@@ -429,6 +436,8 @@ void AdminServer::handleConnection(int clientSocket) {
         body = generateJournalHeadResponse();
     } else if (path == "/replication") {
         body = generateReplicationResponse();
+    } else if (path == "/controls") {
+        body = generateControlsResponse();
     } else if (path == "/promote") {
         const std::string resp =
             httpResponse("405 Method Not Allowed", "{\"error\":\"POST /promote\"}");
@@ -443,7 +452,7 @@ void AdminServer::handleConnection(int clientSocket) {
                "\"/metrics\",\"/prometheus\",\"/health\",\"/readyz\","
                "\"/otr?participantId=X\",\"/book?symbolId=Y\","
                "\"/auction?symbolId=Y\",\"/audit?symbolId=Y\","
-               "\"/journal/head\",\"/replication\",\"/version\"]}";
+               "\"/journal/head\",\"/controls\",\"/replication\",\"/version\"]}";
     }
 
     std::string resp = buildHttpResponse(body, contentType);

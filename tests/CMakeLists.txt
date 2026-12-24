@@ -1925,6 +1925,13 @@ set_tests_properties(AdminAuthTest PROPERTIES TIMEOUT 30
 
 # Lane ops: POST /promote refuses everything but a confirmed request with the
 # token on a standby whose primary is gone; GET /replication and its gauges.
+add_executable(AdminControlsTest AdminControlsTest.cpp)
+target_link_libraries(AdminControlsTest PRIVATE OrderMatcher)
+enable_assertions(AdminControlsTest)
+add_test(NAME AdminControlsTest COMMAND AdminControlsTest)
+set_tests_properties(AdminControlsTest PROPERTIES TIMEOUT 60
+                     LABELS "project;ops;security;risk")
+
 add_executable(AdminPromoteTest AdminPromoteTest.cpp)
 target_link_libraries(AdminPromoteTest PRIVATE OrderMatcher)
 enable_assertions(AdminPromoteTest)

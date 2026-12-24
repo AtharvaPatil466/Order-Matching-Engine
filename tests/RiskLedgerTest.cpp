@@ -893,6 +893,37 @@ TEST_P(RiskPath, KillSwitchResumesOnlyTheBooksItHalted) {
     EXPECT_EQ(book(kSym2).getTradingState(), TradingState::Halted);
 }
 
+// Resuming the venue must not let a blocked participant or a halted symbol back.
+TEST_P(RiskPath, ReleasingAGlobalHaltKeepsTheOtherControls) {
+    GraduatedKillSwitch& s = engine.getKillSwitch();
+    s.haltSymbol(kSym2);
+    s.throttle(kA, 0.0);
+    s.globalHalt();
+    s.releaseGlobalHalt();
+    EXPECT_FALSE(s.isGloballyHalted());
+    EXPECT_EQ(book(kSym).getTradingState(), TradingState::Continuous);
+    EXPECT_EQ(book(kSym2).getTradingState(), TradingState::Halted);
+    EXPECT_EQ(add(1, kA, Side::Buy, kPx, 10).rejectReason, RejectReason::KillSwitchActive);
+    EXPECT_TRUE(add(2, kB, Side::Buy, kPx, 10).isAccepted());
+    s.unhaltSymbol(kSym2);
+    s.clearThrottle(kA);
+    EXPECT_FALSE(s.engaged());
+    s.globalHalt();
+    s.releaseGlobalHalt();
+    EXPECT_FALSE(s.engaged());
+}
+
+// The close runs a halted book into PostClose, and the next session opens it.
+// Resuming it then must not carry it past the auction the session put it in.
+TEST_P(RiskPath, ResumingAfterTheNextSessionBeganLeavesTheBookWhereItIs) {
+    engine.getKillSwitch().haltSymbol(kSym);
+    ASSERT_EQ(engine.setTradingStateBatch({kSym}, TradingState::PostClose), 1u);
+    ASSERT_EQ(engine.beginTradingSession({kSym}, 30000), 1u);
+    ASSERT_EQ(engine.setTradingStateBatch({kSym}, TradingState::AuctionOpen), 1u);
+    engine.getKillSwitch().unhaltSymbol(kSym);
+    EXPECT_EQ(book(kSym).getTradingState(), TradingState::AuctionOpen);
+}
+
 TEST_P(RiskPath, SymbolHaltStopsOnlyThatSymbol) {
     engine.getKillSwitch().haltSymbol(kSym);
     EXPECT_EQ(book(kSym).getTradingState(), TradingState::Halted);

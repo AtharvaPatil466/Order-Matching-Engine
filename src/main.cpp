@@ -916,6 +916,17 @@ int main(int argc, char* argv[]) {
         admin.setReplication(replication.primaryControl(promotionLog));
     // What the order port lost on the way to the feeds, and the ITCH feed's
     // own state: a halted feed sends nothing until a restart.
+    // What an operator halted or blocked (POST /controls), so an alert can say
+    // it still is: only the operator releases it.
+    admin.addMetric("controlsAllHalted", [&engine]() -> uint64_t {
+        return engine.getKillSwitch().isGloballyHalted();
+    });
+    admin.addMetric("controlsHaltedSymbols", [&engine]() -> uint64_t {
+        return engine.getKillSwitch().persistentState().haltedSymbols.size();
+    });
+    admin.addMetric("controlsBlockedParticipants", [&engine]() -> uint64_t {
+        return engine.getKillSwitch().persistentState().throttles.size();
+    });
     admin.addMetric("gatewayReportsDropped", [&gateway] { return gateway.reportsDropped(); });
     // Never shown: the journal or the report store refused what is behind them.
     admin.addMetric("gatewayReportsWithheld", [&gateway] { return gateway.reportsWithheld(); });

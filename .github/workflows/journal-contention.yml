@@ -45,6 +45,11 @@ on:
 permissions:
   contents: read
 
+# bash by name adds pipefail: a benchmark that fails must fail its step, not tee.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   measure:
     name: Ubuntu Release — journalMutex_ contention

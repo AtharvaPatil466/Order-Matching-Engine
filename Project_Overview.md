@@ -37,7 +37,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 | Market-order collar | Yes, fixed default | `MarketCollarTest` · `include/OrderBook.h` |
 | Self-trade prevention, cancel the incoming order | Yes, the default for every participant | `StpSemanticsTest` · `src/OrderBook.cpp` |
 | Participant kill (one-shot cancel of all its orders) | Yes, a gateway message | `KillSwitchCompletenessTest`, `KillJournalTest` · `src/MatchingEngine.cpp` |
-| Graduated kill switch (throttle, symbol and global halts) | Consulted at admission; **nothing in the binary can engage it** | `CheckpointCompleteStateTest` (persistence only) · `include/GraduatedKillSwitch.h` |
+| Graduated kill switch (throttle, symbol and global halts) | An operator halts a symbol or every book and blocks a participant with `POST /controls`, and releases each; a restart keeps them <!-- claim:operator-controls --> A partial throttle cannot be set in the binary | `AdminControlsTest`, `CheckpointCompleteStateTest` · `src/AdminControls.cpp`, `include/GraduatedKillSwitch.h` |
 | Per-participant rate limit | Off unless `rate_limit.default_rate`/`default_burst` are set; applied at boot and on SIGHUP | `EngineRateLimitConfigTest` · `src/main.cpp` |
 | Sessions, auctions, closing cross | Only with `--session-schedule` | `SessionSchedulerTest`, `EngineSessionScheduleConfigTest`, `UncrossOracleTest` · `src/SessionScheduler.cpp` |
 | MOC / LOC | Execute only with `--session-schedule`; without it nothing refuses them and nothing reaches the close (read from code, not tested) | `MocLocTest` · `src/OrderBook.cpp` |
@@ -45,7 +45,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 | Shared-memory L2 feed `/orderbook_md` | Yes, published from the order port's event thread after durability; every entry names its symbol, and a book is republished from the gateway's snapshot after a dropped report <!-- claim:md-shm-resync --> | `MarketDataGapTest`, `GatewayMarketDataThreadTest`, `GatewayFeedResyncTest` · `include/MarketDataPublisher.h` |
 | Admin HTTP port | Yes, loopback by default, bearer token required | `AdminAuthTest`, `AdminBindsLoopbackTest` · `src/AdminServer.cpp` |
 | Order entry over TLS | Through a stunnel sidecar, not the engine: the order port binds 127.0.0.1 and refuses any other address unless `--gateway-allow-plaintext`; `deploy/tls` terminates TLS 1.2+ in front of it, `docker-compose.yml` runs it | `GatewayRefusesPlaintextTest`, `GatewayTlsSidecarTest` · `include/ConfigValidator.h`, `deploy/tls/stunnel.conf` |
-| Webhook alerts | Plain HTTP only; `CapacityMonitor` can fire, the graduated switch cannot be engaged | `AlertDispatcherTest` · `src/main.cpp` |
+| Webhook alerts | Plain HTTP only; `CapacityMonitor` can fire, as can an operator's halt or block | `AlertDispatcherTest` · `src/main.cpp` |
 | Pro-rata matching, LMM/DMM roles | Library | `ProRataLevelTest`, `LmmDmmTest` · `src/OrderBook.cpp` |
 | OCO links | Library: no gateway message or admin route registers one | `OcoScopeTest` · `include/ContingencyManager.h` |
 | Hierarchical risk, fees, CAT trail, queue backpressure | Library; their admin endpoints were deleted because they always answered zero | `include/HierarchicalRiskManager.h`, `include/FeeEngine.h`, `include/CatReporter.h` |

@@ -240,7 +240,9 @@ void MatchingEngine::syncKillSwitchHalts() {
                     killHalted_.push_back(s);
                 }
             } else if (mine != killHalted_.end()) {
-                toResume.emplace_back(s, book->preHaltState());
+                // Not if the session closed it, and maybe opened it again, meanwhile.
+                if (book->getTradingState() == TradingState::Halted)
+                    toResume.emplace_back(s, book->preHaltState());
                 killHalted_.erase(mine);
             }
         }

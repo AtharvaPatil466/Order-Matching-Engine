@@ -1215,12 +1215,13 @@ private:
     static constexpr ParticipantId kKillAllParticipants =
         std::numeric_limits<ParticipantId>::max();
 
-    // Combined pre-trade risk gate (fat-finger, position, OTR). Returns
     // None, InvalidTickSize or InvalidLotSize, for the prices and quantities a
     // request carries. Callers pass 0 for one the type ignores, and for a price
     // below 0, which has a reason of its own already.
     RejectReason checkIncrements(SymbolId sym, std::initializer_list<Price> prices,
                                  std::initializer_list<Quantity> quantities) const;
+
+    // Combined pre-trade risk gate (fat-finger, position, OTR). Returns
     // RejectReason::None to admit, with `reserve` added to the ledger: every
     // later refusal owes a releaseWorking. A new order reserves its qty, an
     // amendment its growth. Kill switch is checked separately (first).

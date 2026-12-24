@@ -353,8 +353,8 @@ Each lane of this round chose a rule where the review did not settle one. They a
 4. An ack waits until the record is durable on the primary and on one of two replicas; a primary without a quorum stops acking and never falls back to asynchronous replication by itself. **Confirmed by the author, 2026-12-23.**
 5. A primary that hears of a newer term halts its order port and restarts as a replica, rather than rolling its book back. **Confirmed by the author, 2026-12-23.**
 6. Execution reports are numbered in journal order (built, lane reports below) so every node derives the same streams and a client resumes against the new primary; this also lets a restart make again a report that was released but not stored. **Confirmed by the author, 2026-12-22.**
-7. Market data starts a new MoldUDP64 session per term, from 1, with the snapshot service; subscribers may miss the old primary's last trade messages. Built in phase 3.
-8. Clients find the new primary through one floating address, so existing clients need no change. Built in phase 3.
+7. Market data starts a new MoldUDP64 session per term, from 1, with the snapshot service; subscribers may miss the old primary's last trade messages. Built in phase 3. **Confirmed by the author, 2026-12-24.**
+8. Clients find the new primary through one floating address, so existing clients need no change. Built in phase 3. **Confirmed by the author, 2026-12-24.**
 9. Phase 1, a warm standby with an asynchronous stream, ships with a stated loss window and requires killing the old primary before promoting; skipping it for the quorum phase is the alternative.
 10. Cross-site disaster recovery stays outside the quorum (a later, asynchronous node with a stated loss window).
 
@@ -453,8 +453,8 @@ Each lane of this round chose a rule where the review did not settle one. They a
 5. The floating address follows `/readyz` and keepalived elects nothing. A cut-off primary keeps it until an order has waited a second for the quorum.
 
 **Phase 4** (catching up and replacing a node; `docs/HighAvailability.md` §5.5, §11)
-1. A replica that a checkpoint has passed takes the primary's journal and report store by itself, whole, and ends with exit code 75 to start on them. Exchanging the books of a running engine is the alternative.
-2. A node that finds neither journal nor term file takes its disk for a lost one, and neither votes nor counts until both others have answered and it has what the primary has. So a new cluster's first promotion waits for all three nodes. A flag for the first start would avoid that, and lose acknowledged orders if it were set on a replaced node.
+1. A replica that a checkpoint has passed takes the primary's journal and report store by itself, whole, and ends with exit code 75 to start on them. A copy that breaks starts again from the beginning. Exchanging the books of a running engine is the alternative. **Confirmed by the author, 2026-12-24.**
+2. A node that finds neither journal nor term file takes its disk for a lost one, and neither votes nor counts until both others have answered and it has what the primary has. So a new cluster's first promotion waits for all three nodes. A flag for the first start would avoid that, and lose acknowledged orders if it were set on a replaced node. **Confirmed by the author, 2026-12-24.**
 3. A replaced node keeps its node id. The set of nodes is still fixed by `--peers` and changes only with a restart of all.
 
 ---

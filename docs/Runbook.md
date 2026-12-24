@@ -138,6 +138,10 @@ and 1.6-F6 that is:
 - with a config file, an order priced outside its symbol's price band (§6),
   which older builds never applied.
 
+An auction in the history can replay differently if it cancelled an order for
+its minimum quantity and one participant then traded with itself in it: that
+pair is now resolved by its self-trade rule instead.
+
 A history with stops, MITs, trailing stops or pegs in it can also replay to
 different trades: a `Stop` now elects a market order, elections test the
 sweep's low and high print, and they run after the triggering order is final
@@ -326,7 +330,9 @@ for your replay time.
 | `GET /journal/head` | token | Whether a journal is on and its sequence number |
 | `GET /version` | token | Git SHA and build time |
 | `GET /replication` | token | This node's role, term, configuration hash, peer, last shipped and acknowledged record, lag and last refusal (§10); `{"role":"none"}` on a node that does not replicate |
-| `POST /promote` | token | Makes a standby or a replica the primary (§10). Every other endpoint is `GET` only |
+| `POST /promote` | token | Makes a standby or a replica the primary (§10) |
+| `GET /controls` | token | What an operator has halted and who is blocked: `{"allHalted":false,"haltedSymbols":[],"blockedParticipants":[]}` |
+| `POST /controls?...` | token | Halts or resumes trading, blocks or unblocks a participant (below, "Stopping trading by hand"). Every endpoint but the two `POST`s is `GET` only |
 | `GET /chaos/order?...` | token + `X-Chaos-Token` | Submits an order. `{"enabled":false}` unless `OB_CHAOS_INJECT=1` and `OB_CHAOS_TOKEN` are set |
 
 Any other path returns the endpoint list. The token goes in an
@@ -359,6 +365,44 @@ scrape_configs:
     static_configs:
       - targets: ['localhost:8080']
 ```
+
+### Stopping trading by hand
+
+One request changes one thing:
+
+| `POST /controls` | Effect |
+|---|---|
+| `?block=PARTICIPANT` | Cancels every resting order of the participant and refuses each new order and replace it sends, `kill switch active`. It stays logged in, hears its cancels, and may still cancel |
+| `?halt=SYMBOL` | Halts that book: no matching, no new orders. Cancels go through |
+| `?halt=all` | Halts every book |
+| `?unblock=PARTICIPANT`, `?resume=SYMBOL`, `?resume=all` | Releases that one. `?resume=all` ends the halt of all books only: a symbol halted by itself stays halted, a blocked participant blocked. Cancelled orders do not come back |
+
+```bash
+H="Authorization: Bearer $OB_ADMIN_TOKEN"
+curl -sf -X POST -H "$H" "http://127.0.0.1:8080/controls?block=7"
+curl -sf -X POST -H "$H" "http://127.0.0.1:8080/controls?halt=all"
+curl -sf -X POST -H "$H" "http://127.0.0.1:8080/controls?resume=all"
+curl -sf -H "$H" http://127.0.0.1:8080/controls | grep '"blockedParticipants":\[7\]'
+curl -sf -X POST -H "$H" "http://127.0.0.1:8080/controls?unblock=7"
+```
+
+- The answer, the state as `GET /controls` shows it, comes once the change is
+  journaled and synced on this node. A restart keeps it, and so does a standby
+  that has its records. Nothing but these requests releases it: alert on
+  `controlsAllHalted`, `controlsHaltedSymbols` and `controlsBlockedParticipants`
+  (`/metrics`, `/prometheus`).
+- **Check the number.** A participant id nobody uses is accepted, and blocks
+  nobody.
+- A replica or a replaced primary answers 409: ask the primary. A port without a
+  token answers 403. A halted journal answers 503: nothing trades until a
+  restart anyway (§7).
+- A book resumes in the state it was halted from. The schedule's (§6) changes
+  meanwhile are not made up for, but its close is: a book still halted then
+  closes, and later opens by the schedule with new orders refused until it is
+  resumed, which then leaves it in the schedule's state. `GET /auction` shows a
+  book's state.
+- Each change is a `[Controls]` line on stderr with the caller's address, a
+  `trading_control` log event, and, when it halts or blocks, a webhook alert.
 
 ---
 
@@ -608,6 +652,24 @@ start (`[Engine] FATAL: <n> journal entries ... could not be replayed`). Under
 `--replay-legacy-journal` on a legacy journal it warns and starts instead. A
 cancel that finds no order is not a refusal.
 
+### Before the disk fills
+
+A full disk halts trading (below), so the engine watches the disks it writes to.
+`journalDiskFreeBytes`, and with those features on `reportStoreDiskFreeBytes`
+and `itchStoreDiskFreeBytes`, are what is left on each:
+
+```bash
+curl -sf -H "Authorization: Bearer $OB_ADMIN_TOKEN" http://127.0.0.1:8080/metrics \
+    | grep '"journalDiskFreeBytes":[1-9]'
+```
+
+Below 10% free it prints `[Disk] LOW: ...` once, sends a critical webhook alert
+and logs `disk_low`; it does so again only after 15% was free in between. 0 also
+means that the disk could not be asked. The engine frees nothing by itself
+except the journal at its checkpoints, and a checkpoint writes the new journal
+before it drops the old one. The report store and `--itch-store` only grow: §8
+says how to start new ones.
+
 ### Write failures
 
 If a write, flush or sync of the journal fails (a full disk, for one), the
@@ -676,7 +738,8 @@ and the execution report that follows says what happened.
 
 A participant's `KillSwitch` message (type 5) cancels all of that
 participant's resting orders. Each cancel is journaled. It is a one-shot sweep,
-not a halt: the participant can send new orders straight away.
+not a halt: the participant can send new orders straight away. To keep it out,
+an operator blocks it (§4, "Stopping trading by hand").
 
 Market data goes to the shared-memory segment `orderbook_md`, written from the
 order port's thread once the journal entry behind each update is synced. Every
@@ -1387,13 +1450,15 @@ record; so does a store written by a build with another report layout.
 | An acked order is not on `/book` | The execution reports the client received | A reject decided while matching still answers Ack; the outcome follows as an `OrderUpdateNotification` (§8) |
 | `OrderEngine` probes refused for a long time after a restart | Journal size, `--report-store` and `--itch-store` size | Replay runs before the admin port opens, and so does a check of every record in both stores; check `JournalReplayCLI --stats` on a copy. A build without the CRC instructions makes it over 50 times slower (`docs/BUILD.md`; configure warns) |
 | `[Journal] HALTED: ... failed`, every request answered `JournalHalted` | Disk space, I/O errors | §7 "Write failures": fix the disk and restart |
+| `[Disk] LOW: ...` | `df -h` on the directory it names | §7 "Before the disk fills": free space before it is full |
 | `[Journal] REFUSING TO APPEND` | The repair line in the message | §7; keep a copy of the file before truncating |
 | Clients cannot connect, or their TLS handshake fails | stunnel's log; `openssl s_client -connect HOST:9443` | §8, "TLS on the order port": the sidecar down, a certificate expired or not naming the host clients dial, or mTLS on without a client certificate |
 | Compose: `engine-primary` restarting after an upgrade: `not writable by this process (uid 10002`, `opening it for writing failed`, or `cannot open credentials file: ... (Permission denied)` | Who owns the volume and the file | The engine is no longer root: the one-time `chown` of §11, "The engine's user" |
 | Every client refused at the TLS handshake, stunnel's log says `CRL has expired` | `openssl crl -in client-ca.crl -noout -nextupdate` | Make a new list and `SIGHUP` (§8, "Revoke a certificate") |
 | Compose: 9443 and 8443 refuse connections, `tls-sidecar` restarting | `docker compose logs tls-sidecar`: `Permission denied` on `server.key` | The key must be readable by uid 10001 (§8, "Who owns the key") |
 | Webhook alerts never arrive | Startup `[Alert]` line | Only `http://` is delivered; check the sidecar |
-| A client keeps trading after a kill message | Nothing is wrong | The kill is a one-shot cancel, not a halt (§8) |
+| A client keeps trading after a kill message | Nothing is wrong | The kill is a one-shot cancel, not a halt (§8). `POST /controls?block=N` keeps it out (§4) |
+| Every order is refused `kill switch active` | `GET /controls` | An operator halted or blocked it: release it once the cause is gone (§4) |
 | An ITCH subscriber stays behind a gap | Its retransmission requests, `itchRequestsThrottled` | No `--itch-retransmit-port` or `--itch-request-port` means no recovery; a UDP request for a range not held gets no answer; an End of Session (`Z`) answer means the rest of the range is gone, and the books wait for their resync markers (§8, "ITCH market-data feed") |
 | `[ITCH] HALTED:` on stderr, `itchHalted` 1 on `/metrics` | The `--itch-seq-file` directory | Fix it and restart; the feed sends nothing until then (§8) |
 | Every request answered "report store failed; restart required", `gatewayReportStoreFailed` 1 | `report_store_failed` in the log, the `--report-store` disk | Free space and restart; the boot makes the reports withheld meanwhile again from the journal (§8, "Report streams") |

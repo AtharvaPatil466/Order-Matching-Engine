@@ -21,7 +21,8 @@
 //
 // The levels only rise on their own. A throttle under a global halt leaves the
 // halt in force; clearThrottle and unhaltSymbol drop back to the highest level
-// still in use, never below a global halt (reset() is the way out of that).
+// still in use, never below a global halt (releaseGlobalHalt() and reset() are
+// the ways out of that).
 
 #include "Types.h"
 #include "AlertDispatcher.h"
@@ -167,6 +168,21 @@ public:
             alertDispatcher_->fire(AlertLevel::Critical, "kill_switch",
                 "GLOBAL HALT activated — all matching stopped");
         }
+        if (changeFn_) changeFn_();
+    }
+
+    // End the global halt and nothing else: a symbol halted on its own stays
+    // halted, a blocked participant blocked. (reset() releases them all.)
+    void releaseGlobalHalt() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (currentLevel_.load(std::memory_order_relaxed) !=
+                static_cast<uint8_t>(KillSwitchLevel::GlobalHalt))
+                return;
+            // One store: a step through Normal would let a blocked order in.
+            currentLevel_.store(static_cast<uint8_t>(levelInUse()), std::memory_order_release);
+        }
+        if (haltFn_) haltFn_();
         if (changeFn_) changeFn_();
     }
 
@@ -354,10 +370,13 @@ private:
         if (currentLevel_.load(std::memory_order_relaxed) >=
             static_cast<uint8_t>(KillSwitchLevel::GlobalHalt))
             return;
-        const KillSwitchLevel level = !haltedSymbols_.empty() ? KillSwitchLevel::SymbolHalt
-                                    : !throttledParticipants_.empty() ? KillSwitchLevel::Throttle
-                                    : KillSwitchLevel::Normal;
-        currentLevel_.store(static_cast<uint8_t>(level), std::memory_order_release);
+        currentLevel_.store(static_cast<uint8_t>(levelInUse()), std::memory_order_release);
+    }
+    // Caller holds mutex_. The highest level the two lists ask for.
+    KillSwitchLevel levelInUse() const {
+        return !haltedSymbols_.empty()          ? KillSwitchLevel::SymbolHalt
+             : !throttledParticipants_.empty() ? KillSwitchLevel::Throttle
+                                               : KillSwitchLevel::Normal;
     }
 
     std::atomic<uint8_t> currentLevel_{

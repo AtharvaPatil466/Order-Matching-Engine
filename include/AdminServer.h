@@ -132,6 +132,9 @@ private:
     // AdminReplication.cpp. `from` is the caller's address, for the audit.
     std::string generateReplicationResponse() const;
     std::string handlePromote(const std::string& body, const std::string& from);
+    // AdminControls.cpp. `query` names the one change, `from` the caller.
+    std::string generateControlsResponse() const;
+    std::string handleControls(const std::string& query, const std::string& from);
     bool auditPromotion(const char* event, const std::string& from, const std::string& detail) const;
     // Chaos-only order injection (guarded by OB_CHAOS_INJECT=1 env
     // AND, if OB_CHAOS_TOKEN is set, a matching X-Chaos-Token header).

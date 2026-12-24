@@ -223,7 +223,7 @@ Network: 10 GbE
 
 Run these checks daily:
 
-- [ ] `df -h /journal/path` — disk < 80% used
+- [ ] `df -h /journal/path` — disk < 80% used (`journalDiskFreeBytes`; the engine also warns by itself, Runbook §7)
 - [ ] Journal path is on **local NVMe / tmpfs, not a network block device** — see [Runbook.md](./Runbook.md) §1 "Journal Storage Pre-Flight" (verify at every start, re-check after any host/AMI/volume change)
 - [ ] `curl /prometheus | grep queue_depth` — queue < 50% capacity
 - [ ] `curl /prometheus | grep p99` — latency within SLA

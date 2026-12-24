@@ -4,6 +4,7 @@
 #include "CliFlags.h"
 #include "Config.h"
 #include "ConfigValidator.h"
+#include "DiskWatch.h"
 #include "ItchVenueFeed.h"
 #include "Journal.h"
 #include "JournalBoot.h"
@@ -927,6 +928,17 @@ int main(int argc, char* argv[]) {
     admin.addMetric("controlsBlockedParticipants", [&engine]() -> uint64_t {
         return engine.getKillSwitch().persistentState().throttles.size();
     });
+    // What is left on each disk the engine writes to; a full one halts the
+    // journal, so all trading, until a restart (Runbook §7).
+    const std::string journalFile = flagOrEnv(argc, argv, "--journal", "OB_JOURNAL_PATH");
+    const auto diskMetric = [&admin](const char* name, const std::string& file) {
+        if (!file.empty())
+            admin.addMetric(name, [file]() -> uint64_t { return diskSpaceOf(file).available; });
+    };
+    diskMetric("journalDiskFreeBytes", journalFile);
+    diskMetric("reportStoreDiskFreeBytes", reportStore);
+    diskMetric("itchStoreDiskFreeBytes", itch.storeFile);
+    DiskWatch disks({journalFile, reportStore, itch.storeFile});
     admin.addMetric("gatewayReportsDropped", [&gateway] { return gateway.reportsDropped(); });
     // Never shown: the journal or the report store refused what is behind them.
     admin.addMetric("gatewayReportsWithheld", [&gateway] { return gateway.reportsWithheld(); });
@@ -1122,6 +1134,17 @@ int main(int argc, char* argv[]) {
         exitIfDeposed(commit);
         if (standby) standby->stopLinkIfFaulted();
         const bool isServing = serving.load(std::memory_order_acquire);
+        disks.check([](const std::string& file, uint64_t left, uint64_t capacity) {
+            const std::string what = "the disk of " + file + " has " + std::to_string(left >> 20) +
+                                     " MiB free of " + std::to_string(capacity >> 20);
+            std::cerr << "[Disk] LOW: " << what << ". Full, it stops trading: free space now "
+                         "(docs/Runbook.md §7).\n";
+            obSink().log(obEvent("disk_low", LogSeverity::Warn)
+                             .kv("file", file)
+                             .kv("free_bytes", static_cast<unsigned long long>(left))
+                             .kv("capacity_bytes", static_cast<unsigned long long>(capacity)));
+            alerts.fire(AlertLevel::Critical, "Disk", what);
+        });
         // A feed whose sequence reservation could not be made durable sends
         // nothing more until a restart. Say so where an operator looks.
         if (isServing && itchFeed && !itchHaltReported && itchFeed->halted()) {

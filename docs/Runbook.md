@@ -366,6 +366,26 @@ scrape_configs:
       - targets: ['localhost:8080']
 ```
 
+### Alerts it sends
+
+With `alert_webhook_url` set (§6) the engine posts each of these once, when it
+starts, and again only after it was over:
+
+| Source | Level | When |
+|---|---|---|
+| `Journal` | fatal | The journal halted: no order is taken until a restart (§7) |
+| `ReportStore` | fatal | The report store failed: the same (§8) |
+| `Replication` | fatal | On a standby or replica: it has had no primary for 10 s, so perhaps nobody trades. On the primary of a pair: another node was promoted, stop this one (§10) |
+| `Standby` | critical | On a primary: a standby or peer has been away for 10 s. Sent again when a second peer goes |
+| `Disk` | critical | A disk it writes to is nearly full (§7) |
+| `MarketData` | critical | The ITCH feed halted, or its store stopped (§8) |
+| `capacity_monitor` | warning | A worker's queue is nearly full |
+| `kill_switch` | warning to fatal | A halt or a block, by an operator (below) |
+
+A witness reports its journal and disk only. A node whose host dies sends
+nothing: its peers do, and something outside must watch `/health` as well,
+because the webhook is not retried and an engine that hangs cannot call it.
+
 ### Stopping trading by hand
 
 One request changes one thing:

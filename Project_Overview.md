@@ -493,7 +493,6 @@ Open on this commit.
 
 **Market data (ITCH)**
 - Trade messages a primary had not sent when it died are never published (the books and the report streams have the trades).
-- No A/B line redundancy: one MoldUDP64 stream, so a loss is recovered only by re-request.
 - No conflated (top-of-book) feed.
 - The UDP re-request server answers whatever source address a request carries, so on a routable address it is an amplifier unless the network filters spoofed sources (MatchingRules Rule 13.8); it binds loopback by default. It has no "unavailable" answer: a range it does not hold gets nothing.
 - Without `--itch-store` the re-request window is the last 65536 messages of the engine life, in memory; with it the store is never trimmed (it grows with every message; Runbook §8) and starting a new session means removing it with the sequence file.

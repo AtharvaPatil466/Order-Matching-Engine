@@ -19,6 +19,7 @@ COPY . .
 #               GitHub ubuntu-latest runners and any realistic deployment
 #               target, while still giving the vectorised codegen the engine
 #               wants.
+# Only the two programs the runtime stage copies are built.
 # Override for an older floor (or a specific known host) at build time:
 #   docker build --build-arg OB_ARCH=x86-64-v2 .
 # Empty picks the baseline for the architecture actually being built, so an
@@ -37,7 +38,8 @@ RUN ARCH="$OB_ARCH"; \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_COMPILER=clang++-18 \
     -DOB_ARCH="${ARCH}" \
-    && cmake --build build --parallel
+    -DBUILD_TESTS=OFF -DBUILD_BENCHMARKS=OFF -DBUILD_TOOLS=OFF \
+    && cmake --build build --parallel --target OrderEngine MdSubscriber
 
 # ── Stage 2: Runtime ──
 FROM ubuntu:24.04 AS runtime

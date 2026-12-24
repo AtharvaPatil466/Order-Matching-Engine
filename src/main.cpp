@@ -690,6 +690,17 @@ int main(int argc, char* argv[]) {
     // is opened once, so a promotion asked for again after one of them failed
     // goes on from there; `err` and `part` say which that was.
     TcpGateway gateway(engine);
+    // On a return after the workers started (a port that is taken): they call
+    // into the gateway, so they stop before it goes. After a clean shutdown
+    // this does nothing. The scheduler, below, goes first.
+    struct StopsWorkers {
+        TcpGateway& gateway;
+        MatchingEngine& engine;
+        ~StopsWorkers() {
+            gateway.stop();
+            engine.stopAsync();
+        }
+    } stopsWorkers{gateway, engine};
     std::unique_ptr<SessionScheduler> scheduler;
     bool shmFeed = false, feedsOpen = false, reportsOpen = false, workersOn = false;
     const char* part = "";

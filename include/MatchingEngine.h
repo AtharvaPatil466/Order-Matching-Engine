@@ -382,7 +382,8 @@ public:
 
     // A DAY order with no expiryTime ends with the session, here. With no
     // session end scheduled nothing would end it — it rested as GTC — so
-    // while this is false submitOrder refuses one (PRIOR-7). True by default,
+    // while this is false submitOrder refuses one (PRIOR-7), and any MOC or
+    // LOC, which executes only at the close. True by default,
     // for an in-process owner that ends sessions itself; OrderEngine sets it
     // false, and a SessionScheduler sets it true.
     void setSessionEndScheduled(bool scheduled) {
@@ -853,6 +854,8 @@ private:
     // Replay: silence the book's own listeners, or put `replayListener_` in
     // their place; and back.
     void beginReplay(OrderBook& book);
+    // The book a record names, made (and in replay mode) if there is none yet.
+    OrderBook* replayBook(SymbolId symbolId);
     void endReplay();
     size_t applyEntries(const std::vector<JournalEntry>& entries);   // begin, then each record
     std::vector<std::pair<OrderBook*, EventListener*>> replayed_;

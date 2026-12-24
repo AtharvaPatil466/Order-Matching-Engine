@@ -464,9 +464,8 @@ Each lane of this round chose a rule where the review did not settle one. They a
 Open on this commit.
 
 **Matching**
-- An order the uncross does not reach rests into Continuous with its minimum quantity unmet and can execute below it as a maker (MEDIUM). Nothing tests a parked minimum-quantity market order in the cross; that path is unexercised.
+- An order the uncross does not reach rests into Continuous with its minimum quantity unmet and can execute below it as a maker (MEDIUM).
 - The released-LOC list still swap-removes (LOW). The list only decides the order in which released LOC orders are cancelled at the close; their priority comes from the book's level queues, so matching is unaffected, but after a removal those cancel events are not in arrival order.
-- MOC/LOC are accepted with no session schedule and can never execute (MEDIUM).
 - A market order's notional with the collar off is valued at the reference price, an underestimate for a buy that walks the book.
 - Pro-rata and market-maker roles cannot be enabled in the binary.
 
@@ -474,7 +473,6 @@ Open on this commit.
 - Without `--report-store` reports to an absent session are lost. With it: a store deleted after a checkpoint cannot be made again, a replaced journal that has grown past the store's last mark is not noticed, and a replica started from a checkpoint would need each stream's count to number on (lane reports); a lockstep client still waits for about two syncs per order (below, lane pipeline).
 - Admin reads of a book (`/book`, `/audit`, `/auction`, `/otr`) take that book's lock and wait behind its worker. While the worker is saturated a read is slowed by orders of magnitude, though not starved (seen once in a local flood on Linux, not recorded as a measurement).
 - Refusal and "no such order" updates from the engine carry sequence id 0.
-- An early return in `main` after `startAsync` destroys the gateway before the workers stop (error paths only).
 - Each report scans all sessions; one MPSC queue serves all workers.
 
 **Durability**

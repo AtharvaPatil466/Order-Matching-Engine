@@ -72,6 +72,24 @@ TEST(AdmissionTif, IocAndFokWithDayNeedNoSessionEnd) {
     EXPECT_EQ(day.rejectReason, RejectReason::MissingRequiredField);
 }
 
+// OrderEngine without --session-schedule: no close ever comes. Both were acked
+// and waited for good, whatever their expiry.
+TEST(AdmissionTif, OnCloseOrdersNeedAScheduledClose) {
+    Engine x;
+    x.e.setSessionEndScheduled(false);
+    for (const OrderType type : {OrderType::MOC, OrderType::LOC}) {
+        const Price px = type == OrderType::LOC ? PX : 0;
+        for (const uint64_t expiry : {uint64_t{0}, kNow + 1}) {
+            const auto r = x.e.submitOrder(0, 1, 10, Side::Buy, px, 5, type, 0, 0,
+                                           expiry ? TimeInForce::GTD : TimeInForce::GTC, expiry);
+            EXPECT_EQ(r.rejectReason, RejectReason::OrderTypeNotAllowedInState);
+        }
+    }
+    x.e.setSessionEndScheduled(true);
+    EXPECT_TRUE(x.e.submitOrder(0, 2, 10, Side::Buy, PX, 5, OrderType::LOC).isAccepted());
+    EXPECT_TRUE(x.e.submitOrder(0, 3, 10, Side::Buy, 0, 5, OrderType::MOC).isAccepted());
+}
+
 // MIDS-12: fat-finger limits for a symbol id past the arrays were dropped
 // without a word, so that symbol traded with no fat-finger check. Setting
 // them is refused loudly instead.

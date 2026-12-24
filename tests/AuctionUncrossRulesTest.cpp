@@ -159,3 +159,30 @@ TEST(StaleOnClose, AHaltedVolatilityAuctionCancelsItsParkedMarketOrders) {
     EXPECT_EQ(b.book.getOrder(3), nullptr);
     EXPECT_EQ(b.rec.last[3].status, OrderStatus::Cancelled);
 }
+
+// Rule 9.5 in the cross, for a parked market order: filled to its minimum or
+// better, or cancelled untraded with the price found again without it.
+TEST(ParkedMarketMinQty, FillsWhenTheCrossMeetsItsMinimum) {
+    Book b(TradingState::AuctionOpen);
+    b.book.addOrder(1, 11, Side::Buy, 0, 10, OrderType::Market, 0, 0, TimeInForce::GTC, 0, 0,
+                    PegType::None, 0, 0, /*minQty=*/8);
+    b.book.addOrder(9, 19, Side::Sell, 1000, 8, OrderType::Limit);
+    b.book.uncross();
+    ASSERT_EQ(b.rec.trades.size(), 1u);
+    EXPECT_EQ(b.rec.trades[0].quantity, 8u);
+    EXPECT_EQ(b.book.getOrder(1), nullptr) << "the rest of a market order does not rest";
+}
+
+TEST(ParkedMarketMinQty, IsCancelledUntradedWhenTheCrossFallsShort) {
+    Book b(TradingState::AuctionOpen);
+    b.book.addOrder(1, 11, Side::Buy, 0, 10, OrderType::Market, 0, 0, TimeInForce::GTC, 0, 0,
+                    PegType::None, 0, 0, /*minQty=*/8);
+    b.book.addOrder(2, 12, Side::Buy, 1000, 5, OrderType::Limit);
+    b.book.addOrder(9, 19, Side::Sell, 1000, 5, OrderType::Limit);
+    b.book.uncross();
+    ASSERT_EQ(b.rec.trades.size(), 1u);
+    EXPECT_EQ(b.rec.trades[0].buyOrderId, 2u) << "the order behind it takes the volume";
+    EXPECT_EQ(b.book.getOrder(1), nullptr);
+    EXPECT_EQ(b.rec.last[1].status, OrderStatus::Cancelled);
+    EXPECT_EQ(b.rec.last[1].filledQty, 0u);
+}

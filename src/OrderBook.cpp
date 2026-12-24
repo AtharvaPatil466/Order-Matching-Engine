@@ -1138,7 +1138,7 @@ std::optional<OrderId> OrderBook::screenMinQty(Order* order, OrderId orderId, Qu
     // Not in an auction state: nothing executes until the uncross, where a
     // crossing order is how the auction accumulates, so a crossing minQty
     // order joins it rather than being cancelled for "locking" a book that is
-    // allowed to cross (OTM-11). The uncross does not apply minQty.
+    // allowed to cross (OTM-11). The uncross applies it (minQtyShortInCross).
     // Market + minQty is IOC + minQty (OTM-2): sweepFillQty lets it reach
     // every level, and it never rests.
     if (minQty > 0 && type != OrderType::FOK && !inAuctionState()) [[unlikely]] {

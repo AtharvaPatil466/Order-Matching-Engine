@@ -22,10 +22,12 @@
 #include "MatchingEngine.h"
 #include "Journal.h"
 #include "Types.h"
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <string>
+#include <unistd.h>
 
 using namespace OrderMatcher;
 
@@ -72,6 +74,11 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // The Journal would create a file that is not there.
+    if (::access(journalPath.c_str(), R_OK) != 0) {
+        std::fprintf(stderr, "Error: %s: %s\n", journalPath.c_str(), std::strerror(errno));
+        return 1;
+    }
     std::printf("[TimeMachine] Replaying journal: %s\n", journalPath.c_str());
 
     // ── Read journal entries from disk ────────────────────────────────────────
@@ -130,11 +137,7 @@ int main(int argc, char* argv[]) {
     std::printf("=== Book State ===\n");
 
     bool anyBook = false;
-    // Iterate symbol IDs 0..1023; skip symbols that were never registered.
-    for (SymbolId sym = 0; sym < 1024; ++sym) {
-        const OrderBook* book = engine.getOrderBook(sym);
-        if (!book) continue;
-
+    for (SymbolId sym : engine.symbolIds()) {
         MarketDataSnapshot snap = engine.getSnapshot(sym, depth);
         if (snap.bidCount == 0 && snap.askCount == 0) continue;
 

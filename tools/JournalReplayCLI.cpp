@@ -14,11 +14,14 @@
 #include "MatchingEngine.h"
 #include "Journal.h"
 #include "Utils.h"
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+
+#include <unistd.h>
 
 using namespace OrderMatcher;
 
@@ -108,10 +111,19 @@ void printTail(const std::string& journalPath, size_t count) {
 
 // ─── Replay + benchmark ──────────────────────────────────────────────────────
 
-void replayBenchmark(const std::string& journalPath) {
+// False, with the reason on stderr, when the engine does not hold what the
+// journal says: a book printed from it would look like any other.
+bool replayedWhole(const MatchingEngine& engine) {
+    const size_t refused = engine.restoreRefusals() + engine.replayRefusals();
+    if (refused == 0) return true;
+    std::fprintf(stderr, "Error: replay refused %zu record(s), named above: the book is not "
+                         "the journaled one\n", refused);
+    return false;
+}
+
+bool replayBenchmark(const std::string& journalPath) {
     MatchingEngine engine;
-    engine.enableJournal(journalPath);
-    engine.start();
+    if (!engine.enableJournal(journalPath)) return false;   // the Journal says why
 
     auto start = std::chrono::steady_clock::now();
     size_t entries = engine.replayJournal();
@@ -125,46 +137,37 @@ void replayBenchmark(const std::string& journalPath) {
     std::printf("Entries replayed: %zu\n", entries);
     std::printf("Duration:         %.1f ms\n", durationMs);
     std::printf("Throughput:       %.0f entries/sec\n", entriesPerSec);
-
-    engine.stop();
+    return replayedWhole(engine);
 }
 
 // ─── Replay + dump resting orders ────────────────────────────────────────────
 
-void replayAndDump(const std::string& journalPath) {
+bool replayAndDump(const std::string& journalPath) {
     MatchingEngine engine;
-    engine.enableJournal(journalPath);
-    engine.start();
+    if (!engine.enableJournal(journalPath)) return false;
 
     size_t entries = engine.replayJournal();
     std::printf("Replayed %zu entries\n\n", entries);
 
+    // Every live order, in queue order: bids, asks, then those off the book
+    // (stops, auction and on-close orders).
     std::printf("=== Resting Orders ===\n");
-    for (SymbolId sym = 0; sym < 256; ++sym) {
-        const OrderBook* book = engine.getOrderBook(sym);
-        if (!book) continue;
-
-        auto snap = book->getSnapshot(20);
-        if (snap.bidCount == 0 && snap.askCount == 0) continue;
-
-        std::printf("\nSymbol %llu:\n", (unsigned long long)sym);
-        std::printf("  BIDS:\n");
-        for (size_t i = 0; i < snap.bidCount; ++i) {
-            std::printf("    %llu @ %llu (%u orders)\n",
-                        (unsigned long long)snap.bids[i].totalQuantity,
-                        (unsigned long long)snap.bids[i].price,
-                        snap.bids[i].orderCount);
-        }
-        std::printf("  ASKS:\n");
-        for (size_t i = 0; i < snap.askCount; ++i) {
-            std::printf("    %llu @ %llu (%u orders)\n",
-                        (unsigned long long)snap.asks[i].totalQuantity,
-                        (unsigned long long)snap.asks[i].price,
-                        snap.asks[i].orderCount);
-        }
+    size_t total = 0;
+    for (SymbolId sym : engine.symbolIds()) {
+        engine.getOrderBook(sym)->forEachOrderLocked([&](const Order& o) {
+            ++total;
+            std::printf("sym=%llu oid=%llu pid=%llu %s p=%llu q=%llu%s\n",
+                        (unsigned long long)sym,
+                        (unsigned long long)o.id,
+                        (unsigned long long)o.participantId,
+                        o.side == Side::Buy ? "BUY " : "SELL",
+                        (unsigned long long)o.price,
+                        (unsigned long long)o.remainingQty,
+                        o.inBook ? "" : " (off the book)");
+        });
     }
-
-    engine.stop();
+    std::printf("Total: %zu\n", total);
+    return replayedWhole(engine);
 }
 
 // ─── Main ───────────────────────────────────────────────────────────────────
@@ -198,16 +201,21 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // The Journal creates a file that is not there, and an empty one replays as
+    // an empty book.
+    if (::access(journalPath.c_str(), R_OK) != 0) {
+        std::fprintf(stderr, "Error: %s: %s\n", journalPath.c_str(), std::strerror(errno));
+        return 1;
+    }
+
     if (doStats) {
         printStats(journalPath);
     } else if (tailCount > 0) {
         printTail(journalPath, tailCount);
-    } else if (doBenchmark) {
-        replayBenchmark(journalPath);
-    } else if (doDump) {
-        replayAndDump(journalPath);
+    } else if (doDump && !doBenchmark) {
+        return replayAndDump(journalPath) ? 0 : 1;
     } else {
-        replayBenchmark(journalPath);
+        return replayBenchmark(journalPath) ? 0 : 1;
     }
 
     return 0;

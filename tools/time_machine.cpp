@@ -130,11 +130,7 @@ int main(int argc, char* argv[]) {
     std::printf("=== Book State ===\n");
 
     bool anyBook = false;
-    // Iterate symbol IDs 0..1023; skip symbols that were never registered.
-    for (SymbolId sym = 0; sym < 1024; ++sym) {
-        const OrderBook* book = engine.getOrderBook(sym);
-        if (!book) continue;
-
+    for (SymbolId sym : engine.symbolIds()) {
         MarketDataSnapshot snap = engine.getSnapshot(sym, depth);
         if (snap.bidCount == 0 && snap.askCount == 0) continue;
 

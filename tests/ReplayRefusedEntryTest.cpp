@@ -75,10 +75,33 @@ int main() {
         if (rc == 0 || narrowed.replayRefusals() != 3) ok = false;
     }
     std::remove(path.c_str());
+    {
+        // start() freezes the set of books. A replay after it dropped every
+        // order of a symbol the engine had not been told of, and counted it as
+        // applied: JournalReplayCLI and TimeMachine showed symbol 0 alone.
+        MatchingEngine writer;
+        writer.addSymbol(1);
+        assert(writer.enableJournal(path, Journal::SyncPolicy::Immediate));
+        writer.start();
+        assert(writer.submitOrder(0, 1, 1, Side::Buy, 10000, 10, OrderType::Limit).isAccepted());
+        assert(writer.submitOrder(1, 2, 2, Side::Buy, 10000, 7, OrderType::Limit).isAccepted());
+        writer.commitJournal();
+
+        MatchingEngine started;
+        started.start();
+        assert(started.enableJournal(path));
+        started.replayJournal();
+        const OrderBook* book = started.getOrderBook(1);
+        const bool held = book && book->getOrder(2) && book->getOrder(2)->remainingQty == 7;
+        started.addSymbol(2);   // still frozen for everyone else
+        std::printf("  replay after start(): symbol 1's order %s\n", held ? "held" : "LOST");
+        if (!held || started.getOrderBook(2)) ok = false;
+    }
+    std::remove(path.c_str());
 
     if (!ok) {
         std::puts("ReplayRefusedEntryTest FAILED: a journal entry replay refused did not stop "
-                  "the boot");
+                  "the boot, or replay lost an order");
         return 1;
     }
     std::puts("ReplayRefusedEntryTest passed");

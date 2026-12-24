@@ -1,6 +1,14 @@
 # Replay CLI (Phase 3, Week 9)
 add_executable(JournalReplayCLI JournalReplayCLI.cpp)
 target_link_libraries(JournalReplayCLI PRIVATE OrderMatcher)
+if(BUILD_TESTS)
+    # The tools an operator reads a journal with show every order in it.
+    add_test(NAME JournalReplayCLITest
+             COMMAND sh ${CMAKE_SOURCE_DIR}/tests/journal_replay_cli.sh
+                     $<TARGET_FILE:OrderEngine> $<TARGET_FILE:JournalReplayCLI>
+                     $<TARGET_FILE:TimeMachine>)
+    set_tests_properties(JournalReplayCLITest PROPERTIES TIMEOUT 180 LABELS "project;recovery")
+endif()
 
 # Mutation Fuzzer (Phase 3, Week 11)
 add_executable(JournalMutationFuzzer JournalMutationFuzzer.cpp)

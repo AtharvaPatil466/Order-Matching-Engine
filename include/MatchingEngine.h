@@ -853,6 +853,8 @@ private:
     // Replay: silence the book's own listeners, or put `replayListener_` in
     // their place; and back.
     void beginReplay(OrderBook& book);
+    // The book a record names, made (and in replay mode) if there is none yet.
+    OrderBook* replayBook(SymbolId symbolId);
     void endReplay();
     size_t applyEntries(const std::vector<JournalEntry>& entries);   // begin, then each record
     std::vector<std::pair<OrderBook*, EventListener*>> replayed_;

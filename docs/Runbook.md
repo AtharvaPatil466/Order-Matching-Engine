@@ -572,7 +572,9 @@ rm /var/lib/orderengine/journal.inspect
 `--stats` prints the format, the last log index and term, and counts entries by
 type; `--tail N` prints the last N with index, term (both 0 on a checkpoint's
 own records), symbol, order id, participant, side, price and quantity, and `--dump-orders` replays the
-copy in memory and prints the resulting book.
+copy in memory and prints every live order, in queue order, and their number. It
+exits 1 if there is no such file or if replay refused a record (each is named):
+the book it printed is then not the journaled one.
 
 ### What boot does with it
 

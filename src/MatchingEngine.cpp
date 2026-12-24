@@ -3191,14 +3191,7 @@ bool MatchingEngine::applyRecord(uint64_t index, const JournalEntry& entry) {
 
     switch (entry.entryType) {
     case JournalEntry::Type::AddOrder: {
-        auto* book = getOrderBook(entry.symbolId);
-        if (!book) {
-            addSymbol(entry.symbolId);
-            book = getOrderBook(entry.symbolId);
-            if (book) {
-                beginReplay(*book);
-            }
-        }
+        auto* book = replayBook(entry.symbolId);
         if (book) {
             const AddOrderResult result =
                 book->addOrder(entry.orderId, entry.participantId, entry.side,
@@ -3238,38 +3231,17 @@ bool MatchingEngine::applyRecord(uint64_t index, const JournalEntry& entry) {
     }
     case JournalEntry::Type::TradingStateChange:
     case JournalEntry::Type::Uncross: {
-        auto* book = getOrderBook(entry.symbolId);
-        if (!book) {
-            addSymbol(entry.symbolId);
-            book = getOrderBook(entry.symbolId);
-            if (book) {
-                beginReplay(*book);
-            }
-        }
+        auto* book = replayBook(entry.symbolId);
         if (book) applySessionRecord(*book, entry);
         break;
     }
     case JournalEntry::Type::Counters: {
-        auto* book = entry.orderId != 0 ? getOrderBook(entry.symbolId) : nullptr;
-        if (!book && entry.orderId != 0) {
-            addSymbol(entry.symbolId);
-            book = getOrderBook(entry.symbolId);
-            if (book) {
-                beginReplay(*book);
-            }
-        }
+        auto* book = entry.orderId != 0 ? replayBook(entry.symbolId) : nullptr;
         restoreCounters(book, entry);
         break;
     }
     case JournalEntry::Type::Position: {
-        auto* book = getOrderBook(entry.symbolId);
-        if (!book) {
-            addSymbol(entry.symbolId);
-            book = getOrderBook(entry.symbolId);
-            if (book) {
-                beginReplay(*book);
-            }
-        }
+        auto* book = replayBook(entry.symbolId);
         if (book) applyPositionRecord(*book, entry);
         break;
     }
@@ -3281,14 +3253,7 @@ bool MatchingEngine::applyRecord(uint64_t index, const JournalEntry& entry) {
     case JournalEntry::Type::TermStart:
         break;   // a new primary's first record: it changes no book
     case JournalEntry::Type::Snapshot: {
-        auto* book = getOrderBook(entry.symbolId);
-        if (!book) {
-            addSymbol(entry.symbolId);
-            book = getOrderBook(entry.symbolId);
-            if (book) {
-                beginReplay(*book);
-            }
-        }
+        auto* book = replayBook(entry.symbolId);
         if (book && (entry.newQty & SNAPSHOT_PEG_QUEUE)) {
             book->restorePegQueue(entry.orderId);
         } else if (book && (entry.newQty & SNAPSHOT_LOC_QUEUE)) {
@@ -3373,6 +3338,22 @@ bool MatchingEngine::beginTerm(uint64_t term, std::string& err) {
     }
     durableIndex_.store(journal_->durableIndex(), std::memory_order_release);
     return true;
+}
+
+OrderBook* MatchingEngine::replayBook(SymbolId symbolId) {
+    if (auto* book = getOrderBook(symbolId)) return book;
+    {
+        // start() freezes the set of books, and addSymbol then does nothing: a
+        // tool that replayed after start() lost every order of a symbol the
+        // engine did not know, without a word. No worker runs here (beginReplay).
+        std::lock_guard<std::mutex> lock(bookMutex_);
+        const bool frozen = booksFrozen_.exchange(false, std::memory_order_acq_rel);
+        addSymbolLocked(symbolId);
+        booksFrozen_.store(frozen, std::memory_order_release);
+    }
+    auto* book = getOrderBook(symbolId);
+    if (book) beginReplay(*book);
+    return book;
 }
 
 void MatchingEngine::beginReplay(OrderBook& book) {

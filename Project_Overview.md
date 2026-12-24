@@ -474,7 +474,6 @@ Open on this commit.
 - Without `--report-store` reports to an absent session are lost. With it: a store deleted after a checkpoint cannot be made again, a replaced journal that has grown past the store's last mark is not noticed, and a replica started from a checkpoint would need each stream's count to number on (lane reports); a lockstep client still waits for about two syncs per order (below, lane pipeline).
 - Admin reads of a book (`/book`, `/audit`, `/auction`, `/otr`) take that book's lock and wait behind its worker. While the worker is saturated a read is slowed by orders of magnitude, though not starved (seen once in a local flood on Linux, not recorded as a measurement).
 - Refusal and "no such order" updates from the engine carry sequence id 0.
-- An early return in `main` after `startAsync` destroys the gateway before the workers stop (error paths only).
 - Each report scans all sessions; one MPSC queue serves all workers.
 
 **Durability**

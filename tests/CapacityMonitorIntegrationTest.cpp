@@ -167,8 +167,21 @@ void test_ThresholdBreachReachesStructuredSink() {
         // Quiesce the background thread before touching a callback it reads.
         // stopAsync() below calls stop() again; it is idempotent.
         monitor.stop();
-        monitor.setDiskUsageCallback([] { return 0.97; });
-        monitor.checkNow();
+        double used = 0.97;
+        monitor.setDiskUsageCallback([&used] { return used; });
+        const uint64_t before = monitor.alertsRaised();
+        // Once per breach, not once per check, and not for a use that hovers
+        // at the limit.
+        for (const double u : {0.97, 0.97, 0.89, 0.97}) {
+            used = u;
+            monitor.checkNow();
+        }
+        assert(monitor.alertsRaised() == before + 1 && "the same breach alerted again");
+        for (const double u : {0.80, 0.97}) {
+            used = u;
+            monitor.checkNow();
+        }
+        assert(monitor.alertsRaised() == before + 2 && "a new breach did not alert");
 
         engine.stopAsync();
     }

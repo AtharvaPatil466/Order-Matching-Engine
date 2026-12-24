@@ -224,7 +224,9 @@ struct BookOutcomes : EventListener {
     std::atomic<uint64_t> stpCancelled{0}, rejected{0}, cancelled{0};
     void onOrderUpdate(const OrderUpdate& u) override {
         if (u.status == OrderStatus::CancelledBySTP) stpCancelled.fetch_add(1, std::memory_order_relaxed);
-        else if (u.status == OrderStatus::Rejected) rejected.fetch_add(1, std::memory_order_relaxed);
+        // OrderNotFound answers a cancel whose order already traded, not an order.
+        else if (u.status == OrderStatus::Rejected && u.rejectReason != RejectReason::OrderNotFound)
+            rejected.fetch_add(1, std::memory_order_relaxed);
         else if (u.status == OrderStatus::Cancelled) cancelled.fetch_add(1, std::memory_order_relaxed);
     }
 };

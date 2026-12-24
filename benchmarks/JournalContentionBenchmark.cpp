@@ -82,7 +82,8 @@ struct ArmResult {
     uint64_t backpressure{0};
     uint64_t processed{0};
     uint64_t journalAppends{0};   // sanity: how many orders actually journaled
-    uint64_t bookRejected{0};     // orders or cancels a book refused after "Accepted" (= queued)
+    uint64_t bookRejected{0};     // shed by a book after "Accepted" (= queued)
+    uint64_t deadCancels{0};      // cancels that found their order gone
     uint64_t stpCancelled{0};
 };
 
@@ -194,6 +195,7 @@ ArmResult runEngineArm(size_t numThreads, size_t symbolsPerThread,
 
     engine.stop();
     r.bookRejected = outcomes.rejected.load();
+    r.deadCancels = r.processed - numThreads * ordersPerThread - outcomes.cancelled.load();
     r.stpCancelled = outcomes.stpCancelled.load();
     std::remove(journalPath.c_str());
     return r;
@@ -379,10 +381,11 @@ int main(int argc, char* argv[]) {
                             (unsigned long long)r.journalAppends,
                             (unsigned long long)r.processed,
                             r.backpressure ? "  [BACKPRESSURE]" : "");
-                if (r.bookRejected || r.stpCancelled) {
-                    std::printf("      book rejected %llu, STP-cancelled %llu\n",
+                if (r.bookRejected || r.stpCancelled || r.deadCancels) {
+                    std::printf("      book rejected %llu, STP-cancelled %llu, dead cancels %llu\n",
                                 (unsigned long long)r.bookRejected,
-                                (unsigned long long)r.stpCancelled);
+                                (unsigned long long)r.stpCancelled,
+                                (unsigned long long)r.deadCancels);
                     workloadOk = false;
                 }
                 std::fflush(stdout);
@@ -392,8 +395,8 @@ int main(int argc, char* argv[]) {
         // The rows describe resting-order journal pressure only if the books
         // took every order the engine queued.
         if (!workloadOk) {
-            std::fprintf(stderr, "WORKLOAD CHECK FAILED: books refused orders or cancels, or "
-                                 "STP-cancelled orders, in experiment A\n");
+            std::fprintf(stderr, "WORKLOAD CHECK FAILED: books shed or STP-cancelled orders, or "
+                                 "a cancel found its order gone, in experiment A\n");
             return 1;
         }
     }

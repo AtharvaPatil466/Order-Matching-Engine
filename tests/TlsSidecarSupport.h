@@ -61,17 +61,27 @@ inline bool onPath(const char* tool) {
     return sh(std::string("command -v ") + tool + " >/dev/null 2>&1") == 0;
 }
 
+// A port nothing listens on, and none this run was given before. Below the range
+// the kernel hands to outgoing connections (32768 up on Linux): a port out of
+// that range, free when looked at, could be some connection's own end by the
+// time stunnel bound it.
 inline uint16_t freePort() {
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    socklen_t n = sizeof a;
-    const bool ok = fd >= 0 && ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0 &&
-                    ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &n) == 0;
-    if (fd >= 0) ::close(fd);
-    require(ok, "could not find a free port");
-    return ntohs(a.sin_port);
+    constexpr int kFirst = 27000, kSpan = 2000;
+    static int next = static_cast<int>(::getpid()) * 50 % kSpan;   // two tests at once start apart
+    for (int tried = 0; tried < kSpan; ++tried) {
+        const int port = kFirst + next;
+        next = (next + 1) % kSpan;
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons(static_cast<uint16_t>(port));
+        a.sin_addr.s_addr = htonl(INADDR_ANY);   // some configurations listen on every address
+        const bool ok = fd >= 0 && ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0;
+        if (fd >= 0) ::close(fd);
+        if (ok) return static_cast<uint16_t>(port);
+    }
+    require(false, "could not find a free port");
+    return 0;
 }
 
 // This host's address on its outbound interface, or "" if it has none off

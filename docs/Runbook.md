@@ -220,6 +220,8 @@ grep -F "Order Gateway listening on 127.0.0.1:9001" /var/lib/orderengine/engine.
 | `--replay-legacy-journal` | `OB_REPLAY_LEGACY_JOURNAL=1` | off | Replay an epoch-0 journal (§2) |
 | `--session-schedule PRE,OPEN,CLOSE_AUCTION,CLOSE` | `OB_SESSION_SCHEDULE` | off | Session timetable, HH:MM UTC. Without it `MOC`, `LOC` and a `DAY` order with no expiry are refused |
 | `--itch-dest IPV4:PORT` | `OB_ITCH_DEST` | off | Publish ITCH over MoldUDP64 to this address (§8, "ITCH market-data feed"). Also `itch_dest` |
+| `--itch-dest-b IPV4:PORT` | `OB_ITCH_DEST_B` | off | A second copy of the feed (§8, "Two lines"). Also `itch_dest_b` |
+| `--itch-interface ADDR`, `--itch-interface-b ADDR` | `OB_ITCH_INTERFACE`, `OB_ITCH_INTERFACE_B` | routed | The address each line's multicast leaves by. Also `itch_interface`, `itch_interface_b` |
 | `--itch-session S` | `OB_ITCH_SESSION` | OBENGINE | MoldUDP64 session. Also `itch_session` |
 | `--itch-seq-file PATH` | `OB_ITCH_SEQ_FILE` | — | The feed's sequence, kept across restarts; required with a journal. Also `itch_seq_file` |
 | `--itch-retransmit-port P` | `OB_ITCH_RETRANSMIT_PORT` | 0 | SoupBinTCP retransmission port; 0 runs none. Also `itch_retransmit_port` |
@@ -1000,6 +1002,9 @@ the binary.
 | Flag | Environment | Default | Meaning |
 |---|---|---|---|
 | `--itch-dest IPV4:PORT` | `OB_ITCH_DEST` | off | Where every MoldUDP64 datagram goes: a multicast group or a unicast address. The feed is off unless this is set |
+| `--itch-dest-b IPV4:PORT` | `OB_ITCH_DEST_B` | off | Line B: every datagram is sent here too (below, "Two lines"). Another group or port than `--itch-dest` |
+| `--itch-interface ADDR` | `OB_ITCH_INTERFACE` | routed | This host's address on the network the multicast leaves by; only with a multicast `--itch-dest`. An address the host does not have refuses to boot |
+| `--itch-interface-b ADDR` | `OB_ITCH_INTERFACE_B` | routed | The same for `--itch-dest-b` |
 | `--itch-session S` | `OB_ITCH_SESSION` | OBENGINE | The MoldUDP64 session: 1 to 10 printable characters, no spaces. On a node that replicates 1 to 4 (default OB), and the term follows: `OB000007` (below, "After a failover") |
 | `--itch-seq-file PATH` | `OB_ITCH_SEQ_FILE` | — | Where the feed keeps its sequence. Required unless `--no-journal`; its directory must be writable |
 | `--itch-retransmit-port P` | `OB_ITCH_RETRANSMIT_PORT` | 0 | The SoupBinTCP retransmission service; 0 runs none, and a lost datagram is then gone |
@@ -1022,6 +1027,26 @@ flag and the environment. Any bad value refuses to boot, and so does an
   - --itch-ttl '300': not a number from 0 to 255 (the multicast TTL)
   - --itch-seq-file: required with a journal. Without it a restarted feed starts its sequence at 1 again and subscribers drop every new message as a duplicate; set --itch-seq-file PATH (OB_ITCH_SEQ_FILE)
 ```
+
+**Two lines.** With `--itch-dest-b` every datagram leaves twice, the same bytes
+to each destination, so a subscriber that takes both misses only what both lose.
+Give the lines separate networks, or a switch takes both:
+
+<!-- runbook-smoke: skip — settings for a host with two networks -->
+```ini
+itch_dest        = 239.1.1.1:26400
+itch_interface   = 10.0.0.5
+itch_dest_b      = 239.1.1.2:26400
+itch_interface_b = 10.0.1.5
+```
+
+A subscriber joins both groups and feeds both into one sequence: it applies
+whichever copy of a number arrives first and drops the other
+(`MoldUDP64Subscriber` does, given both). On a gap it waits a moment for the
+other line's copy before it re-requests. Re-requests and snapshots serve both
+lines alike. `itchSendFailures` and `itchSendFailuresB` count what the host
+refused to send on each; loss beyond the host shows only at subscribers. Both
+lines leave one engine: they do not cover its failure (§10).
 
 **Which port is for what.** Subscribers take the live feed at `--itch-dest`.
 An off-the-shelf MoldUDP64 client re-requests a gap at `--itch-request-port`
@@ -1061,6 +1086,8 @@ stopped are not sent, and the next start of day resyncs every symbol.
 
 **Watching it.** `/metrics` (§4) carries `itchMessagesSent`,
 `itchDatagramsSent` (heartbeats and End of Session included),
+`itchSendFailures` (datagrams this host refused to send; with `--itch-dest-b`
+also `itchDatagramsSentB` and `itchSendFailuresB`),
 `itchHeartbeatsSent`, `itchResyncs`, `itchSeqPersists` and `itchHalted`; with
 `--itch-store` `itchStoreFailed` (1: the disk filled and the store stopped,
 below); with `--itch-snapshot-port` `itchSnapshotsServed`; with

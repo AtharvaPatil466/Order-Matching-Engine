@@ -123,6 +123,44 @@ TEST(ItchFeedFlags, ABadDestinationIsRefused) {
     }
 }
 
+TEST(ItchFeedFlags, ASecondLineIsAnotherDestination) {
+    ItchFeedFlags f;
+    f.dest = "239.1.1.1:26400";
+    f.destB = "239.1.1.2:26410";
+    f.interfaceA = "10.0.0.1";
+    f.interfaceB = "10.0.1.1";
+    ConfigValidationResult vr;
+    const ItchFeedSettings s = check(f, true, vr);
+    ASSERT_TRUE(vr.ok) << vr.errors.front();
+    EXPECT_EQ(s.destIpB, "239.1.1.2");
+    EXPECT_EQ(s.destPortB, 26410);
+    EXPECT_EQ(s.interfaceA, "10.0.0.1");
+    EXPECT_EQ(s.interfaceB, "10.0.1.1");
+
+    f = withDest();
+    for (const char* bad : {"239.1.1.2", "239.1.1.2:0", "localhost:1", "239.1.1.2:26410x"}) {
+        f.destB = bad;
+        EXPECT_TRUE(mentions(onlyError(f), "--itch-dest-b")) << bad;
+    }
+    f.destB = f.dest;
+    EXPECT_TRUE(mentions(onlyError(f), "the same as --itch-dest"));
+}
+
+// The interface is a multicast setting: on a unicast line it would change nothing.
+TEST(ItchFeedFlags, AnInterfaceNeedsAMulticastLineOfItsOwn) {
+    ItchFeedFlags f = withDest();
+    f.interfaceA = "10.0.0.1";
+    EXPECT_TRUE(mentions(onlyError(f), "--itch-interface"));
+    f.dest = "239.1.1.1:26400";
+    f.interfaceA = "eth0";
+    EXPECT_TRUE(mentions(onlyError(f), "not an IPv4 address"));
+    f.interfaceA = "";
+    f.interfaceB = "10.0.0.1";
+    EXPECT_TRUE(mentions(onlyError(f), "--itch-interface-b"));
+    f.destB = "127.0.0.1:26410";
+    EXPECT_TRUE(mentions(onlyError(f), "--itch-interface-b"));
+}
+
 TEST(ItchFeedFlags, ASessionMustFitMoldUdp64sTenPrintableCharacters) {
     for (const char* bad : {"ABCDEFGHIJK", "A B", "TAB\tX"}) {
         ItchFeedFlags f = withDest();
@@ -287,10 +325,14 @@ TEST(ItchFeedFlags, AFeedOptionWithoutAFeedIsRefused) {
     tier2.snapshotPort = "1";
     tier2.snapshotBind = "127.0.0.1";
     tier2.heartbeatMs = "5";
+    tier2.destB = "239.1.1.2:26410";
+    tier2.interfaceA = "10.0.0.1";
+    tier2.interfaceB = "10.0.0.1";
     ConfigValidationResult vr2;
     check(tier2, true, vr2);
-    EXPECT_EQ(vr2.errors.size(), 6u);
-    for (const char* flag : {"--itch-store", "--itch-request-port", "--itch-request-bind",
+    EXPECT_EQ(vr2.errors.size(), 9u);
+    for (const char* flag : {"--itch-dest-b", "--itch-interface", "--itch-interface-b",
+                             "--itch-store", "--itch-request-port", "--itch-request-bind",
                              "--itch-snapshot-port", "--itch-snapshot-bind", "--itch-heartbeat-ms"}) {
         const bool named = std::any_of(vr2.errors.begin(), vr2.errors.end(), [&](const std::string& e) {
             return mentions(e, std::string(flag) + " is set but the ITCH feed is off");
@@ -368,7 +410,8 @@ EngineRun runEngine(const std::vector<std::string>& args,
 TEST(OrderEngineItchFlags, HelpListsEveryItchFlag) {
     const EngineRun r = runEngine({"--no-journal", "--help"});
     EXPECT_EQ(r.exitCode, 0);
-    for (const char* flag : {"--itch-dest", "--itch-session", "--itch-seq-file",
+    for (const char* flag : {"--itch-dest", "--itch-dest-b", "--itch-interface", "--itch-interface-b",
+                             "--itch-session", "--itch-seq-file",
                              "--itch-retransmit-port", "--itch-retransmit-bind", "--itch-ttl",
                              "--itch-store", "--itch-request-port", "--itch-request-bind",
                              "--itch-snapshot-port", "--itch-snapshot-bind", "--itch-heartbeat-ms"})

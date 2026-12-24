@@ -1903,7 +1903,8 @@ The order-level feed is `ItchVenueFeed` (`include/ItchVenueFeed.h`): one `ItchPu
 book (`include/ItchPublisher.h`), all of them on one MoldUDP64 session. These rules are pinned
 by `tests/ItchVenueFeedTest.cpp` and `tests/ItchPublisherTest.cpp`; Rules 13.8 to 13.10 by
 `tests/MoldRequestServerTest.cpp` and `tests/ItchVenueFeedBatchTest.cpp`; Rule 13.11 by `tests/ItchSnapshotTest.cpp`; Rule 13.12 by
-`tests/FailoverClientsTest.cpp` and `tests/OrderEngineItchFlagsTest.cpp`.
+`tests/FailoverClientsTest.cpp` and `tests/OrderEngineItchFlagsTest.cpp`; Rule 13.13 by
+`tests/OrderEngineItchFeedTest.cpp` and `tests/ItchUdpTransportTest.cpp`.
 
 ### Rule 13.1 — The feed hears a book's events only once they are durable
 
@@ -2172,3 +2173,11 @@ Everything a subscriber is told is committed (`docs/HighAvailability.md` §5.2),
 session never takes back a trade. It can lack some: messages of trades that were committed and
 that the old primary had not sent when it died are not sent again. The books of the new session
 include their effect, and the participants' report streams carry the trades.
+
+### Rule 13.13 — A second line carries the same datagrams
+
+With `--itch-dest-b` each datagram is sent to both destinations, line A then line B, with the
+same bytes: data, heartbeats and End of Session. There is one sequence, so a subscriber feeds
+both lines into one, applies the first copy of each number and drops the second as a duplicate;
+it has a gap only where both lines lost the same number. A line that refuses a datagram counts
+it (`itchSendFailures`, `itchSendFailuresB`) and does not keep it from the other.

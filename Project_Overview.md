@@ -49,7 +49,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 | Pro-rata matching, LMM/DMM roles | Library | `ProRataLevelTest`, `LmmDmmTest` · `src/OrderBook.cpp` |
 | OCO links | Library: no gateway message or admin route registers one | `OcoScopeTest` · `include/ContingencyManager.h` |
 | Hierarchical risk, fees, CAT trail, queue backpressure | Library; their admin endpoints were deleted because they always answered zero | `include/HierarchicalRiskManager.h`, `include/FeeEngine.h`, `include/CatReporter.h` |
-| ITCH 5.0 over MoldUDP64, SoupBinTCP retransmission | Yes, with `--itch-dest` (retransmission with `--itch-retransmit-port`); published from the order port's event thread after durability, counters on `/metrics` and `/prometheus` <!-- claim:itch-feed-binary --> | `OrderEngineItchFeedTest`, `OrderEngineItchFlagsTest`, `ItchVenueFeedTest` · `include/ItchVenueFeed.h`, `src/main.cpp` |
+| ITCH 5.0 over MoldUDP64, SoupBinTCP retransmission | Yes, with `--itch-dest` (retransmission with `--itch-retransmit-port`); published from the order port's event thread after durability, counters on `/metrics` and `/prometheus` <!-- claim:itch-feed-binary --> With `--itch-dest-b`, a second copy of every datagram on a line of its own <!-- claim:itch-two-lines --> | `OrderEngineItchFeedTest`, `OrderEngineItchFlagsTest`, `ItchVenueFeedTest` · `include/ItchVenueFeed.h`, `src/main.cpp` |
 | ITCH tier 2: store, UDP re-request, snapshots, batching, heartbeats | Yes: `--itch-store` (re-requests across restarts), `--itch-request-port` (standard MoldUDP64 request over UDP), `--itch-snapshot-port` (late joiners), `--itch-heartbeat-ms`; messages share datagrams <!-- claim:itch-tier2-binary --> | `OrderEngineItchTier2Test`, `MoldStoreTest`, `MoldRequestServerTest`, `ItchSnapshotTest`, `ItchVenueFeedBatchTest` · `include/MoldPacketJournal.h`, `include/MoldRequestServer.h`, `include/ItchSnapshotService.h` |
 | Replication, FIX, OUCH, SBE, DPDK, `GatewayServer` | Deleted | `EngineRefusesReplicationRoleTest` (a role refuses to boot) |
 
@@ -495,11 +495,11 @@ Open on this commit.
 
 **Market data (ITCH)**
 - Trade messages a primary had not sent when it died are never published (the books and the report streams have the trades).
-- No A/B line redundancy: one MoldUDP64 stream, so a loss is recovered only by re-request.
 - No conflated (top-of-book) feed.
 - The UDP re-request server answers whatever source address a request carries, so on a routable address it is an amplifier unless the network filters spoofed sources (MatchingRules Rule 13.8); it binds loopback by default. It has no "unavailable" answer: a range it does not hold gets nothing.
 - Without `--itch-store` the re-request window is the last 65536 messages of the engine life, in memory; with it the store is never trimmed (it grows with every message; Runbook §8) and starting a new session means removing it with the sequence file.
 - No venue-wide `S` `Q`/`M`/`E` for the session's phases; each symbol gets an `H`.
+- Both lines of the feed leave from one thread, A then B: a network card that makes the kernel hold a send on one holds the other, and the order port, with it. Two lines have run on loopback only, never on two real networks.
 - `/orderbook_md` republishes a book only after the gateway dropped one of its reports: a reader lapped by the ring has no snapshot to ask for, and a republished snapshot carries no last trade.
 - The scheduled-transition case of `OrderEngineItchFeedTest` skips on a UTC weekend and in 00:00–00:05 (the binary has no clock seam); on this branch it has only been seen skipped.
 - A halted feed (sequence file not writable) is not covered by a binary-level test: its `[ITCH] HALTED` line and `itchHalted` gauge are read from code.

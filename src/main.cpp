@@ -152,6 +152,13 @@ int main(int argc, char* argv[]) {
          "session timetable, HH:MM UTC; the close cancels DAY orders [OB_SESSION_SCHEDULE]"},
         {"--itch-dest", "IPV4:PORT",
          "publish ITCH 5.0 over MoldUDP64 to this address; off unless set [OB_ITCH_DEST]"},
+        {"--itch-dest-b", "IPV4:PORT",
+         "send every datagram here too, a second copy for subscribers to take both "
+         "[OB_ITCH_DEST_B]"},
+        {"--itch-interface", "ADDR",
+         "this host's address on the network --itch-dest's multicast leaves by (default: routed) "
+         "[OB_ITCH_INTERFACE]"},
+        {"--itch-interface-b", "ADDR", "the same for --itch-dest-b [OB_ITCH_INTERFACE_B]"},
         {"--itch-session", "S", "MoldUDP64 session, at most 10 characters (default OBENGINE); on "
                                 "a node that replicates at most 4 (default OB), and the term "
                                 "follows [OB_ITCH_SESSION]"},
@@ -374,6 +381,9 @@ int main(int argc, char* argv[]) {
         ConfigValidationResult vr;
         itch = validateItchFeed(
             {.dest = setting("--itch-dest", "itch_dest", ""),
+             .destB = setting("--itch-dest-b", "itch_dest_b", ""),
+             .interfaceA = setting("--itch-interface", "itch_interface", ""),
+             .interfaceB = setting("--itch-interface-b", "itch_interface_b", ""),
              .session = setting("--itch-session", "itch_session", ""),
              .seqFile = setting("--itch-seq-file", "itch_seq_file", ""),
              .retransmitPort = setting("--itch-retransmit-port", "itch_retransmit_port", ""),
@@ -748,6 +758,10 @@ int main(int argc, char* argv[]) {
                 .destIp = feed.destIp,
                 .destPort = feed.destPort,
                 .ttl = feed.ttl,
+                .interfaceIp = feed.interfaceA,
+                .destIpB = feed.destIpB,
+                .destPortB = feed.destPortB,
+                .interfaceIpB = feed.interfaceB,
                 .seqFile = feed.seqFile,
                 .seqReserveBlock = 65536,
                 .retransmitCapacity = size_t{1} << 16,
@@ -780,7 +794,10 @@ int main(int argc, char* argv[]) {
                 return false;
             }
             std::cout << "[ITCH] Publishing ITCH 5.0 over MoldUDP64 to " << feed.destIp << ":"
-                      << feed.destPort << ", session " << feed.session << ", start of day sent ("
+                      << feed.destPort
+                      << (feed.destIpB.empty() ? "" : " and " + feed.destIpB + ":" +
+                                                      std::to_string(feed.destPortB))
+                      << ", session " << feed.session << ", start of day sent ("
                       << itchFeed->messagesSent() << " messages, next sequence "
                       << itchFeed->nextSequence() << ")";
             if (itchFeed->retransmitPort() != 0)
@@ -939,6 +956,11 @@ int main(int argc, char* argv[]) {
         using Feed = ItchVenueFeed&;
         feedMetric("itchMessagesSent", [](Feed f) -> uint64_t { return f.messagesSent(); });
         feedMetric("itchDatagramsSent", [](Feed f) -> uint64_t { return f.datagramsSent(); });
+        feedMetric("itchSendFailures", [](Feed f) -> uint64_t { return f.sendFailures(); });
+        if (!itch.destIpB.empty()) {
+            feedMetric("itchDatagramsSentB", [](Feed f) -> uint64_t { return f.datagramsSentB(); });
+            feedMetric("itchSendFailuresB", [](Feed f) -> uint64_t { return f.sendFailuresB(); });
+        }
         feedMetric("itchResyncs", [](Feed f) -> uint64_t { return f.resyncs(); });
         feedMetric("itchSeqPersists", [](Feed f) -> uint64_t { return f.seqPersists(); });
         feedMetric("itchHalted", [](Feed f) -> uint64_t { return f.halted(); });

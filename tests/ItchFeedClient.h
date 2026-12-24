@@ -27,6 +27,12 @@
 //     the start-of-day messages that follow rebuild them;
 //   * 'H': the symbol's trading state, kept as a history.
 //
+// A venue with a second copy of the feed (--itch-dest-b): startLineB() before
+// start() opens a second port, and its datagrams go through the same path, so
+// whichever copy of a message arrives first is applied and the other is a
+// duplicate. loseAlternately() loses every second data datagram of each line,
+// a different half on each: neither line alone carries the feed.
+//
 // Instead of SoupBinTCP it can recover over UDP (setRequestPort): a standard
 // 20-byte MoldUDP64 request (Rule 13.8) from a socket of its own, answered with
 // ordinary downstream packets that take the same dedup path. A request goes
@@ -139,26 +145,16 @@ public:
         drop_ = std::move(seqs);
     }
 
+    // Before start(): receive a second copy of the feed on portB().
+    bool startLineB() { return openLine(fdB_, portB_, 0); }
+    void loseAlternately() {
+        const std::lock_guard<std::mutex> lock(mu_);
+        loseAlternately_ = true;
+    }
+
     // Bind 127.0.0.1:`port` (0 picks one; port() reports it) and start receiving.
     bool start(uint16_t port = 0) {
-        fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
-        if (fd_ < 0) return false;
-        const int rcvBuf = 8 << 20;  // a recovery stalls this thread; let the kernel hold the rest
-        ::setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
-        timeval tv{0, 100 * 1000};   // so the loop sees stop()
-        ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(port);
-        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-        if (::bind(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-            ::close(fd_);
-            fd_ = -1;
-            return false;
-        }
-        socklen_t len = sizeof(addr);
-        ::getsockname(fd_, reinterpret_cast<sockaddr*>(&addr), &len);
-        port_ = ntohs(addr.sin_port);
+        if (!openLine(fd_, port_, port)) return false;
         reqFd_ = ::socket(AF_INET, SOCK_DGRAM, 0);   // UDP re-requests and their answers
         sockaddr_in any{};
         any.sin_family = AF_INET;
@@ -223,6 +219,7 @@ public:
     }
 
     uint16_t port() const { return port_; }
+    uint16_t portB() const { return portB_; }
 
     // ── What the client has rebuilt, by symbol id. Every accessor locks. ──
     template <typename F>
@@ -309,8 +306,30 @@ public:
     }
 
 private:
+    static bool openLine(int& fd, uint16_t& bound, uint16_t port) {
+        fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        if (fd < 0) return false;
+        const int rcvBuf = 8 << 20;  // a recovery stalls this thread; let the kernel hold the rest
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+        timeval tv{0, 100 * 1000};   // so the loop sees stop()
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            fd = -1;
+            return false;
+        }
+        socklen_t len = sizeof(addr);
+        ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
+        bound = ntohs(addr.sin_port);
+        return true;
+    }
+
     void stopSockets() {
-        for (int* fd : {&fd_, &reqFd_}) {
+        for (int* fd : {&fd_, &fdB_, &reqFd_}) {
             if (*fd >= 0) ::close(*fd);
             *fd = -1;
         }
@@ -319,13 +338,16 @@ private:
     void recvLoop() {
         std::vector<uint8_t> buf(64 * 1024);
         while (running_.load()) {
-            pollfd fds[2] = {{fd_, POLLIN, 0}, {reqFd_, POLLIN, 0}};
-            ::poll(fds, 2, 100);  // a timeout looks at running_ again
-            if (fds[0].revents & POLLIN) {
-                const ssize_t n = ::recv(fd_, buf.data(), buf.size(), 0);
+            // poll() skips a negative fd: no line B.
+            pollfd fds[3] = {{fd_, POLLIN, 0}, {reqFd_, POLLIN, 0}, {fdB_, POLLIN, 0}};
+            ::poll(fds, 3, 100);  // a timeout looks at running_ again
+            for (const int line : {0, 1}) {
+                const pollfd& p = fds[line == 0 ? 0 : 2];
+                if (!(p.revents & POLLIN)) continue;
+                const ssize_t n = ::recv(p.fd, buf.data(), buf.size(), 0);
                 if (n > 0 && listening_.load()) {
                     const std::lock_guard<std::mutex> lock(mu_);
-                    onDatagram(buf.data(), static_cast<size_t>(n));
+                    onDatagram(buf.data(), static_cast<size_t>(n), line);
                     recoverIfBehind();
                 }
             }
@@ -349,7 +371,7 @@ private:
         applyContiguous();
     }
 
-    void onDatagram(const uint8_t* data, size_t len) {
+    void onDatagram(const uint8_t* data, size_t len, int line) {
         MoldHeader h;
         const bool isMold = moldReadHeader(data, len, h);
         if (isMold && onSession_ && isLaterTerm(h.session)) takeSession(h.session);
@@ -365,6 +387,10 @@ private:
             endOfSession_ = true;
             eventAtEnd_ = events_.empty() ? '\0' : events_.back();
         } else {
+            if (loseAlternately_ && lineDatagrams_[line]++ % 2 == static_cast<uint64_t>(line)) {
+                ++dropped_;
+                return;
+            }
             arrivals_.push_back(h.sequenceNumber);
             highest_ = std::max(highest_, h.sequenceNumber + h.messageCount - 1);
             const auto from = drop_.lower_bound(h.sequenceNumber);
@@ -589,8 +615,10 @@ private:
     std::function<uint16_t(uint64_t)> onSession_;
     uint64_t sessionsTaken_{0};
     int fd_{-1};
+    int fdB_{-1};
     int reqFd_{-1};
     uint16_t port_{0};
+    uint16_t portB_{0};
     std::atomic<bool> running_{false};
     std::atomic<bool> listening_{true};
     std::thread thread_;
@@ -605,6 +633,8 @@ private:
     std::vector<char> events_;
     std::vector<uint64_t> arrivals_;
     std::set<uint64_t> drop_;
+    bool loseAlternately_{false};
+    uint64_t lineDatagrams_[2]{};   // data datagrams seen per line, for loseAlternately()
     uint16_t retransmitPort_{0};
     uint16_t requestPort_{0};
     uint64_t askedFrom_{0};

@@ -229,6 +229,6 @@ the assertion a row depends on, so editing it out of the test fails the check.
 | `stp-default-cancel-incoming` | `CancelledBySTP` |
 | `submit-field-validation` | `InvalidFieldValue` |
 | `tls-plaintext-refused` | `--gateway-allow-plaintext`, `validateGatewayBind` |
-| `tls-cert-binding` | `from=127.0.1.`, `GatewayTlsSidecarTest=-sess_in` |
+| `tls-cert-binding` | `127.0.1.1`, `GatewayTlsSidecarTest=-sess_in` |
 | `tls-sidecar-config` | `-tls1_1`, `verifyChain` |
 | `tls-sidecar-e2e` | `stunnel.conf`, `TradeNotification` |

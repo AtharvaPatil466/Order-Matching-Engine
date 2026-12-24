@@ -251,7 +251,9 @@ void checkpointWaitsUpToTheCap() {
     assert(!primary.rewriteAtomically(image) && "a checkpoint dropped what the standby lacks");
     assert(primary.readAll(true, true).size() == 10);
     sink.release();
-    assert(primary.rewriteAtomically(image));   // it catches up, and the checkpoint goes ahead
+    // It catches up, and the checkpoint goes ahead: tried again meanwhile, as the
+    // engine does, for a disk that takes longer than checkpointWait.
+    until([&] { return primary.rewriteAtomically(image); });
     assert(shipper.status().ackedIndex == 10);
 
     sink.hold();

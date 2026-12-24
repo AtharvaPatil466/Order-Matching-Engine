@@ -29,7 +29,7 @@
 // reads the file, and this one reads a file without any.
 //
 // Memory: one 4-byte record number per stored report (a participant's stream
-// is an array of them), so 10 million reports is 40 MB.
+// is an array of them), so 10 million reports is 40 MB. Marks are only counted.
 // ponytail: whole index in memory; a sparse per-participant index plus a scan
 // if a store must outgrow RAM.
 //
@@ -117,7 +117,7 @@ public:
     uint64_t append(ParticipantId p, const GatewayResponse& r) {
         if (fd_ < 0 || failed()) return 0;
         Stream& s = streams_[p];
-        const uint64_t seq = s.records.size() + s.pending + 1;
+        const uint64_t seq = s.stored + s.pending + 1;
         ++s.pending;
         const size_t at = buffered_.size();
         buffered_.resize(at + kRecordBytes, 0);
@@ -205,7 +205,7 @@ public:
             uint64_t who = 0;
             std::memcpy(&who, inFlight_.data() + at + 4, sizeof who);
             Stream& s = streams_[who];
-            s.records.push_back(recordNo);
+            s.add(who, recordNo);
             --s.pending;
             noteStored(who, inFlight_.data() + at);
         }
@@ -218,7 +218,7 @@ public:
     // The last stored number of `p`'s stream; 0 when it has none.
     uint64_t last(ParticipantId p) const {
         const auto it = streams_.find(p);
-        return it == streams_.end() ? 0 : it->second.records.size();
+        return it == streams_.end() ? 0 : it->second.stored;
     }
 
     // Up to `max` of `p`'s stored reports from number `from` on, in order:
@@ -260,7 +260,14 @@ public:
 private:
     struct Stream {
         std::vector<uint32_t> records;   // record number of stream number i + 1
+        uint64_t stored{0};              // the last stored number
         uint64_t pending{0};             // appended, not yet flushed
+
+        // Nobody reads a mark by number, and there is one a flush.
+        void add(uint64_t who, uint32_t recordNo) {
+            ++stored;
+            if (who != kMarkParticipant) records.push_back(recordNo);
+        }
     };
 
     static std::string header() {
@@ -356,14 +363,14 @@ private:
                     return (what = "is corrupt: record " + std::to_string(damaged) +
                                    " is damaged and whole records follow it"),
                            false;
-                std::vector<uint32_t>& recs = streams_[who].records;
-                if (seq != recs.size() + 1)
+                Stream& s = streams_[who];
+                if (seq != s.stored + 1)
                     return (what = "is corrupt: record " + std::to_string(i + k) +
                                    " is participant " + std::to_string(who) + "'s number " +
                                    std::to_string(seq) + ", expected " +
-                                   std::to_string(recs.size() + 1)),
+                                   std::to_string(s.stored + 1)),
                            false;
-                recs.push_back(static_cast<uint32_t>(i + k));
+                s.add(who, static_cast<uint32_t>(i + k));
                 noteStored(who, buf.data() + k * rec);
             }
         }

@@ -68,6 +68,10 @@ void randomFlow(uint32_t seed, bool faults = false) {
             if (rng() % 4 == 0) primary.commitPending();
             if (rng() % 60 == 0) {
                 remember();
+                // A fault can have cost the standby its connection, and a
+                // checkpoint waits only for one that is connected: past it, it
+                // would need a copy, which nobody makes here.
+                if (faults) until([&] { return shipper.status().ackedIndex == primary.lastIndex(); });
                 until([&] { return primary.rewriteAtomically(image); });   // waits for the standby
                 arm(true);
             }

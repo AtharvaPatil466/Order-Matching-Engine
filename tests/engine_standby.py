@@ -5,7 +5,7 @@ invariant 6).
 
 StandbyPromoteTest checks the Standby class; this checks what main.cpp opens
 around it: the order port, the workers, the expiry timer, the session scheduler
-and the ITCH feed. Two nodes on loopback, every port picked by the kernel.
+and the ITCH feed. Two nodes on loopback.
 
 Usage: engine_standby.py <path-to-OrderEngine>
 """
@@ -17,10 +17,23 @@ TOKEN = "test-token-of-this-run"
 WAIT = 60                     # seconds, for anything that must happen
 
 
+# Below the range the kernel gives to outgoing connections (32768 up on Linux),
+# and never one twice: a port the kernel picks can be handed out again, or taken
+# by a connection, before the engine opens it.
+_next_port = 25000 + os.getpid() * 50 % 2000
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    global _next_port
+    while True:
+        port = _next_port
+        _next_port = 25000 + (_next_port + 1 - 25000) % 2000
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                pass
 
 
 class Node:

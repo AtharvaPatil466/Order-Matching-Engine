@@ -54,6 +54,13 @@ public:
     Clock::time_point       lastAck_{};
     bool                    everAcked_{false};
     bool                    stopping{false};
+    Clock::time_point       lostAt_{};   // when it was last disconnected
+
+    // Under `mu`. Connected, or lost less than `grace` ago: a broken connection
+    // is made again in milliseconds.
+    bool hereOrBackSoon(milliseconds grace) const {
+        return s_.connected || (!s_.peer.empty() && Clock::now() - lostAt_ < grace);
+    }
 
     void connected(const std::string& peer, uint64_t acked, uint64_t shipped) {
         {
@@ -93,6 +100,7 @@ public:
             std::lock_guard<std::mutex> lock(mu);
             if (!s_.connected) return;
             s_.connected = false;
+            lostAt_ = Clock::now();
             peer = s_.peer;
             changed.notify_all();
         }
@@ -324,7 +332,8 @@ struct ReplicationShipper::Impl {
         const auto deadline = Clock::now() + options.checkpointWait;
         std::unique_lock<std::mutex> lock(link.mu);
         const auto needed = [&] {
-            return link.s_.connected && !link.stopping && link.s_.ackedIndex < index;
+            return link.hereOrBackSoon(options.checkpointWait) && !link.stopping &&
+                   link.s_.ackedIndex < index;
         };
         const auto tooLarge = [&] { return journal.bytesOnDisk() >= options.checkpointHoldBytes; };
         while (needed() && !tooLarge() && Clock::now() < deadline)

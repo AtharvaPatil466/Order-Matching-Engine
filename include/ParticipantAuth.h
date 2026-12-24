@@ -52,7 +52,10 @@
 #include "Types.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
+#include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <cstddef>
 #include <string>
@@ -60,6 +63,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <arpa/inet.h>
 #include <sys/stat.h>
 
 namespace OrderMatcher {
@@ -142,11 +146,14 @@ public:
     //     firm-b:0th3r:200
     //     audit:3rd:100,200:drop-copy
     //     surveillance:4th:*:drop-copy
+    //     firm-c:5th:300:from=127.0.1.3
     //
-    // A fourth field marks a drop-copy credential (the only kind it names): it
-    // hears the reports of the ids it lists, or of every participant for `*`,
-    // and sends no order. `*` is refused on a trading credential. A secret
-    // cannot hold ':', so no file that loaded before has a fourth field.
+    // `drop-copy` marks a credential that hears the reports of the ids it
+    // lists, or of every participant for `*`, and sends no order. `*` is
+    // refused on a trading credential. `from=` names the one IPv4 address the
+    // login must come from: the TLS sidecar gives each client certificate its
+    // own, which ties the account to the certificate (docs/Runbook.md section
+    // 8). A secret cannot hold ':', so no file that loaded before has either.
     //
     // Deliberately a SEPARATE file rather than a key in engine.conf, following
     // the precedent already set by the admin token (--admin-token /
@@ -161,7 +168,8 @@ public:
     int loadFromFile(const std::string& path, std::string* error = nullptr) {
         std::ifstream in(path);
         if (!in) {
-            if (error) *error = "cannot open credentials file: " + path;
+            if (error) *error = "cannot open credentials file: " + path + " (" +
+                                std::strerror(errno) + ")";
             return -1;
         }
 
@@ -191,16 +199,21 @@ public:
                 return -1;
             }
             bool dropCopy = false;
-            if (const size_t c3 = idList.find(':'); c3 != std::string::npos) {
-                const std::string kind = trim(idList.substr(c3 + 1));
-                if (kind != "drop-copy") {
-                    if (error) *error = "line " + std::to_string(lineNo) +
-                                        ": unknown credential kind '" + kind +
-                                        "' (the only one is drop-copy)";
+            uint32_t from = 0;
+            for (size_t c = idList.rfind(':'); c != std::string::npos; c = idList.rfind(':')) {
+                const std::string field = trim(idList.substr(c + 1));
+                in_addr addr{};
+                if (field == "drop-copy" && !dropCopy) {
+                    dropCopy = true;
+                } else if (from == 0 && field.rfind("from=", 0) == 0 &&
+                           ::inet_pton(AF_INET, field.c_str() + 5, &addr) == 1 && addr.s_addr != 0) {
+                    from = addr.s_addr;
+                } else {
+                    if (error) *error = "line " + std::to_string(lineNo) + ": bad field '" + field +
+                                        "' after the ids: drop-copy or from=IPV4-ADDRESS, each once";
                     return -1;
                 }
-                dropCopy = true;
-                idList.resize(c3);
+                idList.resize(c);
             }
             if (trim(idList) == "*") {
                 if (!dropCopy) {
@@ -209,7 +222,7 @@ public:
                                         "drop-copy credential";
                     return -1;
                 }
-                loaded[user] = Credential{secret, {}, true, true};
+                loaded[user] = Credential{secret, {}, true, true, from};
                 continue;
             }
 
@@ -250,7 +263,7 @@ public:
                                     ": credential '" + user + "' lists no participant ids";
                 return -1;
             }
-            loaded[user] = Credential{secret, std::move(ids), dropCopy, false};
+            loaded[user] = Credential{secret, std::move(ids), dropCopy, false, from};
         }
 
         credentials_ = std::move(loaded);
@@ -284,8 +297,9 @@ public:
         return ids;
     }
 
-    // Each credential as "user:ids" (or "user:ids:drop-copy"), users and ids
-    // ascending, without its secret: what two nodes compare (ConfigHash.h).
+    // Each credential as "user:ids", with ":drop-copy" and ":from=ADDRESS" where
+    // set, users and ids ascending, without its secret: what two nodes compare
+    // (ConfigHash.h).
     std::vector<std::string> describe() const {
         std::vector<std::string> out;
         for (const auto& [user, c] : credentials_) {
@@ -296,17 +310,24 @@ public:
                 line += (i ? "," : "") + std::to_string(ids[i]);
             if (c.everyParticipant) line += "*";
             if (c.dropCopy) line += ":drop-copy";
+            if (c.from != 0) {
+                char ip[INET_ADDRSTRLEN] = {};
+                ::inet_ntop(AF_INET, &c.from, ip, sizeof(ip));
+                line += std::string(":from=") + ip;
+            }
             out.push_back(std::move(line));
         }
         std::sort(out.begin(), out.end());
         return out;
     }
 
-    // Authenticate a session. Returns an invalid identity on any failure —
-    // unknown user and wrong secret are deliberately indistinguishable, so a
-    // probe cannot enumerate valid users.
-    AuthorizedIdentity authenticate(std::string_view user,
-                                    std::string_view secret) const {
+    // Authenticate a session whose peer is `from` (network order; 0 when the
+    // caller does not know, which a credential with `from=` refuses). Returns
+    // an invalid identity on any failure — unknown user, wrong secret and wrong
+    // address are deliberately indistinguishable, so a probe cannot enumerate
+    // valid users.
+    AuthorizedIdentity authenticate(std::string_view user, std::string_view secret,
+                                    uint32_t from = 0) const {
         AuthorizedIdentity id;
         auto it = credentials_.find(std::string(user));
         if (it == credentials_.end()) {
@@ -316,6 +337,7 @@ public:
             return id;
         }
         if (!constantTimeEquals(secret, it->second.secret)) return id;
+        if (it->second.from != 0 && it->second.from != from) return id;
 
         id.valid_   = true;
         id.dropCopy_ = it->second.dropCopy;
@@ -338,6 +360,7 @@ private:
         std::vector<ParticipantId> allowed;
         bool                       dropCopy{false};
         bool                       everyParticipant{false};
+        uint32_t                   from{0};   // 0: from anywhere
     };
 
     // Same length class as a typical secret; only the work done comparing it

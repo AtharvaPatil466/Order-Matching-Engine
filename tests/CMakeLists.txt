@@ -758,6 +758,14 @@ add_test(NAME SessionControlRaceTest COMMAND SessionControlRaceTest)
 set_tests_properties(SessionControlRaceTest PROPERTIES TIMEOUT 120
                      LABELS "project;session;concurrency")
 
+# waitForDrain() must not count another producer's order for the caller's own.
+add_executable(DrainWaitsForEveryMessageTest DrainWaitsForEveryMessageTest.cpp)
+target_link_libraries(DrainWaitsForEveryMessageTest PRIVATE OrderMatcher)
+enable_assertions(DrainWaitsForEveryMessageTest)
+add_test(NAME DrainWaitsForEveryMessageTest COMMAND DrainWaitsForEveryMessageTest)
+set_tests_properties(DrainWaitsForEveryMessageTest PROPERTIES TIMEOUT 120
+                     LABELS "project;concurrency")
+
 # Roadmap 0.12: Stop with price <= 0, Market with minQty and Pegged each left
 # the book holding an order it must never hold; refused at admission.
 add_executable(OrderTypeAdmissionTest OrderTypeAdmissionTest.cpp)

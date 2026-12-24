@@ -316,9 +316,8 @@ bool MatchingEngine::pushWithBackpressure(size_t threadIndex, const OrderRequest
 // Bounded sibling of enqueueControl, for the one caller that must not spin
 // forever: stopAsync's Shutdown, pushed after the admission gates are closed,
 // so it deliberately does not pass through them.
-// Does the submitted_/wakeup bookkeeping ONLY on success: counting a
-// message that was never queued would make waitForDrain() wait for something
-// that is never going to be processed.
+// Does the submitted/wakeup bookkeeping ONLY on success: counting a message
+// that was never queued would keep a worker's backstop exit waiting for it.
 bool MatchingEngine::tryEnqueueControl(size_t threadIndex, const OrderRequest& req,
                                        uint64_t maxSpins) {
     for (uint64_t spins = 0; spins < maxSpins; ++spins) {
@@ -358,10 +357,7 @@ void MatchingEngine::enqueueControl(size_t threadIndex, const OrderRequest& req)
                 .kv("spins", (long long)spins));
         }
     }
-    // Same bookkeeping enqueueSafe does on success. The submitted counter in
-    // particular is what makes the subsequent waitForDrain() actually wait for
-    // this message: a dropped enqueue never bumped it, so waitForDrain returned
-    // immediately and the caller believed a sweep had run that never did.
+    // Same bookkeeping enqueueSafe does on success.
     threadStats_[threadIndex].submitted.fetch_add(1, std::memory_order_relaxed);
     queueWakeups_[threadIndex].fetch_add(1, std::memory_order_release);
     queueWakeups_[threadIndex].notify_one();
@@ -809,9 +805,13 @@ void MatchingEngine::waitForDrain() {
     // slow worker has not yet reached the message the caller is waiting on —
     // so setTradingStateBatch returned with books still unflipped, and the
     // caller then read state the worker was writing (THR-1).
+    //
+    // The target is the ring position, not `submitted`: a producer counts its
+    // message only after the push, so one the worker finished first stood in
+    // for the caller's own, and the wait ended with that one still queued.
     std::vector<uint64_t> targets(numThreads_);
     for (size_t i = 0; i < numThreads_; ++i) {
-        targets[i] = threadStats_[i].submitted.load(std::memory_order_acquire);
+        targets[i] = requestsQueued(i);
     }
     uint64_t spins = 0;
     for (size_t i = 0; i < numThreads_; ++i) {

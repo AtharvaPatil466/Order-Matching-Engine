@@ -276,6 +276,9 @@ inline std::vector<int> validateWorkerCores(const Config& cfg, size_t workers,
 // setting looks exactly like one that took effect.
 struct ItchFeedFlags {
     std::string dest;            // --itch-dest IPV4:PORT        (OB_ITCH_DEST)
+    std::string destB;           // --itch-dest-b IPV4:PORT      (OB_ITCH_DEST_B)
+    std::string interfaceA;      // --itch-interface ADDR        (OB_ITCH_INTERFACE)
+    std::string interfaceB;      // --itch-interface-b ADDR      (OB_ITCH_INTERFACE_B)
     std::string session;         // --itch-session S             (OB_ITCH_SESSION)
     std::string seqFile;         // --itch-seq-file PATH         (OB_ITCH_SEQ_FILE)
     std::string retransmitPort;  // --itch-retransmit-port P     (OB_ITCH_RETRANSMIT_PORT)
@@ -302,6 +305,10 @@ struct ItchFeedSettings {
     std::string session = kDefaultItchSession;
     std::string destIp;
     uint16_t destPort = 0;
+    std::string destIpB;                       // "": one line
+    uint16_t destPortB = 0;
+    std::string interfaceA;                    // "": the routing table picks
+    std::string interfaceB;
     uint8_t ttl = 1;
     std::string seqFile;                       // "" only with --no-journal
     std::string retransmitBind = "127.0.0.1";  // loopback, like the admin port
@@ -326,6 +333,37 @@ bool parseWhole(const std::string& text, T& out) {
 inline bool isIpv4(const std::string& text) {
     in_addr addr{};
     return ::inet_pton(AF_INET, text.c_str(), &addr) == 1;
+}
+
+inline void checkItchDest(const std::string& text, const char* flag, std::string& ip,
+                          uint16_t& port, ConfigValidationResult& result) {
+    const size_t colon = text.rfind(':');
+    if (colon == std::string::npos || !isIpv4(text.substr(0, colon)) ||
+        !parseWhole(text.substr(colon + 1), port) || port == 0) {
+        result.fail(std::string(flag) + " '" + text + "': expected IPV4:PORT with a port from 1 to "
+                    "65535, e.g. 239.1.1.1:26400");
+    } else {
+        ip = text.substr(0, colon);
+    }
+}
+
+// The address multicast leaves by. Only for a multicast destination: the
+// routing table alone decides where unicast goes.
+inline void checkItchInterface(const std::string& text, const char* flag, const std::string& destIp,
+                               std::string& out, ConfigValidationResult& result) {
+    if (text.empty()) return;
+    in_addr dest{};
+    const bool multicast = ::inet_pton(AF_INET, destIp.c_str(), &dest) == 1 &&
+                           IN_MULTICAST(ntohl(dest.s_addr));
+    if (!isIpv4(text)) {
+        result.fail(std::string(flag) + " '" + text + "': not an IPv4 address (this host's, on the "
+                    "network the line leaves by)");
+    } else if (!multicast) {
+        result.fail(std::string(flag) + " needs a multicast group as its line's destination: "
+                    "anything else leaves where the routing table says");
+    } else {
+        out = text;
+    }
 }
 
 // One of the feed's listening services: a port where 0 runs none, and a bind
@@ -358,6 +396,8 @@ inline ItchFeedSettings validateItchFeed(const ItchFeedFlags& f, bool journalWai
     ItchFeedSettings s;
     if (f.dest.empty()) {
         const std::pair<const char*, const std::string*> options[] = {
+            {"--itch-dest-b", &f.destB}, {"--itch-interface", &f.interfaceA},
+            {"--itch-interface-b", &f.interfaceB},
             {"--itch-session", &f.session}, {"--itch-seq-file", &f.seqFile},
             {"--itch-retransmit-port", &f.retransmitPort},
             {"--itch-retransmit-bind", &f.retransmitBind}, {"--itch-ttl", &f.ttl},
@@ -374,14 +414,17 @@ inline ItchFeedSettings validateItchFeed(const ItchFeedFlags& f, bool journalWai
     }
     s.enabled = true;
 
-    const size_t colon = f.dest.rfind(':');
-    if (colon == std::string::npos || !detail::isIpv4(f.dest.substr(0, colon)) ||
-        !detail::parseWhole(f.dest.substr(colon + 1), s.destPort) || s.destPort == 0) {
-        result.fail("--itch-dest '" + f.dest + "': expected IPV4:PORT with a port from 1 to "
-                    "65535, e.g. 239.1.1.1:26400");
-    } else {
-        s.destIp = f.dest.substr(0, colon);
+    detail::checkItchDest(f.dest, "--itch-dest", s.destIp, s.destPort, result);
+    if (!f.destB.empty()) {
+        if (f.destB == f.dest) {
+            result.fail("--itch-dest-b is the same as --itch-dest: a second copy on the same "
+                        "address is lost with the first; give it its own group or port");
+        } else {
+            detail::checkItchDest(f.destB, "--itch-dest-b", s.destIpB, s.destPortB, result);
+        }
     }
+    detail::checkItchInterface(f.interfaceA, "--itch-interface", s.destIp, s.interfaceA, result);
+    detail::checkItchInterface(f.interfaceB, "--itch-interface-b", s.destIpB, s.interfaceB, result);
 
     if (f.replicated) s.session = kDefaultReplicatedItchSession;
     if (!f.session.empty()) {

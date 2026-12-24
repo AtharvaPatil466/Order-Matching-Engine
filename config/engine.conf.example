@@ -105,6 +105,9 @@ gateway_port    = 9001
 # so a restart continues the sequence; a bad value, or any itch_* key without
 # itch_dest, refuses to boot (docs/Runbook.md, "ITCH market-data feed").
 # itch_dest                 = 239.1.1.1:26400
+# itch_dest_b               = 239.1.1.2:26400   # a second copy of every datagram
+# itch_interface            = 10.0.0.5   # leave by this address; multicast only
+# itch_interface_b          = 10.0.1.5
 # itch_session              = OBENGINE   # with replication: at most 4 characters, the term follows
 # itch_seq_file             = /var/lib/orderengine/itch.seq
 # itch_retransmit_port      = 26401

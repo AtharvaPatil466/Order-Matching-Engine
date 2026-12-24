@@ -3301,23 +3301,23 @@ void OrderBook::uncrossLocked() {
         while (expireDueLocked(now, onLazyExpire_, refused) == kMaxExpiryBatch && !refused) {}
     }
 
-    // H5: resolve self-crossing pairs first, exactly as discovery assumed.
-    std::vector<Order*> selfCrossed;
-    planAuctionSelfCrosses(selfCrossed);
-    for (Order* o : selfCrossed) stpCancelAuctionOrder(o);
-
     // Discover the clearing price via the shared, non-destructive core —
     // the same logic computeAuctionState() publishes pre-cross, so the
     // indicative feed and the executed price can never disagree.
+    // The price assumes the self-crossing pairs are gone (H5), so each pass
+    // cancels the ones its plan names.
     // Rule 9.5 in the cross: an unexecuted minQty order the cross would fill
     // below its minimum is cancelled untraded, as on arrival, and the price is
-    // found again without it. Each pass removes one order, so it ends.
-    AuctionResult res = discoverUncrossPrice();
-    while (res.hasCross) {
-        Order* shortOfMin = minQtyShortInCross(res);
+    // found again without it: at the new price another pair can meet, so the
+    // plan is made again too. Each pass removes one order, so it ends.
+    AuctionResult res;
+    for (;;) {
+        std::vector<Order*> selfCrossed;
+        res = planAuctionSelfCrosses(selfCrossed);
+        for (Order* o : selfCrossed) stpCancelAuctionOrder(o);
+        Order* shortOfMin = res.hasCross ? minQtyShortInCross(res) : nullptr;
         if (!shortOfMin) break;
         cancelOrderImpl(shortOfMin->id);
-        res = discoverUncrossPrice();
     }
     if (!res.hasCross) {
         // Nothing crosses: empty / one-sided / non-overlapping book, or

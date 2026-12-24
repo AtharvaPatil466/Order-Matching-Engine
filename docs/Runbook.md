@@ -138,6 +138,10 @@ and 1.6-F6 that is:
 - with a config file, an order priced outside its symbol's price band (§6),
   which older builds never applied.
 
+An auction in the history can replay differently if it cancelled an order for
+its minimum quantity and one participant then traded with itself in it: that
+pair is now resolved by its self-trade rule instead.
+
 A history with stops, MITs, trailing stops or pegs in it can also replay to
 different trades: a `Stop` now elects a market order, elections test the
 sweep's low and high print, and they run after the triggering order is final

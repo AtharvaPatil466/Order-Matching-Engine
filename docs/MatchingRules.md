@@ -629,6 +629,11 @@ two orders that meet in the cross are both executable at its price, so after the
 cross never meets a same-owner pair; the in-loop STP branch that guarded it was never
 executed and is gone (an `assert` stands in its place).
 
+The plan is made again after each order the cross cancels for its minimum (Rule 9.5), because
+the price moves without it. It was made once: a pair that could meet only at the later price
+traded with itself, or, if nothing else crossed, was left on the open book with its bid above
+its ask.
+
 > `planAuctionSelfCrosses()`, `arrivedNoEarlierThan()` and `stpCancelAuctionOrder()` in
 > `src/OrderBook.cpp`
 
@@ -1616,7 +1621,8 @@ through an auction. **The uncross applies the rule too:** before it executes, an
 `minQty` order that the cross would fill above zero but below its minimum (its allocation in
 the cross's own order: parked market orders, then levels at or through the price, best first,
 queue order) is cancelled untraded, and the price is discovered again without it, until no such
-order remains (`OrderBook::minQtyShortInCross`). It used to fill whatever the cross allocated.
+order remains (`OrderBook::minQtyShortInCross`). Each time, the owner's pairs that can meet at the
+new price are resolved too, as before the first discovery (Rule 4.4). It used to fill whatever the cross allocated.
 An order the cross does not reach at all rests into `Continuous` with its minimum unmet; a
 cancel/replace of such an order that would cross for less than its minimum is refused with
 `FOKInsufficientLiquidity`, the liquidity screen's reason, and leaves the order as it was. As a

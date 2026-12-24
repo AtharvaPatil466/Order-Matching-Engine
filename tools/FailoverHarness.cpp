@@ -36,6 +36,7 @@
 
 
 #include <csignal>
+#include <set>
 
 using namespace soak;
 
@@ -286,7 +287,8 @@ bool Failover::settle() {
     return fail("standby_never_settled", replication(b_) + "\n" + b_.engine.logTail(15));
 }
 
-// Rewrite the standby's journal without the last order that rests untouched,
+// Rewrite the standby's journal without the last order that rests untouched
+// (no fill, and no amend: replay refuses to start on an amend of no order),
 // closing the numbering up, and make its report store again from that: what a
 // standby that skipped the record would hold, and nothing else in it would say.
 bool Failover::skipARecord() {
@@ -296,11 +298,15 @@ bool Failover::skipARecord() {
                                   sh_.maxPrice, ids_);
     std::vector<JournalEntry> records = logRecords(journal, cfg_.out + "/scratch");
     size_t skip = records.size();
+    std::set<OrderId> amended;   // by a record after the one looked at
     // Not the last record: a journal without that is only a shorter prefix.
-    for (size_t i = records.empty() ? 0 : records.size() - 1; i-- > 0 && skip == records.size();) {
+    for (size_t i = records.size(); i-- > 0 && skip == records.size();) {
+        const auto type = records[i].entryType;
+        if (type == JournalEntry::Type::ModifyOrder || type == JournalEntry::Type::CancelReplace)
+            amended.insert(records[i].orderId);
         const auto it = d.orders.find(records[i].orderId);
-        if (records[i].entryType == JournalEntry::Type::AddOrder && it != d.orders.end() &&
-            it->second.cum == 0)
+        if (type == JournalEntry::Type::AddOrder && it != d.orders.end() && it->second.cum == 0 &&
+            i + 1 < records.size() && amended.count(records[i].orderId) == 0)
             skip = i;
     }
     if (skip == records.size()) return fail("nothing_to_skip", "no order rests");

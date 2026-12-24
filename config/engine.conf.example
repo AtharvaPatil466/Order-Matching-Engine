@@ -90,7 +90,7 @@ trade_history_capacity = 65536
 # admin_port is not read: the admin port is --port.
 # Order entry takes the flag, then OB_GATEWAY_PORT / OB_GATEWAY_BIND /
 # OB_PARTICIPANT_CREDENTIALS, then these keys. The credentials file is required
-# (one user:secret:id[,id...] per line) unless --no-participant-auth is passed.
+# (one user:secret:id[,id...] per line; Runbook §8 has more) unless --no-participant-auth is passed.
 admin_port      = 8080
 gateway_port    = 9001
 # Loopback by default. Any other address refuses to boot unless OrderEngine is

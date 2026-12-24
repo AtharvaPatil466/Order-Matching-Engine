@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 
+#include <arpa/inet.h>
+
 using namespace OrderMatcher;
 
 namespace {
@@ -203,6 +205,13 @@ void test_MalformedCredentialLineIsFatal() {
         {"firm-a:s3cret:100:dropcopy\n", "unknown credential kind"},
         {"firm-a:s3cret:*\n",            "every participant on a trading credential"},
         {"audit:s3cret::drop-copy\n",    "a drop copy of nobody"},
+        // `from=` names the one address the login must come from.
+        {"firm-a:s3cret:100:from=\n",          "no address"},
+        {"firm-a:s3cret:100:from=firm-a\n",    "a name, not an address"},
+        {"firm-a:s3cret:100:from=127.0.1\n",   "a short address"},
+        {"firm-a:s3cret:100:from=0.0.0.0\n",   "every address"},
+        {"firm-a:s3cret:100:from=127.0.1.1:from=127.0.1.2\n", "two addresses"},
+        {"firm-a:s3cret:100:\n",               "an empty fourth field"},
     };
 
     for (const auto& c : cases) {
@@ -251,6 +260,40 @@ void test_DropCopyCredentialsFromFile() {
     PASS();
 }
 
+// ─── 11c: a credential tied to one address ─────────────────────────────────
+//
+// The TLS sidecar gives each client certificate its own source address, so this
+// is what ties an account to its certificate. A caller that does not say where
+// the login came from is refused too.
+void test_CredentialTiedToAnAddress() {
+    TEST(CredentialTiedToAnAddress);
+    const std::string path = uniqueTempPath("ob_creds_from.txt");
+    {
+        std::ofstream out(path);
+        out << "firm-a:s3cret:100,101:from=127.0.1.1\n"
+            << "firm-b:0th3r:200\n"
+            << "audit:4udit:*:drop-copy:from=127.0.1.3\n";
+    }
+    ParticipantAuth auth;
+    std::string err;
+    assert(auth.loadFromFile(path, &err) == 3 && err.empty());
+
+    const uint32_t firmA = inet_addr("127.0.1.1"), other = inet_addr("127.0.1.2");
+    assert(auth.authenticate("firm-a", "s3cret", firmA).permits(100));
+    assert(!auth.authenticate("firm-a", "s3cret", other).valid());
+    assert(!auth.authenticate("firm-a", "s3cret").valid() && "an unknown source must be refused");
+    assert(!auth.authenticate("firm-a", "wrong", firmA).valid() && "the secret still counts");
+    assert(auth.authenticate("firm-b", "0th3r", other).permits(200) && "not tied: from anywhere");
+    assert(auth.authenticate("audit", "4udit", inet_addr("127.0.1.3")).dropCopy());
+    assert(!auth.authenticate("audit", "4udit", other).valid());
+
+    // Two nodes compare these lines, and an untied one must read as it always has.
+    assert((auth.describe() == std::vector<std::string>{
+        "audit:*:drop-copy:from=127.0.1.3", "firm-a:100,101:from=127.0.1.1", "firm-b:200"}));
+    std::remove(path.c_str());
+    PASS();
+}
+
 // ─── 12: a missing file is an error, not silently "no credentials" ──────────
 //
 // Treating an unreadable file as "auth disabled" would turn a typo in the path
@@ -281,6 +324,7 @@ int main() {
     test_LoadsCredentialsFromFile();
     test_MalformedCredentialLineIsFatal();
     test_DropCopyCredentialsFromFile();
+    test_CredentialTiedToAnAddress();
     test_MissingCredentialFileIsAnError();
 
     std::cout << "\n" << passed << " passed\n\n";

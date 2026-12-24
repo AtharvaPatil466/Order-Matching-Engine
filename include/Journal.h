@@ -1239,7 +1239,12 @@ public:
     // bootJournal runs it at boot so the log says so then.
     // A no-op when there is nothing to cut. Failing to cut is a write failure,
     // and halts the journal (see halt()).
+    //
+    // Also where a writer finds out that it cannot write: a file this process
+    // may read but not open for writing halts the journal here, before anything
+    // is accepted.
     void cutTornTail() {
+        haltIfNotOpen();
         if (tornBytes_ == 0 || !file_ || recoveryFailed_ || halted()) return;
         const int fd = fileno(file_);
         const std::string aside = filePath_ + ".torn";
@@ -1365,9 +1370,7 @@ protected:
     //     that were never assigned a sequence, so no "phantom" sequence
     //     numbers are leaked into a recovery view of the world.
     void appendEntry(JournalEntry& entry) {
-        if (!file_) {
-            return;
-        }
+        haltIfNotOpen();   // and take the entry, as any halted journal does
         // Refuse to extend a file we could not read. See checkRecoverable():
         // appending here is what turns an unreadable journal into a
         // permanently unreadable one.
@@ -1984,8 +1987,15 @@ private:
             bytesOnDisk_.store(size > 0 ? static_cast<size_t>(size) : 0,
                                std::memory_order_relaxed);
         } else {
+            openErrno_ = errno;   // a reader may carry on; a writer halts (below)
             bytesOnDisk_.store(0, std::memory_order_relaxed);
         }
+    }
+
+    // A journal with no file under it dropped every append while the engine
+    // acknowledged each order as saved.
+    void haltIfNotOpen() {
+        if (!file_ && !halted()) halt("opening it for writing", openErrno_);
     }
 
     void close() {
@@ -2649,6 +2659,7 @@ private:
     std::function<void()> durableWake_;       // see setDurableWake()
     // Set by halt(), on the writer or the io_uring reaper; never cleared.
     std::atomic<bool>   halted_{false};
+    int openErrno_{0};   // why file_ is null
     uint64_t            lastTimestamp_{0};   // see lastTimestamp()
     uint64_t            entriesAppended_{0};
     std::vector<JournalEntry> batch_;

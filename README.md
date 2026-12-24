@@ -325,8 +325,8 @@ The engine speaks no TLS, so a bind off loopback refuses to boot unless
 `--gateway-allow-plaintext` (`OB_GATEWAY_ALLOW_PLAINTEXT=1`) accepts that every
 login secret and order crosses the network unencrypted. <!-- claim:tls-plaintext-refused -->
 TLS terminates in a stunnel sidecar in front of the loopback port instead:
-`deploy/tls/stunnel.conf` (TLS 1.2 and up, client certificates a two-line
-switch), which `docker-compose.yml` runs as `tls-sidecar` on 9443, and
+`deploy/tls/stunnel.conf` (TLS 1.2 and up; client certificates optional, each
+revocable and tied to one account), which `docker-compose.yml` runs as `tls-sidecar` on 9443, and
 `deploy/tls/stunnel-client.conf` for a client written for plain TCP
 (`docs/Runbook.md` §8, "TLS on the order port").
 

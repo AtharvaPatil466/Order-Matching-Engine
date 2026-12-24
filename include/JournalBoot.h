@@ -124,7 +124,7 @@ inline int bootJournal(MatchingEngine& engine, int argc, char** argv,
     // accepted. Not in enableJournal, which read-only tools also call.
     if (Journal* j = engine.getJournal()) j->cutTornTail();
     if (Journal* j = engine.getJournal(); j && j->halted()) {
-        std::cerr << "[Engine] FATAL: could not cut the torn tail of " << journalPath
+        std::cerr << "[Engine] FATAL: cannot write " << journalPath
                   << " (see the [Journal] message above).\n"
                   << "        Refusing to start on a journal that writes nothing.\n";
         return 1;

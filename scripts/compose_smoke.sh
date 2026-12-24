@@ -26,6 +26,7 @@ BUILD=1
 COMPOSE=(docker compose -p ob-compose-smoke -f docker-compose.yml)
 CLIENT=(python3 scripts/compose_smoke_client.py)
 SIDECAR_UID=10001
+ENGINE_UID=10002
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok()   { echo "  ok  $*"; }
@@ -89,6 +90,8 @@ unset OB_ENGINE_CONFIG OB_ADMIN_PUBLISH
 # ── Up ───────────────────────────────────────────────────────────────────────
 if [ "$BUILD" = 1 ]; then "${COMPOSE[@]}" build --quiet; fi
 own_key "$SIDECAR_UID"
+docker run --rm --user 0 --entrypoint chown -v "$DIR:/d" ob-compose-smoke-tls-sidecar \
+    "$ENGINE_UID" /d/participants.cred
 "${COMPOSE[@]}" up -d --no-build
 for i in $(seq 60); do
     if "${CLIENT[@]}" open localhost 9443 >/dev/null 2>&1; then break; fi
@@ -149,4 +152,33 @@ for port in 9443 8443; do
     [ "$(served "$port")" = "$want" ] || fail "$port still serves the old certificate after SIGHUP"
 done
 ok "SIGHUP serves a rotated certificate on 9443 and 8443"
+
+# ── The engine's user, and a volume from an image that ran as root ───────────
+[ "$("${COMPOSE[@]}" exec -T engine-primary id -u)" = "$ENGINE_UID" ] \
+    || fail "the engine runs as uid $("${COMPOSE[@]}" exec -T engine-primary id -u)"
+own_journal() {   # own_journal OWNER [FLAG]: the Runbook's one-time command
+    "${COMPOSE[@]}" run --rm -T --no-deps --user 0 --entrypoint chown engine-primary \
+        ${2:+"$2"} "$1:$1" /app/journal
+}
+refused() {   # refused WHAT PATTERN
+    "${COMPOSE[@]}" up -d --no-build --no-deps engine-primary >/dev/null 2>&1
+    for _ in $(seq 30); do
+        if "${COMPOSE[@]}" logs --no-color engine-primary 2>&1 | grep -q "$2"; then
+            "${COMPOSE[@]}" stop engine-primary >/dev/null 2>&1
+            ok "$1: refused, and says why"
+            return
+        fi
+        sleep 1
+    done
+    fail "$1: the engine did not say '$2'"
+}
+"${COMPOSE[@]}" stop >/dev/null 2>&1
+own_journal 0 -R
+refused "a volume that belongs to root" "not writable by this process (uid $ENGINE_UID"
+own_journal "$ENGINE_UID"   # the directory only
+refused "a volume whose files still belong to root" "opening it for writing failed"
+own_journal "$ENGINE_UID" -R
+"${COMPOSE[@]}" up -d --no-build
+"${CLIENT[@]}" trade localhost 9443 "$DIR/ca.crt" smoke "$SECRET" 100 101
+ok "the engine runs as uid $ENGINE_UID, and trades on an old volume after the Runbook's chown"
 echo "compose smoke passed"

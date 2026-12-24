@@ -185,7 +185,7 @@ bool AdminServer::start() {
     serverSocket_.store(sock);
     running_ = true;
     listenThread_ = std::thread(&AdminServer::listenLoop, this);
-    std::cout << "[AdminServer] Listening on http://0.0.0.0:" << port_ << "\n";
+    std::cout << "[AdminServer] Listening on http://" << bindAddress_ << ":" << port_ << "\n";
     // After the bind, so it names the port that is actually open. Printed
     // before, it said "port 0" in exactly the configuration an operator would
     // be reading these lines to understand.

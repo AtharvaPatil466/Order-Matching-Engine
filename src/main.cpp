@@ -303,7 +303,7 @@ int main(int argc, char* argv[]) {
         }
         if (!resolvedJournal.empty() && !isJournalPathWritable(resolvedJournal)) {
             vr.fail("journal path '" + resolvedJournal +
-                    "': parent directory does not exist or is not writable");
+                    "': " + notWritableReason());
         }
 
         // The role flag went with the first replication (roadmap 1.1 R1), which

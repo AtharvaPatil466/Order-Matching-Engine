@@ -619,6 +619,10 @@ nothing: it is recorded before it is applied. A new order, a session transition
 or an uncross whose own record failed may have been applied in memory before the
 halt; it was never acknowledged, and the restart drops it (MatchingRules Rule 2.7).
 
+A journal the process may not write at all (another user's file) stops the
+engine from starting: `opening it for writing failed`. Give it the file (§11,
+"The engine's user").
+
 Stop the engine before the next section:
 
 ```bash
@@ -653,7 +657,7 @@ the order.
 | `--gateway-port P` | `OB_GATEWAY_PORT` | Listen port, default 9001 |
 | `--gateway-bind ADDR` | `OB_GATEWAY_BIND` | Listen address, default `127.0.0.1` |
 | `--gateway-allow-plaintext` | `OB_GATEWAY_ALLOW_PLAINTEXT=1` | Let the port listen off loopback with no TLS, on purpose |
-| `--participant-credentials FILE` | `OB_PARTICIPANT_CREDENTIALS` | Credentials, one per line as `user:secret:id[,id...]` |
+| `--participant-credentials FILE` | `OB_PARTICIPANT_CREDENTIALS` | Credentials, one per line as `user:secret:id[,id...]`, then `:drop-copy` ("Report streams") or `:from=ADDRESS` ("Tie a certificate to an account") where wanted |
 | `--no-participant-auth` | `OB_NO_PARTICIPANT_AUTH=1` | Accept every claimed participant id, on purpose |
 | `--report-store PATH` | `OB_REPORT_STORE` | Keep every execution report for resume and drop copy (below); off unless set |
 
@@ -827,29 +831,144 @@ A reload that fails (a key that does not match its certificate, a file it cannot
 read) keeps the old configuration and logs the error in stunnel's log; check it
 after every rotation.
 
-**Require client certificates (mTLS).** Uncomment the two lines at the end of
-`stunnel.conf` (`verifyChain = yes` and `CAfile`), mount or copy the CA that
-signs your participants' certificates as `client-ca.crt`, and `SIGHUP`. A
-client without a certificate that chains to it then fails the handshake and
-never reaches the engine; the `user:secret` login still applies on top.
-Revoking one participant's certificate needs a CRL (`CRLfile`), which the
-shipped file does not set.
+**Require client certificates (mTLS).** Three files join the certificate
+directory: `client-ca.crt`, the CA that signs your participants' certificates;
+`client-ca.crl`, its list of revoked ones; and, in compose, your own
+`stunnel.conf`. Make the CA and an empty list, on a machine of your own: its key
+has no business on the engine's host. `firm-a` is the participant's name, and
+the certificate must carry it as a DNS name.
 
-<!-- runbook-smoke: skip — GatewayTlsSidecarTest turns this switch on and checks both sides -->
+```bash
+mkdir -p /root/client-ca
+(
+  cd /root/client-ca
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+      -keyout client-ca.key -out client-ca.crt -days 365 -subj "/CN=orderengine-client-ca" \
+      -addext keyUsage=critical,keyCertSign,cRLSign
+  printf '%s\n' '[ca]' 'default_ca = client_ca' '[client_ca]' 'database = index' \
+      'crlnumber = crlnumber' 'default_md = sha256' 'default_crl_days = 30' > ca.cnf
+  touch index
+  echo 01 > crlnumber
+  openssl ca -config ca.cnf -keyfile client-ca.key -cert client-ca.crt -gencrl -out client-ca.crl
+  for firm in firm-a firm-b; do   # better: the firm makes its key and sends you the .csr
+      openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+          -keyout "$firm.key" -out "$firm.csr" -subj "/CN=$firm"
+      printf '%s\n' "subjectAltName=DNS:$firm" extendedKeyUsage=clientAuth > "$firm.ext"
+      openssl x509 -req -in "$firm.csr" -CA client-ca.crt -CAkey client-ca.key -CAcreateserial \
+          -days 90 -extfile "$firm.ext" -out "$firm.crt"
+  done
+)
+cp /root/client-ca/client-ca.crt /root/client-ca/client-ca.crl /etc/orderengine/tls/
+chmod 644 /etc/orderengine/tls/client-ca.crt /etc/orderengine/tls/client-ca.crl
+```
+
+Then uncomment the last three settings of `stunnel.conf` (`verifyChain`,
+`CAfile`, `CRLfile`) and `SIGHUP`. A client without a certificate that chains to
+that CA, or with a revoked one, fails the handshake and never reaches the
+engine; the `user:secret` login still applies on top.
+
 ```bash
 sed -i -e 's/^;verifyChain = yes/verifyChain = yes/' \
        -e 's#^;CAfile = .*#CAfile = /etc/orderengine/tls/client-ca.crt#' \
+       -e 's#^;CRLfile = .*#CRLfile = /etc/orderengine/tls/client-ca.crl#' \
     /etc/orderengine/tls/stunnel.conf
-kill -HUP "$(cat /var/lib/orderengine/stunnel.pid)"
 ```
+
+**Tie a certificate to an account.** The above lets any certificate use any
+account whose secret it knows. To hold each account to its own certificate, add
+`stunnel-participant.conf` once per participant, each with its name and an
+address of its own in `127.0.1.0/24` (Linux; macOS has only `127.0.0.1`):
+
+```bash
+address=1
+for firm in firm-a firm-b; do
+    sed -e "s/firm-a/$firm/g" -e "s/127\.0\.1\.1/127.0.1.$address/g" \
+        -e 's#/etc/stunnel/certs/#/etc/orderengine/tls/#' deploy/tls/stunnel-participant.conf \
+        >> /etc/orderengine/tls/stunnel.conf
+    address=$((address + 1))
+done
+kill -HUP "$(cat /var/lib/orderengine/stunnel.pid)"
+# FIRM CERTIFICATE: does the sidecar take that certificate under that firm's name?
+# TLS 1.2, where s_client hears a refusal before it exits.
+taken() {
+  openssl s_client -connect 127.0.0.1:9443 -tls1_2 -servername "$1" \
+      -cert "/root/client-ca/$2.crt" -key "/root/client-ca/$2.key" < /dev/null > /dev/null 2>&1
+}
+for _ in $(seq 50); do taken firm-b firm-a || break; sleep 0.2; done
+taken firm-a firm-a
+taken firm-b firm-b
+if taken firm-a firm-b; then echo "firm-b's certificate was taken as firm-a's"; false; fi
+```
+
+and end each account's line in the credentials file with that address, then
+restart the engine (credentials are read at start):
+
+<!-- runbook-smoke: skip — lines of the credentials file, not commands -->
+```
+firm-a:s3cret:100,101:from=127.0.1.1
+firm-b:0th3r:200:from=127.0.1.2
+```
+
+The sidecar connects to the engine from `127.0.1.1` only for a client that
+showed `firm-a`'s certificate, and the engine refuses `firm-a`'s login from any
+other address: another firm's certificate, or none, does not get in with a
+stolen secret. The client must ask for its name (`sni = firm-a` in
+`stunnel-client.conf`; the TLS server name in any other client); one that does
+not is served as before and can log in only to accounts with no `from=`. The
+refusal reads `login rejected`, like a bad secret; the engine's
+`gateway_login_rejected` log line has the address it came from (`remote`). Give
+every account a `from=`: one without is still held by its secret alone. The
+standby's file needs the same lines (§10). This guards against clients: a
+process on the engine's host can connect from any loopback address.
+
+In compose, write that file into the certificate directory and point the
+sidecar at it, with the admin port's section after it:
+
+<!-- runbook-smoke: skip — for the compose deployment -->
+```bash
+cat deploy/tls/stunnel.conf deploy/tls/stunnel-admin.conf > /etc/orderengine/tls/stunnel.conf
+# uncomment the three settings and add the participants, as above, leaving the
+# /etc/stunnel/certs/ paths as they are: the directory is mounted there. Then:
+OB_TLS_CONF=/etc/stunnel/certs/stunnel.conf docker compose up -d   # keep it in .env
+```
+
+**Revoke a certificate** that was stolen or is no longer wanted: add it to the
+list, put the new list in place, `SIGHUP`. You need only the certificate, not
+its key.
+
+```bash
+(
+  cd /root/client-ca
+  openssl ca -config ca.cnf -keyfile client-ca.key -cert client-ca.crt -revoke firm-b.crt
+  openssl ca -config ca.cnf -keyfile client-ca.key -cert client-ca.crt -gencrl -out client-ca.crl
+)
+cp /root/client-ca/client-ca.crl /etc/orderengine/tls/client-ca.crl.new
+mv /etc/orderengine/tls/client-ca.crl.new /etc/orderengine/tls/client-ca.crl
+kill -HUP "$(cat /var/lib/orderengine/stunnel.pid)"
+for _ in $(seq 50); do taken firm-b firm-b || break; sleep 0.2; done
+if taken firm-b firm-b; then echo "the revoked certificate is still taken"; false; fi
+taken firm-a firm-a
+```
+
+- **`SIGHUP` does not close a session already open.** If the thief may be
+  connected, restart the sidecar instead (`docker compose restart tls-sidecar`):
+  every client is dropped and logs in again, and resting orders stay. Change the
+  account's secret too if it may have gone with the key.
+- **The list expires** (30 days here). Past its date every client is refused, so
+  make a new one (the `-gencrl` line) and `SIGHUP` well before, revoked
+  certificates or not.
+- A reload that cannot read the list keeps the old one, and says so only in
+  stunnel's log. Check as above that the certificate is refused.
 
 **What a client does.** Any TLS client works: connect to the venue's 9443 with
 TLS 1.2 or later, check the certificate against the venue's CA, then speak the
 order protocol unchanged inside it. For a client written to talk plain TCP,
 stunnel in client mode is enough: [`deploy/tls/stunnel-client.conf`](../deploy/tls/stunnel-client.conf)
 listens on the client's own `127.0.0.1:9001` and carries each connection to the
-venue over TLS, checking its certificate and host name (and presenting the
-client's certificate under mTLS).
+venue over TLS, checking its certificate and host name (and, under mTLS,
+presenting the client's certificate and asking for its account by name). Every
+connection is a full handshake: the sidecar does not resume TLS sessions, which
+would carry one certificate's session into another's account.
 
 **When the sidecar is down.** Nothing reaches the order port from off the host:
 clients get connection refused on 9443, and every session that came through the
@@ -1094,7 +1213,7 @@ client never holds a number a restart cannot send again. The wire side is
   `--report-store`, and for a point beyond the stream's end. The message names
   the end; after a store reset (below) streams start again at 1 and the client
   resumes from 0.
-- **Drop copy.** A credential line with a fourth field `drop-copy` is a drop
+- **Drop copy.** A credential line with a field `drop-copy` after its ids is a drop
   copy: `audit:secret:100,101:drop-copy` covers participants 100 and 101,
   `surveillance:secret:*:drop-copy` every participant. Its session hears every
   report of those participants, tagged, resumes each like any session, and
@@ -1240,6 +1359,8 @@ record; so does a store written by a build with another report layout.
 | `[Journal] HALTED: ... failed`, every request answered `JournalHalted` | Disk space, I/O errors | §7 "Write failures": fix the disk and restart |
 | `[Journal] REFUSING TO APPEND` | The repair line in the message | §7; keep a copy of the file before truncating |
 | Clients cannot connect, or their TLS handshake fails | stunnel's log; `openssl s_client -connect HOST:9443` | §8, "TLS on the order port": the sidecar down, a certificate expired or not naming the host clients dial, or mTLS on without a client certificate |
+| Compose: `engine-primary` restarting after an upgrade: `not writable by this process (uid 10002`, `opening it for writing failed`, or `cannot open credentials file: ... (Permission denied)` | Who owns the volume and the file | The engine is no longer root: the one-time `chown` of §11, "The engine's user" |
+| Every client refused at the TLS handshake, stunnel's log says `CRL has expired` | `openssl crl -in client-ca.crl -noout -nextupdate` | Make a new list and `SIGHUP` (§8, "Revoke a certificate") |
 | Compose: 9443 and 8443 refuse connections, `tls-sidecar` restarting | `docker compose logs tls-sidecar`: `Permission denied` on `server.key` | The key must be readable by uid 10001 (§8, "Who owns the key") |
 | Webhook alerts never arrive | Startup `[Alert]` line | Only `http://` is delivered; check the sidecar |
 | A client keeps trading after a kill message | Nothing is wrong | The kill is a one-shot cancel, not a halt (§8) |
@@ -1793,6 +1914,28 @@ the host they dial, and Prometheus takes `scheme: https` and
 `tls_config: {ca_file: ...}` in the job of §4. If the sidecar is down, the
 admin port still answers inside:
 `docker compose exec engine-primary curl -s http://localhost:8080/health`.
+
+**The engine's user.** The image runs the engine as uid 10002, not root. The
+journal's volume and the credentials file must belong to it. A new volume does;
+**one written by an image from before this belongs to root, and the engine
+refuses to start on it** (`not writable by this process (uid 10002`, or
+`opening it for writing failed`), with nothing changed. Once, for each
+deployment:
+
+<!-- runbook-smoke: skip — for the compose deployment; scripts/compose_smoke.sh runs it -->
+```bash
+docker compose build && docker compose stop
+docker compose run --rm --no-deps --user 0 --entrypoint chown engine-primary -R 10002:10002 /app/journal
+sudo chown 10002 /etc/orderengine/participants.cred   # and keep it 600
+docker compose up -d
+```
+
+With the `standby` profile, the same `chown` for `engine-standby`. For a
+container started with `docker run`: `docker run --rm --user 0 --entrypoint
+chown -v VOLUME:/app/journal IMAGE -R 10002:10002 /app/journal`. An older image
+runs as root and still reads the volume, so going back needs nothing; coming
+forward again needs the `chown` again. An unreadable credentials file refuses
+too: `cannot open credentials file: ... (Permission denied)`.
 
 **Upgrading a deployment that published 8080.** Before `docker compose up -d
 --build`: give `server.key` to uid 10001, or the new sidecar does not start.

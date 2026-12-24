@@ -57,6 +57,8 @@ int main() {
         {"no band", [](Inputs& i) {
              i.cfg.erase("instrument.1.min_price");
              i.cfg.erase("instrument.1.max_price"); }},
+        {"a tick size", [](Inputs& i) { i.cfg["instrument.1.tick_size"] = "100"; }},
+        {"a lot size", [](Inputs& i) { i.cfg["instrument.1.lot_size"] = "100"; }},
         {"the symbol count", [](Inputs& i) { i.symbols = 3; }},
         {"a position limit", [](Inputs& i) { i.cfg["participant.20.position_limit"] = "2001"; }},
         {"a participant", [](Inputs& i) { i.cfg["participants"] = "10"; }},
@@ -98,6 +100,8 @@ int main() {
     assert(text.find("credential = firm-a:10,20\n") != std::string::npos);
     assert(text.find("credential = audit:*:drop-copy\n") != std::string::npos);
     assert(text.find("instrument.1.band = 200..800\n") != std::string::npos);
+    // Unset, neither adds a line: the hash is the one a build without them made.
+    assert(text.find("tick_size") == std::string::npos && text.find("lot_size") == std::string::npos);
     Inputs moved;
     moved.cfg["rate_limit.default_rate"] = "501";
     assert(differences(text, settings(moved).text()) == "  - rate_limit = 500/50\n  + rate_limit = 501/50\n");

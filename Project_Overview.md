@@ -31,6 +31,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 | Checkpoint that restores the complete matching state | Yes (size trigger, compiled-in triggers, shutdown) | `CheckpointEquivalenceTest`, `CheckpointCompleteStateTest` · `src/MatchingEngine.cpp` |
 | A halted journal freezes every book | Yes | `JournalHaltFreezeTest` · MatchingRules Rule 2.7 |
 | Price band per symbol, required at boot | Yes, unless `--no-price-band` | `EngineRequiresControlsTest`, `PriceRangeTest` · `include/ConfigValidator.h` |
+| Tick and lot size per symbol, checked on requests and never on replay | Only where `instrument.<s>.tick_size` / `lot_size` is set | `TickLotTest`, `EngineRequiresPriceBandTest` · `src/MatchingEngine.cpp` (`checkIncrements`), MatchingRules Rule 1.5 |
 | Position limit per participant, required at boot | Yes, unless `--no-risk-limits` | `EngineRequiresControlsTest` · `src/main.cpp` |
 | Volatility breaker on every continuous print | Yes, fixed threshold (no setter is called) | `PrintBandTest`, `VolatilityBreakerTest` · `src/OrderBook.cpp` (`PrintBand`) |
 | Market-order collar | Yes, fixed default | `MarketCollarTest` · `include/OrderBook.h` |
@@ -196,7 +197,8 @@ What that leaves:
 ## 7. Operations
 
 - **Boot refuses an uncontrolled order port.** `OrderEngine` exits 1, listing every problem, without: a price band for every symbol, a journal, a position limit for every participant its credentials name, credentials, and an admin token. Each is waived only by name (`--no-price-band`, `--no-journal`, `--no-risk-limits`, `--no-participant-auth`, `--admin-no-auth`). A `--config` that cannot be read, or has a line that is not `key = value`, is fatal. <!-- claim:boot-requires-controls -->
-- **Config keys that are not applied are refused**, not ignored: `instrument.<s>.tick_size`, `lot_size` and `participant.<id>.otr_limit`. Every book has a fixed 0.0001 tick and at most 200,000 ticks of band; per-instrument tick size is not supported.
+- **Config keys that are not applied are refused**, not ignored: `participant.<id>.otr_limit`.
+- **Tick and lot sizes** are optional per symbol (`instrument.<s>.tick_size`, in units of 0.0001, and `lot_size`); a value that is not a whole number above 0, or a tick with no multiple inside the band, refuses to boot. They bind new orders, modifies and replaces; orders accepted under other settings survive a restart, a checkpoint and a failover unchanged.
 - **Admin HTTP** (`--port`, default 8080): binds 127.0.0.1 unless `--admin-bind` <!-- claim:admin-loopback -->; every endpoint except `/health` and `/readyz` needs the bearer token <!-- claim:admin-auth -->; the port opens after replay. Endpoints: `/health`, `/readyz`, `/metrics`, `/prometheus`, `/book`, `/auction`, `/audit`, `/otr` (symbol 0 only), `/journal/head`, `/version`, and the test-only `/chaos/order` (off unless armed). `/fees`, `/risk` and `/cat` were deleted.
 - **SIGHUP** re-reads the config; only the rate limit takes effect.
 - **A warm standby** (phase 1 of `docs/HighAvailability.md`; Runbook §10). `--replicate-listen` makes a primary, `--standby-of` its standby, `--cluster-id` and `--node-id` name them; a set that is unsafe or half given refuses to boot. <!-- claim:repl-flags-refused --> The nodes compare one hash of what decides admission and matching, <!-- claim:repl-config-hash --> and a reload that would change it under an attached standby is refused. The link crosses hosts only through two mutual-TLS sidecars that take the other node's certificate from the cluster's CA and no other. <!-- claim:repl-sidecar-mtls --> `POST /promote`, `GET /replication` and six gauges are the operator's side. `scripts/standby_failover.sh` kills a primary under load, promotes its standby and checks what was lost, and runs in CI.
@@ -298,7 +300,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 **Boot and config (lane g)**
 1. Waivers are per control and named; a waived control that is configured anyway still applies.
 2. With credentials on, every credentialed participant needs a position limit; with auth off and no waiver, the `participants` list must be non-empty.
-3. `tick_size`, `lot_size` and `otr_limit` keys are refused, which breaks existing configs that set them.
+3. `tick_size`, `lot_size` and `otr_limit` keys are refused, which breaks existing configs that set them. (`tick_size` and `lot_size` have since been applied: §7.)
 4. Fees, risk tiers and CAT were deleted from the binary's surface rather than wired.
 5. The image defaults to the example config (participants 100 and 101) and a journal on its volume; other participants need a mounted config or the engine refuses to start.
 
@@ -512,7 +514,10 @@ Open on this commit.
 - TLS 1.0 and 1.1 are refused by the config's `sslVersionMin` and also by Ubuntu 24.04's OpenSSL defaults, so the test of that half would pass without the config line; the cipher half is the config's alone.
 
 **Configuration and deployment**
-- Per-instrument tick and lot sizes are not supported (fixed 0.0001 tick).
+- A symbol's tick size does not widen its price band: a book has one level per 0.0001, so at most 20.0000 of range whatever the tick. A symbol that trades across more cannot be listed.
+- Prices the engine works out are not rounded to the tick size: a mid-point peg can rest and be displayed between ticks, and a peg clamped behind the opposite touch sits 0.0001 from it (MatchingRules Rule 1.5 says why).
+- The ITCH feed says a symbol's lot size but has no field for its tick size, and no per-symbol table of ticks by price range exists: one tick for all prices.
+- Changing a tick or lot size takes a restart.
 - `config/engine.conf.example` still carries keys nothing reads, labelled as such.
 - CI's compose job does not check the market-data subscriber or the ITCH feed through compose.
 

@@ -12,6 +12,8 @@
 //
 //   instrument.<s>.min_price  = <int64>     # symbol s's band, in ticks of 0.0001;
 //   instrument.<s>.max_price  = <int64>     # every s in 0 .. --symbols-1
+//   instrument.<s>.tick_size  = <int64>     # optional, in units of 0.0001 as the
+//   instrument.<s>.lot_size   = <int64>     # band is (100 is 0.01); default 1
 //
 //   participants = 10,20                    # comma-separated ParticipantIds
 //   participant.<id>.position_limit = <int64>   # must be set AND > 0
@@ -27,9 +29,10 @@
 // Validated invariants:
 //   * per symbol: both band keys, unless the band is waived (--no-price-band);
 //     0 < min_price < max_price; and the band fits a book's price map. Every
-//     book has a fixed tick of 0.0001 over FlatPriceMap::DEFAULT_CAPACITY
+//     book has one level per 0.0001, whatever the symbol's tick, over FlatPriceMap::DEFAULT_CAPACITY
 //     (200,001) levels, so the widest band is 200,000 ticks = 20.0000.
-//     instrument.<s>.tick_size / lot_size are refused: nothing applies them.
+//     tick_size and lot_size are whole numbers above 0, the band holds a
+//     multiple of the tick, and the lot fits ITCH's 32-bit round lot.
 //   * participants: non-empty unless risk limits are waived (--no-risk-limits);
 //     each id below kMaxParticipants with a position_limit > 0.
 //     participant.<id>.otr_limit is refused: the engine's OTR throttle is one
@@ -46,6 +49,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <limits>
 #include <set>
 #include <string>
 #include <unistd.h>   // access(), W_OK
@@ -90,16 +94,36 @@ inline std::vector<std::string> splitCsv(const std::string& s) {
     return out;
 }
 
+// instrument.<s>.tick_size / lot_size. Read strictly: getInt64 takes "1.5" as 1
+// and "0.01" as 0, and a tick in the wrong unit would refuse honest orders.
+inline void validateIncrements(const Config& cfg, size_t symbol, ConfigValidationResult& result) {
+    const std::string prefix = "instrument." + std::to_string(symbol) + ".";
+    const auto read = [&](const char* name, int64_t max, const char* unit) -> int64_t {
+        const std::string key = prefix + name;
+        if (!cfg.has(key)) return 1;
+        const std::string text = cfg.getString(key);
+        int64_t value = 0;
+        const char* end = text.data() + text.size();
+        const auto [at, ec] = std::from_chars(text.data(), end, value);
+        if (ec == std::errc{} && at == end && value > 0 && value <= max) return value;
+        result.fail(key + " ('" + text + "') must be a whole number from 1 to " +
+                    std::to_string(max) + unit);
+        return 1;
+    };
+    const int64_t tick = read("tick_size", std::numeric_limits<int64_t>::max(),
+                              ", in units of 0.0001 as min_price is: 100 is 0.01");
+    (void)read("lot_size", std::numeric_limits<uint32_t>::max(), "");
+    if (!cfg.has(prefix + "max_price")) return;
+    const int64_t maxPrice = cfg.getInt64(prefix + "max_price");
+    if (maxPrice / tick * tick < cfg.getInt64(prefix + "min_price"))
+        result.fail(prefix + "tick_size (" + std::to_string(tick) + ") leaves no price to trade "
+                    "at: the symbol's band holds no multiple of it");
+}
+
 inline void validateBand(const Config& cfg, size_t symbol, bool waived, size_t capacity,
                          ConfigValidationResult& result) {
     const std::string prefix = "instrument." + std::to_string(symbol) + ".";
     const std::string label = "symbol " + std::to_string(symbol);
-    for (const char* unapplied : {"tick_size", "lot_size"}) {
-        if (cfg.has(prefix + unapplied)) {
-            result.fail(label + ": " + prefix + unapplied + " is not applied: every book "
-                        "has a fixed tick of 0.0001 and no lot size; remove the key");
-        }
-    }
     const bool hasMin = cfg.has(prefix + "min_price");
     const bool hasMax = cfg.has(prefix + "max_price");
     if (!hasMin && !hasMax) {
@@ -126,9 +150,9 @@ inline void validateBand(const Config& cfg, size_t symbol, bool waived, size_t c
         result.fail(label + ": band [" + std::to_string(minPrice) + ", " +
                     std::to_string(maxPrice) + "] is " + std::to_string(span + 1) +
                     " price levels; a book holds " + std::to_string(capacity) +
-                    " levels at a fixed tick of 0.0001 (FlatPriceMap), so the widest band is " +
-                    std::to_string(capacity - 1) + " ticks. Narrow the band; per-instrument "
-                    "tick sizes are not supported");
+                    " levels (FlatPriceMap), one level per 0.0001 whatever the symbol's "
+                    "tick_size, so the widest band is " + std::to_string(capacity - 1) +
+                    " ticks. Narrow the band");
     }
 }
 
@@ -184,6 +208,7 @@ inline ConfigValidationResult validateStartupConfig(
 
     for (size_t s = 0; s < numSymbols; ++s) {
         detail::validateBand(cfg, s, waivers.priceBand, priceMapCapacity, result);
+        detail::validateIncrements(cfg, s, result);
     }
 
     const size_t errorsBefore = result.errors.size();

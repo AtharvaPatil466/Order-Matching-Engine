@@ -7,7 +7,8 @@
 # SOME KEYS BELOW ARE READ BY NOTHING. They are marked "not read". Setting one
 # changes nothing. What is read: log_sink, the alert_* keys, session_schedule,
 # worker_cores, order_pool_capacity / trade_history_capacity,
-# volatility_auction_dwell_ms, instrument.<s>.min_price / max_price,
+# volatility_auction_dwell_ms, instrument.<s>.min_price / max_price /
+# tick_size / lot_size,
 # participants / participant.<id>.position_limit, gateway_port / gateway_bind /
 # participant_credentials, cluster_id / node_id / replicate_listen / standby_of,
 # the itch_* keys, and rate_limit.default_rate /
@@ -36,8 +37,7 @@ lean_mode       = false
 # symbol 0 .. --symbols-1 needs both keys unless --no-price-band, and an order
 # or replace priced outside the band is rejected at admission (OutOfPriceRange).
 # 0 < min_price < max_price, and the band is at most 200,000 ticks (20.0000):
-# a book is 200,001 one-tick slots and the tick is fixed. There is no
-# tick_size or lot_size key; setting one refuses to boot.
+# a book is 200,001 slots of 0.0001, whatever the symbol's tick_size below.
 instrument.0.min_price = 1
 instrument.0.max_price = 200000
 instrument.1.min_price = 1
@@ -46,6 +46,13 @@ instrument.2.min_price = 1
 instrument.2.max_price = 200000
 instrument.3.min_price = 1
 instrument.3.max_price = 200000
+
+# Optional, each 1 when unset. tick_size is in units of 0.0001 like the band, so
+# 100 is 0.01 (writing 0.01 refuses to boot); lot_size is in shares. An order,
+# modify or replace off either is rejected (InvalidTickSize, InvalidLotSize).
+# Orders accepted before a change keep resting (docs/MatchingRules.md Rule 1.5).
+# instrument.0.tick_size = 100
+# instrument.0.lot_size  = 100
 
 # ── Position limits ──────────────────────────────────────────────────────────
 # Every participant id the credentials file names needs one (> 0) unless

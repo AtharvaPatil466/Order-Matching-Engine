@@ -12,6 +12,9 @@
 # not rest (it is outside the band, not the anchor of a new one), and an order
 # at 10000 does. Orders go in via /chaos/order, which calls submitOrder.
 #
+# The same for instrument.<id>.tick_size and lot_size: a bad one refuses to boot,
+# and with 100 and 5 the engine refuses an order at 10050 or for 7.
+#
 # Usage: engine_requires_price_band.sh <path-to-OrderEngine>
 
 set -u
@@ -56,8 +59,30 @@ fi
 wait "$EPID" 2>/dev/null
 EPID=""
 
+# ── 1b. A tick size the engine cannot apply refuses to boot ──────────────────
+for bad in 0 -100 0.01; do
+    printf 'instrument.0.min_price = 9000\ninstrument.0.max_price = 11000\ninstrument.0.tick_size = %s\n' \
+        "$bad" > "$TMP/badtick.conf"
+    "$ENGINE" --config "$TMP/badtick.conf" --admin-no-auth --symbols 1 --port "$ADMIN_PORT" \
+        > "$TMP/badtick.log" 2>&1 &
+    EPID=$!
+    i=0
+    while kill -0 "$EPID" 2>/dev/null && [ "$i" -lt 80 ]; do sleep 0.25; i=$((i + 1)); done
+    if kill -0 "$EPID" 2>/dev/null; then
+        note_fail "the engine STARTED with tick_size = $bad"
+        kill -9 "$EPID" 2>/dev/null
+    else
+        wait "$EPID"; rc=$?
+        if [ "$rc" -eq 0 ] || ! grep -q "instrument.0.tick_size" "$TMP/badtick.log"; then
+            note_fail "exit $rc, and tick_size = $bad not named:"; cat "$TMP/badtick.log"
+        fi
+    fi
+    wait "$EPID" 2>/dev/null
+    EPID=""
+done
+
 # ── 2. The configured band is applied before the first order ─────────────────
-printf 'log_sink = null\ninstrument.0.min_price = 9000\ninstrument.0.max_price = 11000\n' \
+printf 'log_sink = null\ninstrument.0.min_price = 9000\ninstrument.0.max_price = 11000\ninstrument.0.tick_size = 100\ninstrument.0.lot_size = 5\n' \
     > "$TMP/band.conf"
 "$ENGINE" --config "$TMP/band.conf" --admin-no-auth --symbols 1 --port "$ADMIN_PORT" \
     > "$TMP/band.log" 2>&1 &
@@ -84,12 +109,18 @@ else:
     print("FAIL: the engine never reported ready with a band configured")
     sys.exit(1)
 
-def order(oid, price):
-    q = f"/chaos/order?orderId={oid}&participantId=1&symbolId=0&price={price}&qty=5&side=0"
+def order(oid, price, qty=5):
+    q = f"/chaos/order?orderId={oid}&participantId=1&symbolId=0&price={price}&qty={qty}&side=0"
     return json.loads(get(q, {"X-Chaos-Token": token}))
 
-order(1, 1)       # below the band: refused, not the anchor of a new band
+order(1, 100)     # below the band: refused, not the anchor of a new band
 order(2, 10000)   # inside it: rests
+
+for oid, price, qty, reason in ((3, 10050, 5, 30), (4, 10000, 7, 31)):
+    r = order(oid, price, qty)
+    if r.get("accepted") or r.get("rejectReason") != reason:
+        print(f"FAIL: {qty} at {price} answered {r}; want rejectReason {reason}")
+        sys.exit(1)
 
 deadline = time.time() + 10
 bids = []
@@ -99,7 +130,7 @@ while time.time() < deadline:
         break
     time.sleep(0.05)
 if bids != [10000]:
-    print(f"FAIL: bids are {bids}; want only 10000 (a 1-tick bid must not rest "
+    print(f"FAIL: bids are {bids}; want only 10000 (a bid at 100 must not rest "
           f"outside the configured band, and 10000 must rest inside it)")
     sys.exit(1)
 PY
@@ -113,4 +144,4 @@ if [ "$fails" -ne 0 ]; then
     echo "--- engine log (band case) ---"; cat "$TMP/band.log"
     exit 1
 fi
-echo "PASS: OrderEngine requires and applies each symbol's configured price band"
+echo "PASS: OrderEngine requires and applies each symbol's configured price band, tick and lot size"

@@ -135,7 +135,9 @@ public:
     // Throws std::invalid_argument for a symbol already added or one whose
     // locate (symbol id + 1) ITCH's 16-bit stock locate cannot carry: two
     // books on one locate would merge on the wire.
-    void addBook(OrderBook& book) {
+    // `lotSize`: the symbol's, for its 'R'; 0 when it has none, and the 'R' then
+    // says a round lot of 100 with odd lots taken, as it did before lot sizes.
+    void addBook(OrderBook& book, uint32_t lotSize = 0) {
         const SymbolId symbol = book.getSymbolId();
         if (started_) throw std::logic_error("ITCH feed: addBook after start");
         if (symbol >= UINT16_MAX)
@@ -146,6 +148,7 @@ public:
                                         " added twice");
         books_.emplace(symbol, std::make_unique<ItchPublisher>(
                                    book, [this](std::string_view f) { publishFrame(f); }));
+        if (lotSize != 0) lotSizes_[symbol] = lotSize;
     }
 
     bool start(std::string& error) {
@@ -228,7 +231,10 @@ public:
         publishSystemEvent(ITCH_SE_START_OF_MESSAGES);
         for (const BookSnapshotEvent& s : snapshots) {
             ItchPublisher& pub = *books_.at(s.symbolId);
-            pub.publishStockDirectory();
+            if (const auto lot = lotSizes_.find(s.symbolId); lot != lotSizes_.end())
+                pub.publishStockDirectory('Q', 'N', lot->second, lot->second > 1 ? 'Y' : 'N');
+            else
+                pub.publishStockDirectory();
             if (resumed_) {
                 pub.onBookSnapshot(s);
                 continue;
@@ -506,6 +512,7 @@ private:
     std::string            haltReason_;
     // Last, so the publishers (whose sinks call publishFrame) go first.
     std::map<SymbolId, std::unique_ptr<ItchPublisher>> books_;
+    std::map<SymbolId, uint32_t> lotSizes_;   // those addBook was given one for
 };
 
 }  // namespace OrderMatcher

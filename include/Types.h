@@ -167,7 +167,12 @@ enum class RejectReason : uint8_t {
     // restart replays what the disk accepted (roadmap 1.4-D4). Distinct from
     // EngineStopped: an order sent just before this may or may not be on
     // disk, so a client has to reconcile its orders after the restart.
-    JournalHalted
+    JournalHalted,
+
+    // Per-symbol increments (MatchingEngine::setIncrements): a price that is not
+    // a multiple of the symbol's tick, a quantity that is not whole lots.
+    InvalidTickSize,
+    InvalidLotSize
 };
 
 // What a client is told. NotOrderOwner is deliberately indistinguishable from

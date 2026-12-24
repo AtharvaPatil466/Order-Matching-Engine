@@ -521,6 +521,20 @@ int main(int argc, char* argv[]) {
                                       : "")
               << "\n";
 
+    // Tick and lot sizes, asked of requests only: replay takes the orders of
+    // whatever settings they were accepted under. Validated above.
+    size_t incremented = 0;
+    for (size_t s = 0; s < numSymbols; ++s) {
+        const std::string key = "instrument." + std::to_string(s) + ".";
+        if (!cfg.has(key + "tick_size") && !cfg.has(key + "lot_size")) continue;
+        engine.setIncrements(static_cast<SymbolId>(s), cfg.getInt64(key + "tick_size", 1),
+                             static_cast<Quantity>(cfg.getInt64(key + "lot_size", 1)));
+        ++incremented;
+    }
+    if (incremented > 0)
+        std::cout << "[Config] Tick and lot sizes set for " << incremented << " of " << numSymbols
+                  << " symbols\n";
+
     // Position limits, before replay; the ledger is rebuilt from the books
     // after it. Validation refused a participant the port serves without one
     // unless --no-risk-limits.
@@ -752,7 +766,8 @@ int main(int argc, char* argv[]) {
             try {
                 for (size_t s = 0; s < numSymbols; ++s) {
                     OrderBook& book = *engine.getOrderBook(static_cast<SymbolId>(s));
-                    itchFeed->addBook(book);
+                    itchFeed->addBook(book, static_cast<uint32_t>(cfg.getInt64(
+                                                "instrument." + std::to_string(s) + ".lot_size")));
                     startOfDay.push_back(book.displayedSnapshot());
                 }
             } catch (const std::exception& e) {

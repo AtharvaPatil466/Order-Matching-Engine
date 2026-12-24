@@ -203,7 +203,7 @@ The ITCH feed's sequence numbers come from a reservation file and its store is w
 
 | State | Handling |
 |---|---|
-| Credentials, price bands, risk limits, the session schedule, rate limits (config files) | Identical files on every node. The replication handshake carries a hash of the effective configuration; a replica with a different one refuses to join, and a SIGHUP that changes it on the primary is refused while replicas are attached (phase 1) |
+| Credentials, price bands, tick and lot sizes, risk limits, the session schedule, rate limits (config files) | Identical files on every node. The replication handshake carries a hash of the effective configuration; a replica with a different one refuses to join, and a SIGHUP that changes it on the primary is refused while replicas are attached (phase 1) |
 | Admin token, TLS keys and certificates | Per node, deployed with it |
 | Order-port sessions and logins | Not carried: clients reconnect and log in to the new primary (§7) |
 | Rate-limiter credit, throttle credit | Not carried, as across a restart today (Overview §10) |

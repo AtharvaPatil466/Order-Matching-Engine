@@ -65,6 +65,23 @@ if [ "$SIZE_BEFORE" != "$(size_of "$WAL")" ]; then
 fi
 echo "  ok  unreadable journal: refused, file untouched"
 
+# ── Case 1b: a journal this user may not write ───────────────────────────────
+# Its directory is writable, so only opening the file finds out. The engine used
+# to start, acknowledge every order and save none.
+if [ "$(id -u)" -eq 0 ]; then
+    echo "  --  unwritable journal: skipped, root writes any file"
+else
+    WAL="$TMP/readonly.wal"
+    : > "$WAL"
+    chmod 444 "$WAL"
+    OUT=$("$ENGINE" --journal "$WAL" --admin-no-auth --symbols 1 --port 28650 2>&1)
+    RC=$?
+    if [ "$RC" -eq 0 ] || ! printf '%s' "$OUT" | grep -q "opening it for writing failed"; then
+        echo "FAIL: a journal that cannot be written was not refused as one (exit $RC)"; echo "$OUT"; exit 1
+    fi
+    echo "  ok  unwritable journal: refused"
+fi
+
 # ── Case 2: a good journal, then a torn final write ─────────────────────────
 WAL="$TMP/torn.wal"
 CHAOS_TOKEN="test-only-chaos-token-not-a-secret"

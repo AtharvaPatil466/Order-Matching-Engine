@@ -346,6 +346,43 @@ void testNewJournalDirectorySyncFailureHalts() {
            "an order was acked into a journal whose directory entry was never synced");
 }
 
+// A journal this process may read but not write (another user's file, as after a
+// move off root that changed the directory's owner and not the file's): every
+// append was dropped without a word and every order acknowledged as saved. The
+// first one must halt it. Reading such a file stays fine: tools do.
+void testUnwritableJournalHalts() {
+    if (::geteuid() == 0) {
+        std::puts("  unwritable journal: SKIP (root writes a 0444 file)");
+        return;
+    }
+    const std::string path = uniqueTempPath("journal_halt_readonly.wal");
+    std::remove(path.c_str());
+    const auto submit = [&](OrderId id) {
+        MatchingEngine engine;
+        engine.addSymbol(kSym);
+        engine.enableJournal(path, Journal::SyncPolicy::Immediate);
+        engine.start();
+        const RejectReason reason = restingBuy(engine, id).rejectReason;
+        engine.stop();
+        return reason;
+    };
+    assert(submit(1) == RejectReason::None);
+    assert(::chmod(path.c_str(), 0444) == 0);
+    const RejectReason refused = submit(2);
+    size_t readable = 0;
+    bool readerHalted = true;
+    {
+        Journal reader(path);
+        readable = reader.readAll().size();
+        readerHalted = reader.halted();
+    }
+    std::remove(path.c_str());
+    std::printf("  unwritable journal: order %s, %zu record(s) still readable\n",
+                refused == RejectReason::JournalHalted ? "rejected JournalHalted" : "acknowledged", readable);
+    assert(refused == RejectReason::JournalHalted && "an order was acked into a journal that cannot be written");
+    assert(readable > 0 && !readerHalted);
+}
+
 }  // namespace
 
 int main() {
@@ -355,6 +392,7 @@ int main() {
     testCheckpointFailureKeepsTheJournal();
     testCheckpointDirectorySyncFailureHalts();
     testNewJournalDirectorySyncFailureHalts();
+    testUnwritableJournalHalts();
     std::puts("JournalHaltTest passed");
     return 0;
 }

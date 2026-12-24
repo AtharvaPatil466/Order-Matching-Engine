@@ -33,7 +33,7 @@ inline bool openWitnessJournal(MatchingEngine& engine, const std::string& path,
     }
     journal.cutTornTail();
     if (journal.halted()) {
-        err = "could not cut the torn tail of " + path + " (see the [Journal] message above)";
+        err = "cannot write " + path + " (see the [Journal] message above)";
         return false;
     }
     return true;

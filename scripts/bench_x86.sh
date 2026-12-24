@@ -10,7 +10,7 @@
 #
 # Three Release builds, each in its own directory:
 #   prod    the Dockerfile's flags: clang-18, Ninja, -DOB_ARCH=x86-64-v3
-#           (armv8-a on arm64), and NO io_uring — the image installs no
+#           (armv8-a+crc on arm64), and NO io_uring — the image installs no
 #           liburing, so the shipped journal is fwrite + fdatasync. Every
 #           benchmark runs on this build; it is the headline (roadmap 1.11-K3).
 #   native  -march=native, io_uring when liburing is installed: the flags the
@@ -65,7 +65,7 @@ export CMAKE_EXPORT_COMPILE_COMMANDS=ON
 # clang-18 on Ubuntu keeps llvm-profdata (needed by pgo_build.sh) here.
 [ -d /usr/lib/llvm-18/bin ] && export PATH="/usr/lib/llvm-18/bin:$PATH"
 case "$(uname -m)" in
-    aarch64|arm64) PROD_ARCH=armv8-a ;;   # the Dockerfile's choice per arch
+    aarch64|arm64) PROD_ARCH=armv8-a+crc ;;   # the Dockerfile's choice per arch
     *)             PROD_ARCH=x86-64-v3 ;;
 esac
 # ponytail: one fixed core for the single-threaded benchmarks; no isolcpus on a

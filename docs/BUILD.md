@@ -13,17 +13,25 @@ Release enables `-O3` plus an architecture target chosen by `OB_ARCH`
 
 | `OB_ARCH` | Effect | Used by |
 |---|---|---|
-| `native` (default) | `-march=native -mtune=native` | local builds and every benchmark figure in `BENCHMARKS.md` |
+| `native` (default) | `-march=native` | local builds and every benchmark figure in `BENCHMARKS.md` |
 | a baseline, e.g. `x86-64-v3` | `-march=<value>`, no `-mtune` | `Dockerfile` |
 | empty | no architecture flags | portability checks |
 
 **The default is `native` on purpose, and the deployment images do not use it.**
 A Release build pinned to the builder's CPU is fine for benchmarking and wrong
 for a container: shipped to an older host it gives SIGILL rather than degrading.
-So the Dockerfile pins `x86-64-v3` on x86 (AVX2 era, 2013+) and `armv8-a` on
+So the Dockerfile pins `x86-64-v3` on x86 (AVX2 era, 2013+) and `armv8-a+crc` on
 arm64 — the arm64 branch exists because `-march=x86-64-v3` is rejected outright
 by an ARM compiler, and pinning a deployment build must not make the local build
 impossible.
+
+**Checksums need the CPU's CRC32-C instructions.** Every journal record, stored
+report and stored feed message carries one, and a restart checks them all again.
+A target without the instructions falls back to a bit-by-bit loop: on arm64
+Linux, opening a store of 1,000,000 reports took 1.75 s instead of 0.02 s. The
+configure step warns when a Release target lacks them. Plain `armv8-a` and an
+empty `OB_ARCH` do, and so can `native` with clang on an arm64 virtual machine;
+use `armv8-a+crc` there.
 
 Override with `-DOB_ARCH=<value>` at configure time, or `--build-arg OB_ARCH=`
 for the image.

@@ -58,7 +58,9 @@ set(OB_ARCH "native" CACHE STRING
 # Aggressive Optimizations for HFT
 if(CMAKE_BUILD_TYPE MATCHES "Release")
     if(OB_ARCH STREQUAL "native")
-        set(_ob_arch_flags "-march=native -mtune=native")
+        # No -mtune=native beside it: x86 implies it, and GCC 13 on arm64 then
+        # falls back to plain armv8-a, without the CRC instructions.
+        set(_ob_arch_flags "-march=native")
     elseif(OB_ARCH STREQUAL "")
         set(_ob_arch_flags "")
     else()
@@ -68,6 +70,23 @@ if(CMAKE_BUILD_TYPE MATCHES "Release")
     endif()
     message(STATUS "Enabling HFT Optimizations: -O3 ${_ob_arch_flags} (OB_ARCH=${OB_ARCH})")
     set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 ${_ob_arch_flags}")
+
+    # computeCRC32 (Journal.h) picks its instructions from these macros. Without
+    # them it goes bit by bit, over 100 times slower, on every journal record and
+    # report, and a restart re-checks every stored one.
+    include(CheckCXXSourceCompiles)
+    string(MAKE_C_IDENTIFIER "OB_HARDWARE_CRC_${OB_ARCH}" _ob_crc_var)
+    set(CMAKE_REQUIRED_FLAGS "${_ob_arch_flags}")
+    check_cxx_source_compiles("
+        #if !defined(__ARM_FEATURE_CRC32) && !defined(__SSE4_2__)
+        #error no CRC32-C instructions
+        #endif
+        int main() { return 0; }" ${_ob_crc_var})
+    unset(CMAKE_REQUIRED_FLAGS)
+    if(NOT ${_ob_crc_var})
+        message(WARNING "OB_ARCH='${OB_ARCH}' has no CRC32-C instructions: checksums "
+            "will be over 100 times slower. Use x86-64-v2 or later, or armv8-a+crc.")
+    endif()
     
     if(ENABLE_LTO)
         # Link Time Optimization (LTO)

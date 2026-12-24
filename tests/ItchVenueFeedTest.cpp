@@ -206,7 +206,7 @@ void test_OneSequenceForEveryBook() {
 
         ItchVenueFeed feed(configFor(sub.boundPort()));
         feed.addBook(*engine.getOrderBook(0));
-        feed.addBook(*engine.getOrderBook(2));
+        feed.addBook(*engine.getOrderBook(2), /*lotSize=*/50);
         std::string err;
         CHECK(feed.start(err));
         engine.getOrderBook(0)->setEventListener(&feed.listener(0));
@@ -234,6 +234,9 @@ void test_OneSequenceForEveryBook() {
         CHECK(m[0][0] == ITCH_MT_SYSTEM_EVENT && locate(m[0]) == 0 && m[0][11] == ITCH_SE_START_OF_MESSAGES);
         // Symbol 0 is locate 1: locate 0 is the venue's.
         CHECK(m[1][0] == ITCH_MT_STOCK_DIRECTORY && locate(m[1]) == 1);
+        // No lot size: the 100 / 'N' it always said. One: that lot, and only whole lots.
+        CHECK(readU32BE(bytes(m[1]) + 21) == 100 && m[1][25] == 'N');
+        CHECK(readU32BE(bytes(m[4]) + 21) == 50 && m[4][25] == 'Y');
         CHECK(m[2][0] == ITCH_MT_TRADING_ACTION && locate(m[2]) == 1 && m[2][19] == ITCH_TRADING_STATE_TRADING);
         CHECK(m[3][0] == ITCH_MT_ADD_ORDER && locate(m[3]) == 1 && ref(m[3]) == 50);
         CHECK(m[4][0] == ITCH_MT_STOCK_DIRECTORY && locate(m[4]) == 3);

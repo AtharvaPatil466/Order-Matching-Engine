@@ -2003,6 +2003,26 @@ void MatchingEngine::setFatFingerLimits(SymbolId sym, Quantity maxQty,
     anyRiskActive_.store(true, std::memory_order_relaxed);
 }
 
+void MatchingEngine::setIncrements(SymbolId sym, Price tickSize, Quantity lotSize) {
+    if (tickSize <= 0 || lotSize == 0)
+        throw std::invalid_argument("setIncrements: symbol " + std::to_string(sym) +
+                                    " needs a tick and a lot size above 0");
+    increments_.insert(sym, Increments{tickSize, lotSize});
+    incrementsActive_ = true;
+}
+
+RejectReason MatchingEngine::checkIncrements(SymbolId sym, std::initializer_list<Price> prices,
+                                             std::initializer_list<Quantity> quantities) const {
+    const Increments* inc = increments_.find(sym);
+    if (!inc) return RejectReason::None;
+    // A peg's offset is the one price here that may be below 0.
+    for (const Price p : prices)
+        if (p % inc->tick != 0) return RejectReason::InvalidTickSize;
+    for (const Quantity q : quantities)
+        if (q % inc->lot != 0) return RejectReason::InvalidLotSize;
+    return RejectReason::None;
+}
+
 void MatchingEngine::setReferencePrice(SymbolId sym, Price px) {
     if (sym >= MAX_RISK_SYMBOLS)
         throw std::out_of_range("setReferencePrice: symbol id " + std::to_string(sym) +
@@ -2363,6 +2383,22 @@ SubmitResult MatchingEngine::submitOrder(SymbolId symbolId, OrderId orderId,
         return rejectedAsync(RejectReason::SymbolNotFound);
     }
 
+    // The prices this type reads: a field it ignores is still ignored. Before
+    // the risk gate, so a refusal has reserved nothing.
+    if (incrementsActive_) [[unlikely]] {
+        const bool trigger = type == OrderType::Stop || type == OrderType::StopLimit ||
+                             type == OrderType::MIT;
+        const bool unpriced = trigger || type == OrderType::Market || type == OrderType::MOC;
+        const RejectReason r = checkIncrements(
+            symbolId,
+            {unpriced ? 0 : std::max<Price>(price, 0), trigger ? std::max<Price>(stopPrice, 0) : 0,
+             type == OrderType::StopLimit ? std::max<Price>(stopLimitPrice, 0) : 0,
+             type == OrderType::TrailingStop ? std::max<Price>(trailAmount, 0) : 0,
+             type == OrderType::Pegged ? pegOffset : 0},
+            {qty, type == OrderType::Iceberg ? displayQty : 0, minQty});
+        if (r != RejectReason::None) return rejectedAsync(r);
+    }
+
     // P2-9/10/11 pre-trade risk gate (fat-finger, position, OTR). Enforced at
     // the submitOrder entry point in BOTH sync and async modes, before the order
     // is enqueued or booked. Skipped entirely (one atomic load) when unconfigured.
@@ -2675,6 +2711,11 @@ SubmitResult MatchingEngine::submitModify(SymbolId symbolId, OrderId orderId,
 
     uint64_t sequenceId = nextSequenceId();
 
+    if (incrementsActive_) [[unlikely]] {
+        if (const RejectReason r = checkIncrements(symbolId, {}, {newQty}); r != RejectReason::None)
+            return rejectedAsync(r);
+    }
+
     if (async_) {
         if (!getOrderBook(symbolId)) {
             return rejectedAsync(RejectReason::SymbolNotFound);
@@ -2744,6 +2785,12 @@ SubmitResult MatchingEngine::submitCancelReplace(SymbolId symbolId, OrderId orde
     }
 
     uint64_t sequenceId = nextSequenceId();
+
+    if (incrementsActive_) [[unlikely]] {
+        if (const RejectReason r = checkIncrements(symbolId, {std::max<Price>(newPrice, 0)}, {newQty});
+            r != RejectReason::None)
+            return rejectedAsync(r);
+    }
 
     if (async_) {
         if (!getOrderBook(symbolId)) {

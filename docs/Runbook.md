@@ -471,9 +471,10 @@ file. Keys `OrderEngine` reads:
 |---|---|---|
 | `log_sink` | startup | `stderr` sends structured JSON logs to stderr; `null` (default) discards them |
 | `alert_webhook_url`, `alert_webhook_format` (`generic`/`slack`/`pagerduty`), `alert_min_level` (`info`/`warning`/`critical`/`fatal`), `alert_routing_key` | startup | Webhook alerts; an unknown format or level, or an `https://` URL, is fatal |
-| `instrument.<s>.min_price`, `instrument.<s>.max_price` | startup | Required for every symbol 0..S-1 unless `--no-price-band`. The symbol's price band in ticks of 0.0001, `0 < min_price < max_price`, at most 200,000 ticks wide (a book is 200,001 one-tick slots; the tick is fixed), set before replay. An order or replace priced outside it is rejected with `OutOfPriceRange` before it is acked ([MatchingRules.md](MatchingRules.md) Rule 1.4) |
+| `instrument.<s>.min_price`, `instrument.<s>.max_price` | startup | Required for every symbol 0..S-1 unless `--no-price-band`. The symbol's price band in ticks of 0.0001, `0 < min_price < max_price`, at most 200,000 ticks wide (a book is 200,001 slots of 0.0001, whatever the `tick_size`), set before replay. An order or replace priced outside it is rejected with `OutOfPriceRange` before it is acked ([MatchingRules.md](MatchingRules.md) Rule 1.4) |
 | `participants`, `participant.<id>.position_limit` | startup | Required unless `--no-risk-limits`: the ids, each below 1024, and each one's position limit (> 0), applied before replay. An order that would take the participant's filled-plus-working position past it is rejected |
-| `instrument.<s>.tick_size`, `instrument.<s>.lot_size`, `participant.<id>.otr_limit` | startup | Refused: nothing applies them (the tick is fixed, there is no lot size, the OTR throttle is engine-wide) |
+| `instrument.<s>.tick_size`, `instrument.<s>.lot_size` | startup | Optional, default 1. The tick is in units of 0.0001 as the band is (`100` is 0.01, `0.01` is refused); the lot is in shares. Whole numbers above 0, a lot of at most 4,294,967,295, and the band must hold a multiple of the tick, or the engine refuses to boot. A new order, modify or replace off the tick is answered `InvalidTickSize` (30), one that is not whole lots `InvalidLotSize` (31) ([MatchingRules.md](MatchingRules.md) Rule 1.5) |
+| `participant.<id>.otr_limit` | startup | Refused: nothing applies it (the OTR throttle is engine-wide) |
 | `gateway_port`, `gateway_bind`, `participant_credentials` | startup | The order port (§8), when the flag is not given |
 | `rate_limit.default_rate`, `rate_limit.default_burst` | startup and `SIGHUP` | Default token bucket for every participant: messages a second and the burst it may send at once. Both > 0 or neither (no rate limit); anything else refuses to boot, and on `SIGHUP` keeps the running limit. An order over it is rejected `RateLimitExceeded` |
 | `worker_cores` | startup | The CPU each async worker pins itself to, in worker order, numbered as `taskset -c` numbers them (`2,3,4,5`). Unset, worker i takes the i-th CPU the process may run on (its `taskset`, systemd `CPUAffinity=` or cpuset mask), which is CPU i when every CPU is allowed. The `engine_start` log line names each worker's CPU (`worker_cores`, `-` = unpinned). A non-number, a repeat, a CPU outside the process's mask, fewer entries than `--threads`, or any list on macOS (no affinity mask) is fatal |
@@ -495,7 +496,15 @@ grep -F "[Config] Rate limit: 1000 msg/s, burst 100 per participant" /var/lib/or
 Thread count, symbol count, ports and the journal path take effect only at a
 restart.
 
-On a node that replicates, a file whose bands, limits, rate limit or schedule
+**Changing a tick or lot size** takes a restart. Orders already resting stay as
+they are, on the old tick or in odd lots, whether the restart replays the
+journal or restores a checkpoint; tell their owners that a replace must name a
+price on the new tick. Clients have to know reject reasons 30 and 31 before the
+first setting is made. A build older than these keys refuses to boot on a file
+that has them. With replication, change every node ("Changing the
+configuration", §10).
+
+On a node that replicates, a file whose bands, tick or lot sizes, limits, rate limit or schedule
 would change the configuration hash (§10) while a standby is attached is refused
 whole: `[Config] ERROR: reload refused, nothing changed`, with both hashes and
 the lines that differ. A standby refuses it always.
@@ -1139,7 +1148,8 @@ MoldUDP64 End of Session. The
 feed is published from the order port's thread, behind the execution reports:
 an update leaves only once the journal entry behind it is synced, so the feed
 never shows a trade the journal could still refuse. An engine life starts with
-`S` (System Event) code `O`, then for each symbol `R` (Stock Directory), `H`
+`S` (System Event) code `O`, then for each symbol `R` (Stock Directory; it
+carries the symbol's `lot_size`, or 100 when none is set), `H`
 (Trading Action, its state) and an `A` for every displayed order (bids then
 asks, best price first, in time priority). Each trading-state change is an `H`:
 `T` continuous, `Q` pre-open and the auctions, `H` halted and after the close.

@@ -48,6 +48,8 @@ const char* rejectReasonToString(RejectReason reason) {
     case RejectReason::QueueBackpressure: return "queue backpressure";
     case RejectReason::EngineStopped: return "engine stopped";
     case RejectReason::JournalHalted: return "journal halted; restart required";
+    case RejectReason::InvalidTickSize: return "price not a multiple of the tick size";
+    case RejectReason::InvalidLotSize: return "quantity not a multiple of the lot size";
     case RejectReason::MarketHalted: return "market halted";
     case RejectReason::OrderTypeNotAllowedInState: return "order type not allowed in current state";
     case RejectReason::OutsidePriceBand: return "outside price band";

@@ -21,6 +21,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -707,6 +708,14 @@ public:
     // otherwise tracked automatically from the last trade on that symbol.
     void setReferencePrice(SymbolId sym, Price px);  // throws past MAX_RISK_SYMBOLS
 
+    // A symbol's tick (in units of 0.0001) and lot size, 1 for none. A new
+    // order, modify or replace off either is refused at submit; nothing in a
+    // book is judged by them, so replay, a restored checkpoint and a standby
+    // take orders accepted under other settings (docs/MatchingRules.md Rule
+    // 1.5). Configuration-time, before start(): submitters read it unlocked.
+    // Throws std::invalid_argument unless both are above 0.
+    void setIncrements(SymbolId sym, Price tickSize, Quantity lotSize);
+
     // P2-11 Order-to-trade ratio throttle (per participant, shared limit/window).
     // maxRatio 0 = disabled. A participant whose orders/trades over the rolling
     // window exceeds maxRatio (after at least minOrders in the window) is throttled
@@ -1161,6 +1170,7 @@ private:
     std::atomic<bool> fatFingerActive_{false};       // P2-10
     std::atomic<bool> otrActive_{false};             // P2-11
     std::atomic<bool> anyRiskActive_{false};         // gates onRiskFill()
+    bool incrementsActive_{false};                   // any setIncrements; fixed before start()
 
     // P2-9 reservation ledger, roadmap 1.9 I2: signed filled net, and per side
     // how far the position could go that way if everything working there filled
@@ -1178,6 +1188,12 @@ private:
     std::atomic<int64_t>  ffMaxDeviationBps_[MAX_RISK_SYMBOLS]{}; // basis points; 0 = unset
     std::atomic<int64_t>  ffMaxNotional_[MAX_RISK_SYMBOLS]{};     // 0 = unset
     std::atomic<int64_t>  refPrice_[MAX_RISK_SYMBOLS]{};          // last trade / seed; 0 = none
+
+    struct Increments {
+        Price tick{1};
+        Quantity lot{1};
+    };
+    FlatHashMap<SymbolId, Increments> increments_{64};            // setIncrements
 
     // P2-11 OTR rolling window, per participant.
     std::atomic<uint64_t> otrWindowStart_[MAX_PARTICIPANTS]{};
@@ -1198,6 +1214,12 @@ private:
     // KillSwitch request path (cancel every resting order, not one trader's).
     static constexpr ParticipantId kKillAllParticipants =
         std::numeric_limits<ParticipantId>::max();
+
+    // None, InvalidTickSize or InvalidLotSize, for the prices and quantities a
+    // request carries. Callers pass 0 for one the type ignores, and for a price
+    // below 0, which has a reason of its own already.
+    RejectReason checkIncrements(SymbolId sym, std::initializer_list<Price> prices,
+                                 std::initializer_list<Quantity> quantities) const;
 
     // Combined pre-trade risk gate (fat-finger, position, OTR). Returns
     // RejectReason::None to admit, with `reserve` added to the ledger: every

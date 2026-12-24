@@ -718,6 +718,13 @@ enable_assertions(OnCloseSessionEndTest)
 add_test(NAME OnCloseSessionEndTest COMMAND OnCloseSessionEndTest)
 set_tests_properties(OnCloseSessionEndTest PROPERTIES TIMEOUT 60 LABELS "project;auction;session")
 
+# Per-symbol tick and lot sizes: checked on requests, never on replay.
+add_executable(TickLotTest TickLotTest.cpp)
+target_link_libraries(TickLotTest PRIVATE OrderMatcher)
+enable_assertions(TickLotTest)
+add_test(NAME TickLotTest COMMAND TickLotTest)
+set_tests_properties(TickLotTest PROPERTIES TIMEOUT 60 LABELS "project;admission")
+
 # Roadmap 1.8-H7 (AUCT-7): a backward clock step is not a new trading day.
 add_executable(SessionClockStepTest SessionClockStepTest.cpp)
 target_link_libraries(SessionClockStepTest PRIVATE OrderMatcher)

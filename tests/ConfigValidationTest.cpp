@@ -94,20 +94,54 @@ void test_min_ge_max() {
 }
 
 void test_unapplied_keys_refused() {
-    SECTION("tick_size, lot_size and per-participant otr_limit are refused, not certified");
-    for (const char* key : {"instrument.0.tick_size", "instrument.0.lot_size",
-                            "participant.10.otr_limit"}) {
-        Config cfg; fillValidConfig(cfg);
-        cfg.set(key, "1");
-        expectError(check(cfg), "is not applied");
+    SECTION("per-participant otr_limit is refused, not certified");
+    Config cfg; fillValidConfig(cfg);
+    cfg.set("participant.10.otr_limit", "1");
+    expectError(check(cfg), "is not applied");
+    PASS();
+}
+
+void test_tick_and_lot() {
+    SECTION("tick_size and lot_size: whole numbers above 0 that leave a price to trade at");
+    for (const char* key : {"instrument.0.tick_size", "instrument.0.lot_size"}) {
+        for (const char* good : {"1", "100"}) {
+            Config cfg; fillValidConfig(cfg);
+            cfg.set(key, good);
+            assert(check(cfg).ok);
+        }
+        for (const char* bad : {"0", "-100", "0.01", "1.5", "100x", "ten", "", "+5",
+                                "99999999999999999999"}) {
+            Config cfg; fillValidConfig(cfg);
+            cfg.set(key, bad);
+            expectError(check(cfg), std::string(key) + " ('" + bad + "')");
+            expectError(check(cfg, {true, true}), key);   // a waived band excuses neither
+        }
     }
+    Config decimal; fillValidConfig(decimal);
+    decimal.set("instrument.0.tick_size", "0.00005");
+    expectError(check(decimal), "0.0001");     // the message names the unit
+    expectError(check(decimal), "100 is 0.01");
+
+    // [990000, 1010000] holds 1000000 and no multiple of 600000.
+    Config wide; fillValidConfig(wide);
+    wide.set("instrument.0.tick_size", "1000000");
+    assert(check(wide).ok);
+    wide.set("instrument.0.tick_size", "600000");
+    expectError(check(wide), "no price");
+
+    // ITCH's round lot is 32 bits.
+    Config lot; fillValidConfig(lot);
+    lot.set("instrument.0.lot_size", "4294967295");
+    assert(check(lot).ok);
+    lot.set("instrument.0.lot_size", "4294967296");
+    expectError(check(lot), "lot_size");
     PASS();
 }
 
 void test_price_range_exceeds_capacity() {
     SECTION("A band the price map cannot hold is refused, and the message says why");
     Config cfg; fillValidConfig(cfg);
-    expectError(check(cfg, {}, /*capacity=*/100), "fixed tick of 0.0001");
+    expectError(check(cfg, {}, /*capacity=*/100), "one level per 0.0001");
 
     // The real map: 200,000 ticks fits, 200,001 does not.
     Config edge; fillValidConfig(edge);
@@ -425,6 +459,7 @@ int main() {
     test_waiver_does_not_excuse_a_bad_band();
     test_min_ge_max();
     test_unapplied_keys_refused();
+    test_tick_and_lot();
     test_price_range_exceeds_capacity();
     test_every_symbol_needs_a_band();
     test_participant_limits();

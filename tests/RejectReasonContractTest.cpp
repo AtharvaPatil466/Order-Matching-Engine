@@ -48,6 +48,16 @@ TEST(RejectReasonContract, InvalidQuantity) {
     EXPECT_EQ(expectReject(r), RejectReason::InvalidQuantity);
 }
 
+// The numbers are on the wire: a reason added later goes at the end.
+TEST(RejectReasonContract, NumbersOnTheWireStay) {
+    EXPECT_EQ(static_cast<int>(RejectReason::InvalidPrice), 5);
+    EXPECT_EQ(static_cast<int>(RejectReason::InvalidQuantity), 6);
+    EXPECT_EQ(static_cast<int>(RejectReason::InvalidDisplayQty), 26);
+    EXPECT_EQ(static_cast<int>(RejectReason::JournalHalted), 29);
+    EXPECT_EQ(static_cast<int>(RejectReason::InvalidTickSize), 30);
+    EXPECT_EQ(static_cast<int>(RejectReason::InvalidLotSize), 31);
+}
+
 TEST(RejectReasonContract, InvalidDisplayQty) {
     OrderBook book(0);
     auto r = book.addOrder(1, 1, Side::Buy, 1000000, /*qty=*/100,
@@ -232,12 +242,14 @@ TEST(RejectReasonContract, EveryReasonHasUserFacingString) {
         RejectReason::NotOrderOwner,
         RejectReason::InvalidFieldValue,
         RejectReason::JournalHalted,
+        RejectReason::InvalidTickSize,
+        RejectReason::InvalidLotSize,
     };
 
     // Pins the list against the enum's size. Appending a reason without
     // listing it here now fails the build rather than silently narrowing what
     // "every reason" means — which is exactly how the five above went missing.
-    static_assert(static_cast<size_t>(RejectReason::JournalHalted) + 1 ==
+    static_assert(static_cast<size_t>(RejectReason::InvalidLotSize) + 1 ==
                       sizeof(kAll) / sizeof(kAll[0]),
                   "a RejectReason was added — add it to kAll and update the "
                   "last-value reference in this assert");

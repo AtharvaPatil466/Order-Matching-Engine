@@ -221,13 +221,15 @@ public:
     // symbol; override per book if needed.
     void publishStockDirectory(char marketCategory = 'Q',
                                char financialStatus = 'N',
-                               uint32_t roundLotSize = 100) {
+                               uint32_t roundLotSize = 100,
+                               char roundLotsOnly = 'N') {
         if (!send_) return;
         RawEvent e;
         e.kind = RawEvent::Kind::StockDirectory;
         e.c0   = marketCategory;
         e.c1   = financialStatus;
         e.u32  = roundLotSize;
+        e.reason4[0] = roundLotsOnly;
         e.ts   = now();
         dispatch(e);
     }
@@ -428,7 +430,8 @@ private:
         char     c0{' '};            // SystemEvent code / StockDir marketCat /
                                      // TradingAction wireState / CrossTrade type
         char     c1{' '};            // StockDir financialStatus
-        char     reason4[4]{' ', ' ', ' ', ' '};  // TradingAction reason
+        char     reason4[4]{' ', ' ', ' ', ' '};  // TradingAction reason /
+                                                  // StockDir roundLotsOnly in [0]
         uint32_t u32{0};             // StockDir roundLotSize
         OrderId  orderId{0};         // Add / Executed / Cancel / Delete order ref
         Quantity shares{0};          // Add displayed qty / Executed trade qty /
@@ -615,7 +618,7 @@ private:
             uint8_t buf[ITCH_SIZE_STOCK_DIRECTORY];
             size_t n = encodeStockDirectory(buf, locateOf(), nextTracking(),
                                             e.ts, book_.getSymbolId(),
-                                            e.c0, e.c1, e.u32, 'N', 'C');
+                                            e.c0, e.c1, e.u32, e.reason4[0], 'C');
             emit(buf, n);
             directoriesEmitted_.fetch_add(1, std::memory_order_relaxed);
             messagesEmitted_.fetch_add(1, std::memory_order_relaxed);

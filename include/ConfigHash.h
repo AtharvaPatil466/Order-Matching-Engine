@@ -27,6 +27,7 @@ namespace OrderMatcher {
 
 struct MatchingSettings {
     std::vector<std::pair<int64_t, int64_t>> bands;   // per symbol; {0,0}: centred on its first rest
+    std::map<std::string, int64_t> increments;        // each tick_size / lot_size key that is set
     std::map<ParticipantId, int64_t> positionLimits;
     int64_t rate = 0, burst = 0;                      // 0: no rate limit
     std::string sessionSchedule;                      // "": none
@@ -46,6 +47,7 @@ struct MatchingSettings {
         for (size_t s = 0; s < bands.size(); ++s)
             line("instrument." + std::to_string(s) + ".band",
                  std::to_string(bands[s].first) + ".." + std::to_string(bands[s].second));
+        for (const auto& [key, value] : increments) line(key, std::to_string(value));
         for (const auto& [id, limit] : positionLimits)
             line("participant." + std::to_string(id) + ".position_limit", std::to_string(limit));
         line("rate_limit", std::to_string(rate) + "/" + std::to_string(burst));
@@ -73,6 +75,8 @@ inline MatchingSettings matchingSettings(const Config& cfg, size_t numSymbols,
     for (size_t s = 0; s < numSymbols; ++s) {
         const std::string key = "instrument." + std::to_string(s) + ".";
         m.bands.emplace_back(cfg.getInt64(key + "min_price"), cfg.getInt64(key + "max_price"));
+        for (const char* name : {"tick_size", "lot_size"})
+            if (cfg.has(key + name)) m.increments[key + name] = cfg.getInt64(key + name);
     }
     ConfigValidationResult ignored;   // validateStartupConfig reported these
     for (const ParticipantId id : configuredParticipants(cfg, ignored))

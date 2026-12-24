@@ -44,7 +44,8 @@ guessing.
 ### Rule 1.1 — Prices are 64-bit signed integers on a fixed tick grid
 
 A price is an `int64_t` count of ticks. There are 10,000 ticks to one currency unit, so
-prices carry exactly four implied decimal places. A price of `1000000` means 100.0000.
+prices carry exactly four implied decimal places. In this document a "tick" is that unit unless
+it says a symbol's tick size, the coarser step a symbol can be given (Rule 1.5). A price of `1000000` means 100.0000.
 There is no floating-point price anywhere in the engine: no price is stored, compared,
 matched, published or journalled as a `double`.
 
@@ -133,7 +134,7 @@ prices in one fixed range of at most that width. The range is set once:
   hold). `OrderEngine` sets every symbol's range from `instrument.<id>.min_price` / `max_price`
   before it replays the journal, and refuses to boot when a symbol has no range unless started
   with `--no-price-band`, or when a range is wider than the map holds (200,000 ticks of 0.0001,
-  i.e. 20.0000; the tick is fixed, there is no per-instrument tick size).
+  i.e. 20.0000; a symbol's tick size, Rule 1.5, does not widen it).
 - **Anchored.** A book with no configured range centres one on the first price that rests, and
   never moves it. This is what a book gets in `OrderEngine` only under `--no-price-band`
   (`OB_NO_PRICE_BAND=1`) for a symbol the config gives no range, and in the library unless the
@@ -164,6 +165,52 @@ the book refused that very order. The anchor now saturates instead (roadmap 1.6-
 **Status: Deliberate — commented and pinned.** `tests/PriceRangeTest.cpp`;
 `EngineRequiresPriceBandTest` (`tests/engine_requires_price_band.sh`) runs the real
 `OrderEngine`. This range is not the percentage price band of Rule 7.5.
+
+### Rule 1.5 — A symbol's tick and lot size bind requests, not the book
+
+`instrument.<id>.tick_size` (in units of 0.0001: 100 is 0.01) and `instrument.<id>.lot_size` give
+a symbol a coarser price step and a round lot. Unset, each is 1 and nothing below applies. A
+request that breaks one is refused at submit, before it reserves any position, is queued or is
+journaled, so the refusal is the answer to the request on the async path too:
+
+| Request | A multiple of the tick, else `InvalidTickSize` (30) | A multiple of the lot, else `InvalidLotSize` (31) |
+|---|---|---|
+| New order | `price` of every type that reads it (not `Market`, `MOC`, `Stop`, `StopLimit`, `MIT`); `stopPrice` of `Stop`, `StopLimit`, `MIT`; `stopLimitPrice`; `trailAmount`; `pegOffset` | `qty`; `displayQty` of an `Iceberg`; `minQty` |
+| Modify | — | the new leaves |
+| Replace | the new price, changed or not | the new total |
+
+A field its order type ignores is still ignored, and a zero or negative value keeps the reason it
+always had. When both are wrong, the price is reported.
+
+**Nothing in a book is judged by them.** Journal replay, a restored checkpoint and a standby put
+back orders accepted under other settings exactly as they were. Such an order rests, trades and can
+be cancelled, or reduced by a modify to whole lots. A replace is a new request, so it must name a
+price on the tick, even to keep an old price that is not.
+
+**Prices the engine works out are not rounded to the tick size:**
+
+| Price | What follows |
+|---|---|
+| Peg (Rule 6.4) | A `MidPeg` can rest between ticks (bid 100, ask 200, tick 100: 150). A peg clamped behind the opposite touch rests one unit of 0.0001 from it. Both are displayed there unless the order is hidden, and can print there |
+| Trailing stop (Rule 6.2) | The trigger, and so the limit it elects, is the last print plus or minus the trail: on the tick whenever that print was |
+| Market collar (Rule 9.5), breaker and percentage band | Bounds, not prices: an order trades at resting prices inside them |
+| Auction (Rule 7.2) | Always a price some order rests at, or the last trade when only market orders cross: off the tick only if that one is |
+
+The reason is replay, which re-runs matching. A price rounded to the tick size would come out
+different after the tick changed, and replay would produce trades the clients were never told of.
+
+**An odd lot is left alone.** Fills between whole lots leave whole lots under price-time priority.
+An order accepted before the lot size, or pro-rata allocation (library only), can leave an odd
+remainder; it keeps its place and trades like any other, and nothing cancels or rounds it.
+
+> `setIncrements()`, `checkIncrements()`, `submitOrder()`, `submitModify()` and
+> `submitCancelReplace()` in `src/MatchingEngine.cpp`; `validateIncrements()` in
+> `include/ConfigValidator.h`
+
+**Status: Deliberate — commented and pinned** by `tests/TickLotTest.cpp` (every row of the first
+table, a replay and a checkpoint under changed settings) and the standby case of
+`tests/StandbyBookEqualsPrimaryTest.cpp`; `EngineRequiresPriceBandTest` runs the real
+`OrderEngine`. Of the calculated prices only the resting `MidPeg` is pinned with a tick size set.
 
 ---
 
@@ -1887,7 +1934,9 @@ more, or one added twice, is refused when the book is added. Messages share data
 ### Rule 13.3 — The start of day is the books as they stand, or nothing
 
 `publishStartOfDay` sends `S` `O` (start of messages), then for each book in the order given:
-`R` (stock directory), `H` with the snapshot's trading state, and an `A` for every displayed
+`R` (stock directory: the symbol's lot size as its round lot, with round-lots-only `Y` when that is
+above 1, or 100 and `N` for a symbol with no `lot_size`; ITCH has no field for a tick size), `H` with
+the snapshot's trading state, and an `A` for every displayed
 order in priority order. After a restart that continued an existing sequence (Rule 13.6), each
 book's `R` is followed instead by that book's resync (Rule 13.5: the resync marker, no `D`s
 since the feed has announced nothing yet, `H`, the `A`s), so a subscriber still holding the

@@ -157,6 +157,20 @@ void aRecordItsBooksRefuseStopsIt() {
     std::puts("PASS refusal: a record the books refuse");
 }
 
+// A tick and a lot are asked of requests, not of the primary's records: orders of
+// 5 at 1000 and 3000 follow into books that would now refuse them.
+void ordersOfAnotherTickAndLotFollow() {
+    Files primary("primary"), standby("standby");
+    const std::vector<JournalEntry> log = shortLog(primary);
+    StandbyNode n(standby.journal, standby.store);
+    CHECK(n.ok(), n.err.c_str());
+    n.engine.setIncrements(0, 700, 100);
+    CHECK(n.standby->append(log, n.err), n.err.c_str());
+    CutPrimary cut(primary.journal, log.size());
+    sameState(stateOf(cut.engine), stateNow(n), "under another tick and lot");
+    std::puts("PASS orders accepted under another tick and lot size follow");
+}
+
 void aReportThatIsNotTheStoredOneStopsIt() {
     Files primary("primary"), standby("standby");
     const std::vector<JournalEntry> log = shortLog(primary);
@@ -253,6 +267,7 @@ int main() {
     follows("checkpoints and restarts", 4, true, 300);
     aCopyOfARunningVenueFollows(5);
     aRecordItsBooksRefuseStopsIt();
+    ordersOfAnotherTickAndLotFollow();
     aReportThatIsNotTheStoredOneStopsIt();
     aStoreThatIsNotThePrimarysRefusesToStart();
     nothingIsAppliedThatIsNotDurable();

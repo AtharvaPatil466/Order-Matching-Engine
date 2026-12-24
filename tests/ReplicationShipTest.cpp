@@ -68,10 +68,6 @@ void randomFlow(uint32_t seed, bool faults = false) {
             if (rng() % 4 == 0) primary.commitPending();
             if (rng() % 60 == 0) {
                 remember();
-                // A fault can have cost the standby its connection, and a
-                // checkpoint waits only for one that is connected: past it, it
-                // would need a copy, which nobody makes here.
-                if (faults) until([&] { return shipper.status().ackedIndex == primary.lastIndex(); });
                 until([&] { return primary.rewriteAtomically(image); });   // waits for the standby
                 arm(true);
             }
@@ -278,6 +274,51 @@ void checkpointWaitsUpToTheCap() {
     removeJournal(sPath);
 }
 
+// A standby whose connection dropped a moment ago is waited for as if it were
+// connected: it is back in milliseconds, and a checkpoint that passed it in
+// between would leave it to be rebuilt by hand. One away for longer is not.
+void aStandbyJustLostIsWaitedFor() {
+    const std::string pPath = freshPath("blip_p"), sPath = freshPath("blip_s");
+    Journal primary(pPath, Journal::SyncPolicy::Immediate);
+    ReplicationShipperOptions options;
+    options.checkpointWait = std::chrono::seconds(30);   // for a slow build; it ends when the standby is back
+    ReplicationShipper shipper(primary, node("a"), options);
+    std::string err;
+    assert(shipper.start(err));
+    JournalSink sink(sPath, 1, &primary);
+    ReplicationReceiver receiver(sink, node("b"), to(shipper.boundPort()));
+    assert(receiver.start(err));
+    addOrder(primary, 1);
+    until([&] { return shipper.status().ackedIndex == 1; });
+    receiver.stop();
+    until([&] { return !shipper.status().connected; });
+    addOrder(primary, 2);
+    std::thread back([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        assert(receiver.start(err));
+    });
+    assert(primary.rewriteAtomically(image));
+    back.join();
+    assert(shipper.status().ackedIndex == 2 && "the checkpoint passed a standby on its way back");
+    assert(receiver.status().lastRefusal.empty());
+    receiver.stop();
+    shipper.stop();
+
+    options.checkpointWait = std::chrono::milliseconds(100);
+    ReplicationShipper brief(primary, node("a"), options);
+    assert(brief.start(err));
+    ReplicationReceiver gone(sink, node("b"), to(brief.boundPort()));
+    assert(gone.start(err));
+    until([&] { return brief.status().connected; });
+    gone.stop();
+    until([&] { return !brief.status().connected; });
+    addOrder(primary, 3);
+    assert(primary.rewriteAtomically(image) && "a standby that is away held the checkpoint up");
+    brief.stop();
+    removeJournal(pPath);
+    removeJournal(sPath);
+}
+
 void behindTheCheckpointNeedsACopy() {
     const std::string pPath = freshPath("behind_p"), sPath = freshPath("behind_s");
     Journal primary(pPath, Journal::SyncPolicy::Immediate);
@@ -399,6 +440,7 @@ int main() {
     stalledStandbySlowsNothing();
     std::puts("stalled ok");
     checkpointWaitsUpToTheCap();
+    aStandbyJustLostIsWaitedFor();
     behindTheCheckpointNeedsACopy();
     keepsWhatADeadPrimarySent();
     std::puts("ReplicationShipTest passed");

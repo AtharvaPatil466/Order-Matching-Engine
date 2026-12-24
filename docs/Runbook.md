@@ -1109,8 +1109,11 @@ write. A new store's directory is synced when the file is created.
 **How big.** A 64-byte header, then one fixed record per report (200 bytes in
 the builds measured: the header names the size, `record=`). A fill makes one
 report per side; an order makes one more for each status change (accepted,
-filled, cancelled). Budget 200 MB per million reports, and 4 bytes of memory
-per report for its index, rebuilt by reading the whole file at boot.
+filled, cancelled). With a journal each flush adds one more record, its mark,
+so the file holds up to twice as many records as reports: the fewer reports
+share a flush, the nearer to twice. Budget 200 MB per million reports plus as
+much again for marks, and 4 bytes of memory per report for the index, rebuilt
+by reading the whole file at boot. Marks take no memory.
 
 **What it costs.** The order port's event thread waits for no sync. A
 request's answer leaves once a synced step end of its worker covers it: with

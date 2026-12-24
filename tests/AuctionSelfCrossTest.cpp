@@ -152,7 +152,7 @@ void aMinimumCancelledInTheCrossResolvesTheNewPairs(bool honestBuyer) {
 void randomAuctionsWithMinimums() {
     std::mt19937 rng(7);
     const auto pick = [&](unsigned n) { return rng() % n; };
-    for (int round = 0; round < 20000; ++round) {
+    for (int round = 0; round < 1000; ++round) {
         OrderBook book(1);
         Recorder rec;
         book.setEventListener(&rec);

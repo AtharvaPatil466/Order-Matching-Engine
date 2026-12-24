@@ -83,6 +83,7 @@ struct ArmResult {
     uint64_t processed{0};
     uint64_t journalAppends{0};   // sanity: how many orders actually journaled
     uint64_t bookRejected{0};     // shed by a book after "Accepted" (= queued)
+    uint64_t deadCancels{0};      // cancels that found their order gone
     uint64_t stpCancelled{0};
 };
 
@@ -116,15 +117,13 @@ ArmResult runEngineArm(size_t numThreads, size_t symbolsPerThread,
     auto producer = [&](size_t t) {
         const auto& syms = perThreadSymbols[t];
         std::mt19937_64 rng(1234 + t);
-        // Wide price band so nearly every order RESTS rather than crossing: a
-        // resting add is what journals, so this maximises journal pressure.
-        // +/-1.9% of 1,050.00: the old 1,000.00-1,100.00 band reached past the
-        // 5% volatility breaker anchored on each book's first order, and the
-        // books rejected the orders outside it.
-        std::uniform_int_distribution<Price> priceDist(1'030'00, 1'070'00);
-        // Buys and sells from different participants, so a crossing order
-        // never meets its own resting order and gets STP-cancelled instead of
-        // matched (it did, for ~20% of orders, with one participant).
+        // Buys below 1,050.00 and sells above it, so every order RESTS and
+        // every cancel below finds its order. One band for both sides matched
+        // most of them, and three cancels in four named an order already gone.
+        // Within 1.9% of 1,050.00, inside the 5% volatility breaker anchored
+        // on each book's first order.
+        std::uniform_int_distribution<Price> offsetDist(1, 20'00);
+        // Buys and sells from different participants.
         auto ownerOf = [t](Side s) {
             return static_cast<ParticipantId>(2 * t + 1 + (s == Side::Sell ? 1 : 0));
         };
@@ -147,10 +146,11 @@ ArmResult runEngineArm(size_t numThreads, size_t symbolsPerThread,
             const SymbolId sym = syms[i % syms.size()];
             const Side side = (rng() & 1) ? Side::Buy : Side::Sell;
             const OrderId id = nextId++;
+            const Price price = 1'050'00 + (side == Side::Buy ? -offsetDist(rng) : offsetDist(rng));
 
             const uint64_t t0 = nowNanos();
             SubmitResult sr = engine.submitOrder(sym, id, ownerOf(side),
-                                                 side, priceDist(rng), qtyDist(rng),
+                                                 side, price, qtyDist(rng),
                                                  OrderType::Limit);
             rec.recordInterval(t0, nowNanos());
             if (!sr.isAccepted()) ++localBp;
@@ -158,7 +158,6 @@ ArmResult runEngineArm(size_t numThreads, size_t symbolsPerThread,
             auto& slot = live[i % kLiveDepth];
             if (slot.id != 0) {
                 // Evicting the oldest: cancel it so the book stays bounded.
-                // A no-longer-resting order just returns early in the worker.
                 engine.submitCancel(slot.sym, slot.id, ownerOf(slot.side));
             }
             slot = {sym, id, side};
@@ -196,6 +195,7 @@ ArmResult runEngineArm(size_t numThreads, size_t symbolsPerThread,
 
     engine.stop();
     r.bookRejected = outcomes.rejected.load();
+    r.deadCancels = r.processed - numThreads * ordersPerThread - outcomes.cancelled.load();
     r.stpCancelled = outcomes.stpCancelled.load();
     std::remove(journalPath.c_str());
     return r;
@@ -381,10 +381,11 @@ int main(int argc, char* argv[]) {
                             (unsigned long long)r.journalAppends,
                             (unsigned long long)r.processed,
                             r.backpressure ? "  [BACKPRESSURE]" : "");
-                if (r.bookRejected || r.stpCancelled) {
-                    std::printf("      book rejected %llu, STP-cancelled %llu\n",
+                if (r.bookRejected || r.stpCancelled || r.deadCancels) {
+                    std::printf("      book rejected %llu, STP-cancelled %llu, dead cancels %llu\n",
                                 (unsigned long long)r.bookRejected,
-                                (unsigned long long)r.stpCancelled);
+                                (unsigned long long)r.stpCancelled,
+                                (unsigned long long)r.deadCancels);
                     workloadOk = false;
                 }
                 std::fflush(stdout);
@@ -394,8 +395,8 @@ int main(int argc, char* argv[]) {
         // The rows describe resting-order journal pressure only if the books
         // took every order the engine queued.
         if (!workloadOk) {
-            std::fprintf(stderr, "WORKLOAD CHECK FAILED: books rejected or STP-cancelled "
-                                 "orders in experiment A\n");
+            std::fprintf(stderr, "WORKLOAD CHECK FAILED: books shed or STP-cancelled orders, or "
+                                 "a cancel found its order gone, in experiment A\n");
             return 1;
         }
     }

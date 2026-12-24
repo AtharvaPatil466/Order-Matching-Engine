@@ -62,7 +62,7 @@ inline bool onPath(const char* tool) {
 }
 
 // A port nothing listens on, and none this run was given before. Below the range
-// the kernel hands to outgoing connections (32768 up on Linux): a port out of
+// the kernel hands to outgoing connections: a port out of
 // that range, free when looked at, could be some connection's own end by the
 // time stunnel bound it.
 inline uint16_t freePort() {

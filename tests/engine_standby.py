@@ -17,7 +17,7 @@ TOKEN = "test-token-of-this-run"
 WAIT = 60                     # seconds, for anything that must happen
 
 
-# Below the range the kernel gives to outgoing connections (32768 up on Linux),
+# Below the range the kernel gives to outgoing connections,
 # and never one twice: a port the kernel picks can be handed out again, or taken
 # by a connection, before the engine opens it.
 _next_port = 25000 + os.getpid() * 50 % 2000

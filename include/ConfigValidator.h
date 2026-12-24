@@ -167,6 +167,14 @@ inline bool isJournalPathWritable(const std::string& path) {
     return ::access(dir.c_str(), W_OK) == 0;
 }
 
+// Why isJournalPathWritable() said no, naming the user: in the Docker image that
+// is uid 10002, and a volume an older image wrote belongs to root.
+inline std::string notWritableReason() {
+    return "parent directory does not exist or is not writable by this process (uid " +
+           std::to_string(::geteuid()) + "; in Docker, docs/Runbook.md section 11, "
+           "\"The engine's user\")";
+}
+
 // The ids `participants` names; each bad entry is reported in `result`.
 inline std::vector<ParticipantId> configuredParticipants(const Config& cfg,
                                                          ConfigValidationResult& result) {
@@ -426,7 +434,7 @@ inline ItchFeedSettings validateItchFeed(const ItchFeedFlags& f, bool journalWai
         }
     } else if (!isJournalPathWritable(f.seqFile)) {
         result.fail("--itch-seq-file '" + f.seqFile +
-                    "': parent directory does not exist or is not writable");
+                    "': " + notWritableReason());
     } else {
         s.seqFile = f.seqFile;
     }
@@ -444,7 +452,7 @@ inline ItchFeedSettings validateItchFeed(const ItchFeedFlags& f, bool journalWai
                         "path");
         } else if (!isJournalPathWritable(f.store)) {
             result.fail("--itch-store '" + f.store +
-                        "': parent directory does not exist or is not writable");
+                        "': " + notWritableReason());
         } else {
             s.storeFile = f.store;
         }
@@ -697,7 +705,7 @@ inline void validateReportStore(const std::string& store, const std::string& jou
         result.fail("--report-store is the journal '" + journal + "': give each its own path");
     } else if (!isJournalPathWritable(store)) {
         result.fail("--report-store '" + store +
-                    "': parent directory does not exist or is not writable");
+                    "': " + notWritableReason());
     }
 }
 

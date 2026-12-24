@@ -324,7 +324,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 3. The opt-out is a flag or `OB_GATEWAY_ALLOW_PLAINTEXT=1`, with no config key, like every other waiver: a config file travels into tickets, and a waiver should show on the command line.
 4. The admin port is not refused off loopback: it already binds loopback by default, and the Docker image widens it for probes. Its bearer token crosses the network in plaintext wherever it is widened without TLS in front; compose no longer widens it (lane edge).
 5. The SoupBinTCP retransmission and snapshot ports are not refused off loopback: they serve public market data and check no password. The UDP feed and re-request server are not encrypted, by choice: what they carry is what every subscriber of a multicast feed receives.
-6. Client certificates are off by default and a two-line switch; a certificate is not tied to a participant credential (the `user:secret` login still decides who a session may act for), and no revocation list is configured.
+6. Client certificates are off by default. Switched on, a certificate can be revoked (a CRL) and tied to one account: the sidecar gives each participant's certificate a loopback address of its own, and the account's credential names it (`from=127.0.1.1`). An account with no `from=` is held by its secret alone, as before. The sidecar resumes no TLS session, because a resumed one skips the certificate check: with resumption on, a session saved under one participant's certificate opened as another's. <!-- claim:tls-cert-binding -->
 7. In compose the sidecar shares the engine container's network namespace, so the engine stays on loopback even there; the cost is that an engine container restarted outside compose needs the sidecar restarted.
 
 **Lane pipeline**
@@ -382,7 +382,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 2. With participant auth on, nothing a connection sends before its login refreshes its idle clock, orders included (any byte did). It has 60 s from its accept to log in, a login frame sent byte by byte included.
 3. Compose serves the admin port as TLS on 8443 through the existing sidecar and publishes it on the host's 127.0.0.1; `OB_ADMIN_PUBLISH` opens it to a monitoring host. Publishing plain 8080 on 127.0.0.1 would have been one word, but other containers on the network would still reach it, and the first operator to scrape it from another host would have put the token back on the wire. The cost: monitoring that used `http://HOST:8080` must change, and the admin port needs the sidecar up.
 4. The admin service is in its own `deploy/tls/stunnel-admin.conf`, appended in the image, so a host that runs `stunnel.conf` by hand does not start exposing its admin port.
-5. The sidecar's user is a fixed uid, 10001, with no setting to change it: the operator gives it `server.key`. An upgrade that skips that leaves the sidecar restarting and order entry down, not open.
+5. The sidecar's user is a fixed uid, 10001, and the engine's 10002, neither with a setting to change it: the operator gives it `server.key`. An upgrade that skips that leaves the sidecar restarting and order entry down, not open. The engine likewise refuses to start until a volume an older image wrote as root is given to it, once.
 6. A new order refused under a live order's id no longer resets what the port remembers of the live one, and that memory is per symbol. A terminal report lost to a full queue leaves its entry until a restart, bounded by `gatewayReportsDropped`.
 
 **Lane ops** (phase 1: the warm standby's flags, promotion, sidecars and failover test)
@@ -508,8 +508,8 @@ Open on this commit.
 - The engine's admin port is plain HTTP. Compose puts TLS in front of it; the Docker image run by itself still sets `OB_ADMIN_BIND=0.0.0.0`, so publishing its 8080 sends the bearer token unencrypted.
 - Between the sidecar and the engine the order flow is plaintext on the host's loopback: anyone who can read the host's loopback traffic (root, or a process in the container's namespace) can read logins and orders.
 - The SoupBinTCP ports take a binding off loopback without an opt-out (public data, no password checked); a client that fills the login's password field anyway sends it in the clear.
-- With mTLS on, no certificate revocation is configured, and a certificate is not bound to the participant it belongs to.
-- The engine runs as root in its container (the sidecar does not).
+- Revoking a certificate shuts out new connections; a session already open stays until the sidecar restarts. The revocation list is renewed by hand, and past its date everyone is refused.
+- The address that ties a certificate to an account means something only if nothing else on the engine's host can connect to the order port: any process there can use any loopback address.
 - `GatewayTlsSidecarTest` runs only where stunnel is installed: CI's io_uring lane, not macOS or the sanitizer lanes. CI's compose job runs the sidecar's image, without mTLS.
 - TLS 1.0 and 1.1 are refused by the config's `sslVersionMin` and also by Ubuntu 24.04's OpenSSL defaults, so the test of that half would pass without the config line; the cipher half is the config's alone.
 

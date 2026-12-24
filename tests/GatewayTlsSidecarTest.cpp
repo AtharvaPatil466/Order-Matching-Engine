@@ -23,6 +23,12 @@
 //      CBC/SHA-1 suite fail.
 //   8. mTLS on: a client with no certificate gets no answer to its login; one
 //      with a certificate the CA signed logs in and trades.
+//   9. stunnel-participant.conf: a certificate is one account's. bound-b's
+//      certificate cannot log in as bound-a, nor can a client that asks for no
+//      participant, nor a TLS session saved with bound-b's certificate and
+//      reopened under bound-a's name (sessionResume = no).
+//  10. Revoking bound-b's certificate: a new list and a SIGHUP shut it out and
+//      leave bound-a in.
 //
 // Needs stunnel4 (or stunnel) and openssl on PATH; without them it exits 77 and
 // ctest reports it skipped. CI's "Ubuntu io_uring Journal" lane installs both.
@@ -75,11 +81,11 @@ OrderRequest order(OrderId id, ParticipantId who, Side side, Price price, Quanti
 }
 
 // Connected to `port` on loopback and logged in; false if no Ack came.
-bool loggedIn(TestClient& c, uint16_t port) {
+bool loggedIn(TestClient& c, uint16_t port, const char* user = kUser) {
     if (!c.connect(port)) return false;
     c.setRecvTimeout(10);
     GatewayResponseV2 r{};
-    return c.sendLogin(kUser, kSecret, 1) && c.recvResponseV2(r) &&
+    return c.sendLogin(user, kSecret, 1) && c.recvResponseV2(r) &&
            r.response.type == GatewayResponse::Type::Ack;
 }
 
@@ -154,6 +160,38 @@ void issueCertificates() {
     require(rc == 0, "openssl could not issue the test certificates");
 }
 
+// A client certificate naming `name`, as docs/Runbook.md issues one.
+void issueClient(const std::string& name) {
+    std::ofstream(g_dir + "/" + name + ".ext") << "subjectAltName=DNS:" << name << "\nextendedKeyUsage=clientAuth\n";
+    require(sh("cd '" + g_dir + "' && exec >>openssl.log 2>&1 && "
+               "openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout " + name +
+               ".key -out " + name + ".csr -subj /CN=" + name + " && "
+               "openssl x509 -req -in " + name + ".csr -CA ca.crt -CAkey ca.key -CAcreateserial -out " + name +
+               ".crt -days 1 -extfile " + name + ".ext") == 0, "openssl could not issue " + name);
+}
+
+// The CA's revocation list, with `name`'s certificate added to it.
+void writeRevocationList(const std::string& name = {}) {
+    const std::string ca = "openssl ca -config crl.cnf -keyfile ca.key -cert ca.crt ";
+    std::ofstream(g_dir + "/crl.cnf") << "[ca]\ndefault_ca=d\n[d]\ndatabase=index\ncrlnumber=crlnumber\n"
+                                         "default_md=sha256\ndefault_crl_days=1\n";
+    require(sh("cd '" + g_dir + "' && exec >>openssl.log 2>&1 && touch index && "
+               "{ [ -e crlnumber ] || echo 01 >crlnumber; } && " +
+               (name.empty() ? std::string{} : ca + "-revoke " + name + ".crt && ") +
+               ca + "-gencrl -out crl.new && mv crl.new client-ca.crl") == 0,
+            "openssl could not write the revocation list");
+}
+
+// How many connections the sidecar with this log has carried to the engine from
+// `address`, that is, as that participant.
+int carriedAs(const std::string& address) {
+    const std::string text = readFile(g_dir + "/server-bound.log");
+    const std::string line = "connected remote server from " + address + ":";
+    int n = 0;
+    for (size_t at = text.find(line); at != std::string::npos; at = text.find(line, at + 1)) ++n;
+    return n;
+}
+
 // Round trips (ns) of an IOC buy that cannot trade: Ack, then its Cancelled
 // report, which is skipped.
 int64_t roundTrip(TestClient& c, OrderId id, uint64_t requestId) {
@@ -225,7 +263,9 @@ int main(int argc, char** argv) {
     issueCertificates();
     const std::string ca = g_dir + "/ca.crt";
     const std::string creds = g_dir + "/participants.conf";
-    std::ofstream(creds) << kUser << ":" << kSecret << ":" << kSeller << "," << kBuyer << "\n";
+    std::ofstream(creds) << kUser << ":" << kSecret << ":" << kSeller << "," << kBuyer << "\n"
+                         << "bound-a:" << kSecret << ":9:from=127.0.1.1\n"
+                         << "bound-b:" << kSecret << ":10:from=127.0.1.2\n";
     require(sh("chmod 600 '" + creds + "'") == 0, "chmod failed");
 
     // 2. The engine, on its default bind: no --gateway-bind.
@@ -293,6 +333,84 @@ int main(int argc, char** argv) {
     const uint16_t withCert = freePort();
     startStunnel("client-cert", clientConf(withCert, mtls, true), withCert);
     tradeThrough(withCert, 201, "mTLS with a client certificate");
+
+    // 9. A certificate is one account's. The participants' sections go after
+    //    the order port's, as docs/Runbook.md appends them.
+    issueClient("bound-a");
+    issueClient("bound-b");
+    writeRevocationList();
+    const uint16_t bound = freePort();
+    const std::string crl = g_dir + "/client-ca.crl";
+    const auto participant = [&](const std::string& name, const std::string& address) {
+        std::string conf = configFrom(deploy + "/stunnel-participant.conf",
+                                      {{"sni", "order-entry:" + name}, {"local", address}, {"checkHost", name},
+                                       {"connect", loopback(gw)}, {"cert", g_dir + "/server.crt"},
+                                       {"key", g_dir + "/server.key"}, {"CAfile", ca}, {"CRLfile", crl}});
+        const size_t at = conf.find("[firm-a]");
+        require(at != std::string::npos, "stunnel-participant.conf has no [firm-a] section");
+        return conf.replace(at, 8, "[" + name + "]");
+    };
+    startStunnel("server-bound",
+                 configFrom(deploy + "/stunnel.conf",
+                            {{"accept", "0.0.0.0:" + std::to_string(bound)}, {"connect", loopback(gw)},
+                             {"cert", g_dir + "/server.crt"}, {"key", g_dir + "/server.key"},
+                             {"verifyChain", "yes"}, {"CAfile", ca}, {"CRLfile", crl}}) +
+                     participant("bound-a", "127.0.1.1") + participant("bound-b", "127.0.1.2"),
+                 bound);
+    const pid_t boundPid = g_children.back();
+    // A client's port into the sidecar, presenting `cert` and asking for `sni`
+    // (none when empty: the shipped client file's default).
+    const auto clientOf = [&](const std::string& cert, const std::string& sni) {
+        std::map<std::string, std::string> v{{"connect", loopback(bound)}, {"CAfile", ca},
+                                             {"checkHost", "localhost"}, {"cert", g_dir + "/" + cert + ".crt"},
+                                             {"key", g_dir + "/" + cert + ".key"}};
+        if (!sni.empty()) v["sni"] = sni;
+        const uint16_t port = freePort();
+        v["accept"] = loopback(port);
+        startStunnel("client-" + cert + "-as-" + sni, configFrom(deploy + "/stunnel-client.conf", v), port);
+        return port;
+    };
+    const auto canLogIn = [](uint16_t port, const char* user) {
+        TestClient c;
+        return loggedIn(c, port, user);
+    };
+    const uint16_t aAsA = clientOf("bound-a", "bound-a"), bAsB = clientOf("bound-b", "bound-b");
+    const uint16_t bAsA = clientOf("bound-b", "bound-a"), bAsNobody = clientOf("bound-b", "");
+    require(canLogIn(aAsA, "bound-a") && canLogIn(bAsB, "bound-b"),
+            "a participant with its own certificate and secret could not log in");
+    require(!canLogIn(bAsB, "bound-a"), "bound-b's certificate and bound-a's secret logged in as bound-a");
+    require(!canLogIn(bAsA, "bound-a"), "bound-b's certificate was taken under bound-a's name");
+    require(!canLogIn(bAsNobody, "bound-a"), "naming no participant got round the certificate check");
+    require(!canLogIn(gw, "bound-a"), "bound-a logged in past the sidecar");
+    std::printf("  ok  a certificate logs in to its own account and no other\n");
+
+    // A TLS session remembers that a certificate was checked, not which name it
+    // was checked for. stdin stays open a second: the session arrives after the
+    // handshake.
+    for (const std::string version : {"-tls1_3", "-tls1_2"}) {
+        const std::string s = "(sleep 1) | openssl s_client -connect " + loopback(bound) + " -CAfile '" + ca + "' " +
+                              version + " -cert '" + g_dir + "/bound-b.crt' -key '" + g_dir + "/bound-b.key' ";
+        const std::string saved = g_dir + "/session" + version;
+        sh(s + "-servername bound-b -sess_out '" + saved + "' >/dev/null 2>&1");
+        const int before = carriedAs("127.0.1.1");
+        sh(s + "-servername bound-a -sess_in '" + saved + "' >/dev/null 2>&1");
+        require(carriedAs("127.0.1.1") == before,
+                "a " + version + " session saved as bound-b was reopened as bound-a");
+    }
+    require(carriedAs("127.0.1.1") > 0, "the sidecar's log names no participant's address, so that shows nothing");
+    std::printf("  ok  a saved TLS session does not carry one certificate into another account\n");
+
+    // 10. Revocation.
+    writeRevocationList("bound-b");
+    require(kill(boundPid, SIGHUP) == 0, "could not signal the sidecar");
+    bool shutOut = false;
+    for (int i = 0; i < 50 && !shutOut; ++i) {
+        usleep(100 * 1000);
+        shutOut = !canLogIn(bAsB, "bound-b");
+    }
+    require(shutOut, "a revoked certificate still logs in");
+    require(canLogIn(aAsA, "bound-a"), "revoking bound-b's certificate shut out bound-a");
+    std::printf("  ok  a revoked certificate is refused after SIGHUP; the others still log in\n");
 
     if (const char* n = std::getenv("OB_TLS_RTT_SAMPLES")) measure(gw, client, std::atoi(n));
 

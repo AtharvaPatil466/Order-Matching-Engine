@@ -782,14 +782,20 @@ bool TcpGateway::handleLogin(int fd, ClientState& state,
 
     const std::string_view user = wireField(login.user, sizeof(login.user));
     AuthorizedIdentity id =
-        auth_->authenticate(user, wireField(login.secret, sizeof(login.secret)));
+        auth_->authenticate(user, wireField(login.secret, sizeof(login.secret)),
+                            state.addr.sin_addr.s_addr);
 
     if (!id.valid()) {
         // One attempt per connection: the client must reconnect to try again,
         // which puts the accept path's cost and the IP allow-list in front of
         // an online guessing loop.
+        // The address, for the operator: a good secret from the wrong one
+        // (a credential's `from=`) reads the same to the client as a bad secret.
+        char remote[INET_ADDRSTRLEN] = {};
+        inet_ntop(AF_INET, &state.addr.sin_addr, remote, sizeof(remote));
         obSink().log(obEvent("gateway_login_rejected", LogSeverity::Warn)
-                         .kv("user", user));
+                         .kv("user", user)
+                         .kv("remote", remote));
         resp.type = GatewayResponse::Type::Error;
         std::snprintf(resp.errorMessage, sizeof(resp.errorMessage),
                       "login rejected");

@@ -61,6 +61,13 @@ COPY --from=builder /src/build/MdSubscriber /app/
 COPY config/engine.conf.example /app/config/engine.conf
 ENV OB_CONFIG_PATH=/app/config/engine.conf
 
+# Not root. The journal's directory is this user's, and a new volume mounted there
+# takes its owner; one an older image wrote is root's until it is given to
+# 10002 once (docs/Runbook.md section 11, "The engine's user").
+RUN useradd --system --uid 10002 --user-group --no-create-home --shell /usr/sbin/nologin obengine \
+    && mkdir -p /app/journal && chown 10002:10002 /app/journal
+USER obengine
+
 # The journal, on a volume. OrderEngine refuses to start without one.
 VOLUME /app/journal
 ENV OB_JOURNAL_PATH=/app/journal/engine.wal

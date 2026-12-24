@@ -60,6 +60,9 @@ services:
   tls-sidecar:
     build: deploy/tls
     container_name: orderengine-tls
+    # The image's file, or one in the certificate directory: client certificates
+    # (Runbook §8) want OB_TLS_CONF=/etc/stunnel/certs/stunnel.conf.
+    entrypoint: ["stunnel4", "${OB_TLS_CONF:-/etc/stunnel/stunnel.conf}"]
     network_mode: "service:engine-primary"
     volumes:
       # Fail-closed: no certificate directory, no sidecar. It holds server.crt
@@ -116,14 +119,17 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        [ ! -e /standby/standby.wal ] || exit 0
-        cp /primary/primary.wal /standby/standby.wal.part &&
-        cp /primary/primary.wal.term /standby/standby.wal.term &&
-        { [ ! -e /primary/reports.store ] || cp /primary/reports.store /standby/reports.store; } &&
-        mv /standby/standby.wal.part /standby/standby.wal
+        cd /app/journal || exit 1
+        [ ! -e standby.wal ] || exit 0
+        cp /primary/primary.wal standby.wal.part &&
+        cp /primary/primary.wal.term standby.wal.term &&
+        { [ ! -e /primary/reports.store ] || cp /primary/reports.store reports.store; } &&
+        mv standby.wal.part standby.wal
     volumes:
       - journal-primary:/primary:ro
-      - journal-standby:/standby
+      # Where the image has a directory of the engine's user: a new volume takes
+      # its owner.
+      - journal-standby:/app/journal
     healthcheck:
       disable: true
     depends_on:
@@ -184,6 +190,7 @@ services:
     build: deploy/tls
     container_name: orderengine-tls-standby
     profiles: [standby]
+    entrypoint: ["stunnel4", "${OB_TLS_CONF:-/etc/stunnel/stunnel.conf}"]
     network_mode: "service:engine-standby"
     volumes:
       - ${OB_TLS_CERT_DIR:?set OB_TLS_CERT_DIR — a directory holding server.crt and server.key}:/etc/stunnel/certs:ro

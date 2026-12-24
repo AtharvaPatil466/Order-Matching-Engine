@@ -171,6 +171,25 @@ void foreignFileIsRefused() {
     std::puts("foreignFileIsRefused passed");
 }
 
+// A mark is stored after every flush, so an index of them would grow as fast as
+// the reports' own, and nobody reads one back. They are only counted, and the
+// count carries on over a reopen.
+void marksAreNotIndexed(const std::string& path) {
+    const ParticipantId marks = ReportStore::kMarkParticipant;
+    std::string err;
+    for (uint64_t run = 0; run < 2; ++run) {
+        ReportStore s;
+        CHECK(s.open(path, err), err.c_str());
+        CHECK(s.last(marks) == 2 * run, "marks counted over a reopen");
+        CHECK(idsOf(s, marks, 1).empty(), "a scanned mark is indexed");
+        CHECK(s.append(7, report(run + 1)) == run + 1 && s.beginFlush(10 * run + 1) &&
+                  s.endFlush(s.syncBegun()) && s.mark(10 * run + 2), "a flush with a mark, and a mark");
+        CHECK(s.last(marks) == 2 * run + 2 && s.markedThrough() == 10 * run + 2, "marks counted");
+        CHECK(idsOf(s, marks, 1).empty(), "a flushed mark is indexed");
+        CHECK(s.last(7) == run + 1 && idsOf(s, 7, 1).size() == run + 1, "reports still are");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -181,6 +200,8 @@ int main() {
     damageInTheMiddleIsRefused(path);
     std::filesystem::remove(path);
     noStrayMemoryIsStored(path);
+    std::filesystem::remove(path);
+    marksAreNotIndexed(path);
     std::filesystem::remove(path);
     foreignFileIsRefused();
     std::puts("ReportStoreTest passed");

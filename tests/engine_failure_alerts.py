@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""The real OrderEngine tells the webhook when it can no longer work: a journal
+that halts (every request is refused from then on), and a standby that has no
+primary. Each once.
+
+The journal halts on a real write error: the engine runs under a file-size limit.
+
+Usage: engine_failure_alerts.py <path-to-OrderEngine>
+"""
+import http.server, json, os, re, resource, signal, subprocess, sys, tempfile, threading, time
+import urllib.request
+
+ENGINE = sys.argv[1]
+TOKEN = "test-token-of-this-run"
+WAIT = 60
+alerts, procs = [], []
+
+
+class Hook(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        alerts.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, *_):
+        pass
+
+
+def start(home, name, *flags, limit=None):
+    def limited():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)   # the write fails, EFBIG, instead
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+    log = os.path.join(home, name + ".log")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("OB_")}
+    env.update(OB_ADMIN_TOKEN=TOKEN, OB_NO_PARTICIPANT_AUTH="1", OB_NO_PRICE_BAND="1",
+               OB_NO_RISK_LIMITS="1", OB_CHAOS_INJECT="1", OB_CHAOS_TOKEN=TOKEN)
+    p = subprocess.Popen([ENGINE, "--config", os.path.join(home, "conf"), "--symbols", "1", "--port", "0",
+                          "--gateway-port", "0", "--journal", os.path.join(home, name + ".wal"), *flags],
+                         stdout=open(log, "w"), stderr=subprocess.STDOUT, env=env,
+                         restore_signals=False, preexec_fn=limited if limit else None)
+    procs.append(p)
+    listening = until("%s listens" % name, log,
+                      lambda: re.search(r"\[AdminServer\] Listening on (http://\S+)", open(log).read()))
+    return listening.group(1), log
+
+
+def until(what, log, test):
+    end = time.monotonic() + WAIT
+    while time.monotonic() < end:
+        if got := test():
+            return got
+        time.sleep(0.05)
+    sys.exit("FAIL: %s\nalerts: %s\n%s" % (what, alerts, open(log, errors="replace").read()[-3000:]))
+
+
+def of(source):
+    return [a for a in alerts if a["source"] == source]
+
+
+def main(home):
+    hook = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hook)
+    threading.Thread(target=hook.serve_forever, daemon=True).start()
+    with open(os.path.join(home, "conf"), "w") as f:
+        f.write("alert_webhook_url = http://127.0.0.1:%d/alerts\n" % hook.server_port)
+
+    # The standby waits its ten seconds meanwhile. Port 1: nobody listens there.
+    _, standbyLog = start(home, "standby", "--standby-of", "127.0.0.1:1", "--cluster-id", "c1",
+                          "--node-id", "node-b", "--session-schedule", "00:00,00:01,23:58,23:59")
+
+    url, log = start(home, "engine", limit=64 * 1024)
+    orders = [0]
+
+    def halted():
+        orders[0] += 1
+        q = "orderId=%d&participantId=1&symbolId=0&side=0&price=100&qty=1" % orders[0]
+        r = urllib.request.Request("%s/chaos/order?%s" % (url, q),
+                                   headers={"Authorization": "Bearer " + TOKEN, "X-Chaos-Token": TOKEN})
+        urllib.request.urlopen(r, timeout=20).read()
+        return of("Journal")
+
+    until("an alert that the journal halted", log, halted)
+    if "[Journal] HALTED" not in open(log).read() or orders[0] < 50:
+        sys.exit("FAIL: alerted without a halt, after %d orders" % orders[0])
+    until("an alert that the standby has no primary", standbyLog, lambda: of("Replication"))
+    time.sleep(1)   # ten more rounds of the loop that sends them
+    for source in ("Journal", "Replication"):
+        if len(of(source)) != 1 or of(source)[0]["level"] != "FATAL":
+            sys.exit("FAIL: not one fatal alert from %s: %s" % (source, alerts))
+    print("PASS: a halted journal and a standby without a primary each send one alert")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="ob_alerts_") as d:
+        try:
+            main(d)
+        finally:
+            for p in procs:
+                p.kill()
+                p.wait()

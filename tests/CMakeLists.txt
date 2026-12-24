@@ -1925,6 +1925,17 @@ set_tests_properties(AdminAuthTest PROPERTIES TIMEOUT 30
 
 # Lane ops: POST /promote refuses everything but a confirmed request with the
 # token on a standby whose primary is gone; GET /replication and its gauges.
+# What stops trading sends one alert: the rule, and the real binary with a
+# journal that hits a file-size limit and a standby that has no primary.
+add_executable(FailureWatchTest FailureWatchTest.cpp)
+target_link_libraries(FailureWatchTest PRIVATE OrderMatcher)
+enable_assertions(FailureWatchTest)
+add_test(NAME FailureWatchTest COMMAND FailureWatchTest)
+set_tests_properties(FailureWatchTest PROPERTIES TIMEOUT 30 LABELS "project;ops;unit")
+add_test(NAME EngineFailureAlertsTest
+         COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/engine_failure_alerts.py $<TARGET_FILE:OrderEngine>)
+set_tests_properties(EngineFailureAlertsTest PROPERTIES TIMEOUT 300 LABELS "project;ops;integration")
+
 # The warning before a disk fills: once per disk, again after it recovered.
 add_executable(DiskWatchTest DiskWatchTest.cpp)
 target_link_libraries(DiskWatchTest PRIVATE OrderMatcher)

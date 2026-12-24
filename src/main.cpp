@@ -5,6 +5,7 @@
 #include "Config.h"
 #include "ConfigValidator.h"
 #include "DiskWatch.h"
+#include "FailureWatch.h"
 #include "ItchVenueFeed.h"
 #include "Journal.h"
 #include "JournalBoot.h"
@@ -624,6 +625,10 @@ int main(int argc, char* argv[]) {
     // Slack or PagerDuty. That is documented in engine.conf.example and
     // repeated in the failure message below.
     static AlertDispatcher alerts;
+    // The disks are DiskWatch's here, on a standby too: not the same alert twice.
+    CapacityThresholds thresholds;
+    thresholds.journalDiskPct = 1.0;
+    engine.getCapacityMonitor().setThresholds(thresholds);
     const std::string alertUrl = cfg.getString("alert_webhook_url", "");
     if (!alertUrl.empty()) {
         const std::string fmtStr = cfg.getString("alert_webhook_format", "generic");
@@ -1127,6 +1132,50 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // What stops trading, the feed or the safety copy, and stays so until
+    // somebody acts. Each has its own line on stderr too.
+    constexpr std::chrono::seconds kLinkGrace{10};   // a link that dropped is mostly back sooner
+    FailureWatch failures;
+    failures.add(AlertLevel::Fatal, "Journal", [&]() -> std::string {
+        const Journal* j = engine.getJournal();
+        return j && j->halted() ? "HALTED: a write failed. No order is taken until a restart "
+                                  "(docs/Runbook.md §7)" : "";
+    });
+    failures.add(AlertLevel::Fatal, "ReportStore", [&]() -> std::string {
+        return gateway.reportStoreFailed() ? "FAILED: a write failed. No order is taken until a "
+                                             "restart (docs/Runbook.md §8)" : "";
+    });
+    failures.add(AlertLevel::Critical, "MarketData", [&]() -> std::string {
+        if (!serving.load(std::memory_order_acquire) || !itchFeed) return "";
+        if (itchFeed->halted())
+            return "HALTED: the ITCH feed sends nothing until a restart; orders still trade "
+                   "(docs/Runbook.md §8)";
+        return itchFeed->journal().storeFailed()
+                   ? "the ITCH store stopped: older messages cannot be re-requested "
+                     "(docs/Runbook.md §8)" : "";
+    });
+    failures.add(AlertLevel::Fatal, "Replication", [&]() -> std::string {
+        if (!serving.load(std::memory_order_acquire))
+            return standby && !standby->status().connected
+                       ? "this standby has no primary. If the primary is dead, nobody trades until "
+                         "a node is promoted (docs/Runbook.md §10)" : "";
+        if (!replication.shipper()) return "";
+        return replication.shipper()->status().higherTermSeen
+                   ? "DEPOSED: another node was promoted. Stop this process (docs/Runbook.md §10)" : "";
+    }, kLinkGrace);
+    failures.add(AlertLevel::Critical, "Standby", [&]() -> std::string {
+        if (!serving.load(std::memory_order_acquire)) return "";
+        if (replication.shipper())
+            return replication.shipper()->status().connected
+                       ? "" : "no standby is connected: this primary is the only copy";
+        if (!hasQuorum || !standby) return "";
+        std::string away;
+        for (const auto& p : standby->status().peers)
+            if (!p.connected) away += (away.empty() ? "" : ", ") + p.nodeId;
+        return away.empty() ? "" : "not connected: " + away +
+                                       ". Without either of them no order is acknowledged";
+    }, kLinkGrace);
+
     // Block until SIGINT/SIGTERM
     bool itchHaltReported = false;
     bool deposedReported = false;
@@ -1144,6 +1193,9 @@ int main(int argc, char* argv[]) {
                              .kv("free_bytes", static_cast<unsigned long long>(left))
                              .kv("capacity_bytes", static_cast<unsigned long long>(capacity)));
             alerts.fire(AlertLevel::Critical, "Disk", what);
+        });
+        failures.check([](AlertLevel level, const std::string& source, const std::string& what) {
+            alerts.fire(level, source, what);
         });
         // A feed whose sequence reservation could not be made durable sends
         // nothing more until a restart. Say so where an operator looks.

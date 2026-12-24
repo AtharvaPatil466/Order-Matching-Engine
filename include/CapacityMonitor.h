@@ -29,6 +29,7 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace OrderMatcher {
 
@@ -110,7 +111,7 @@ private:
         // Queue depth
         if (queryQueueDepth_) {
             double depth = queryQueueDepth_();
-            if (depth > thresholds_.queueDepthPct) {
+            if (breached(queueBreached_, depth, thresholds_.queueDepthPct)) {
                 raiseAlert("queue_depth",
                     "Queue depth at " + pctStr(depth) +
                     " (threshold: " + pctStr(thresholds_.queueDepthPct) + ")",
@@ -121,7 +122,7 @@ private:
         // Memory usage
         if (queryMemoryUsage_) {
             double usage = queryMemoryUsage_();
-            if (usage > thresholds_.memoryUsagePct) {
+            if (breached(memoryBreached_, usage, thresholds_.memoryUsagePct)) {
                 raiseAlert("memory_usage",
                     "Memory usage at " + pctStr(usage) +
                     " (threshold: " + pctStr(thresholds_.memoryUsagePct) + ")",
@@ -132,13 +133,22 @@ private:
         // Journal disk usage
         if (queryDiskUsage_) {
             double disk = queryDiskUsage_();
-            if (disk > thresholds_.journalDiskPct) {
+            if (breached(diskBreached_, disk, thresholds_.journalDiskPct)) {
                 raiseAlert("journal_disk",
                     "Journal disk usage at " + pctStr(disk) +
                     " (threshold: " + pctStr(thresholds_.journalDiskPct) + ")",
                     AlertLevel::Critical, disk);
             }
         }
+    }
+
+    // True once per breach, not once per check: a pager that rings every second
+    // is switched off. Over again only after the use fell clear of the limit.
+    static bool breached(bool& already, double use, double limit) {
+        constexpr double kClear = 0.05;
+        if (use > limit) return !std::exchange(already, true);
+        if (use < limit - kClear) already = false;
+        return false;
     }
 
     void raiseAlert(const std::string& resource, const std::string& message,
@@ -182,6 +192,7 @@ private:
     }
 
     CapacityThresholds thresholds_;
+    bool queueBreached_{false}, memoryBreached_{false}, diskBreached_{false};   // the checking thread's
     AlertDispatcher* alertDispatcher_{nullptr};
     IncidentLogger* incidentLogger_{nullptr};
 

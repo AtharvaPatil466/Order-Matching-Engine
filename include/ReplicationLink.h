@@ -108,9 +108,10 @@ struct ReplicationShipperOptions {
     std::string bindAddress{"127.0.0.1"};
     uint16_t    port{0};            // 0: any; boundPort() says which
     // A checkpoint drops records the standby may still need, so while one is
-    // connected a checkpoint waits up to `checkpointWait` for it to catch up,
-    // and is skipped (to be tried again) if it does not. Once the journal is
-    // this large the checkpoint goes ahead, and the standby needs a copy.
+    // connected, or was less than `checkpointWait` ago, a checkpoint waits up to
+    // that long for it to catch up, and is skipped (to be tried again) if it is
+    // still behind then. Once the journal is this large the checkpoint goes
+    // ahead, and the standby needs a copy.
     uint64_t    checkpointHoldBytes{256ull << 20};
     std::chrono::milliseconds checkpointWait{5000};
     // Make every record appended so far durable: MatchingEngine::syncDurableIndex.

@@ -111,6 +111,9 @@ bool loadParticipantAuth(const std::string& credPath, bool authDisabled, Partici
 }  // namespace
 
 int main(int argc, char* argv[]) {
+    // To a file or a pipe, as under Docker or systemd, stdout is otherwise held
+    // back until some later line fills the buffer.
+    std::cout << std::unitbuf;
     std::cout << "╔═══════════════════════════════════════════════════╗\n"
               << "║   Low-Latency Order Matching Engine v3.0          ║\n"
               << "║   Thread-Per-Symbol | Admin Server | Production   ║\n"

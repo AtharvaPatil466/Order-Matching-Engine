@@ -7,13 +7,14 @@ The journal halts on a real write error: the engine runs under a file-size limit
 
 Usage: engine_failure_alerts.py <path-to-OrderEngine>
 """
-import http.server, json, os, re, resource, signal, subprocess, sys, tempfile, threading, time
+import http.server, json, os, resource, signal, socket, subprocess, sys, tempfile, threading, time
 import urllib.request
 
 ENGINE = sys.argv[1]
 TOKEN = "test-token-of-this-run"
 WAIT = 60
 alerts, procs = [], []
+ports = iter(range(23000 + os.getpid() * 50 % 1900, 25000))
 
 
 class Hook(http.server.BaseHTTPRequestHandler):
@@ -26,23 +27,36 @@ class Hook(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def free_port():
+    """Below the range the kernel gives to outgoing connections; never one twice."""
+    for port in ports:
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", port)) != 0:
+                return port
+
+
 def start(home, name, *flags, limit=None):
     def limited():
         signal.signal(signal.SIGXFSZ, signal.SIG_IGN)   # the write fails, EFBIG, instead
         resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
 
-    log = os.path.join(home, name + ".log")
+    log, port = os.path.join(home, name + ".log"), free_port()
     env = {k: v for k, v in os.environ.items() if not k.startswith("OB_")}
     env.update(OB_ADMIN_TOKEN=TOKEN, OB_NO_PARTICIPANT_AUTH="1", OB_NO_PRICE_BAND="1",
                OB_NO_RISK_LIMITS="1", OB_CHAOS_INJECT="1", OB_CHAOS_TOKEN=TOKEN)
-    p = subprocess.Popen([ENGINE, "--config", os.path.join(home, "conf"), "--symbols", "1", "--port", "0",
+    p = subprocess.Popen([ENGINE, "--config", os.path.join(home, "conf"), "--symbols", "1", "--port", str(port),
                           "--gateway-port", "0", "--journal", os.path.join(home, name + ".wal"), *flags],
                          stdout=open(log, "w"), stderr=subprocess.STDOUT, env=env,
                          restore_signals=False, preexec_fn=limited if limit else None)
     procs.append(p)
-    listening = until("%s listens" % name, log,
-                      lambda: re.search(r"\[AdminServer\] Listening on (http://\S+)", open(log).read()))
-    return listening.group(1), log
+    return "http://127.0.0.1:%d" % port, log
+
+
+def healthy(url):
+    try:
+        return urllib.request.urlopen(url + "/health", timeout=5).status == 200
+    except OSError:
+        return False
 
 
 def until(what, log, test):
@@ -69,6 +83,7 @@ def main(home):
                           "--node-id", "node-b", "--session-schedule", "00:00,00:01,23:58,23:59")
 
     url, log = start(home, "engine", limit=64 * 1024)
+    until("the engine is up", log, lambda: healthy(url))
     orders = [0]
 
     def halted():
@@ -83,6 +98,10 @@ def main(home):
     if "[Journal] HALTED" not in open(log).read() or orders[0] < 50:
         sys.exit("FAIL: alerted without a halt, after %d orders" % orders[0])
     until("an alert that the standby has no primary", standbyLog, lambda: of("Replication"))
+    # stdout goes to a file here: its lines were held back while nothing was
+    # printed on stderr, so a healthy standby's log stayed empty.
+    if "[AdminServer] Listening on" not in open(standbyLog).read():
+        sys.exit("FAIL: a running engine's log lines are held back")
     time.sleep(1)   # ten more rounds of the loop that sends them
     for source in ("Journal", "Replication"):
         if len(of(source)) != 1 or of(source)[0]["level"] != "FATAL":

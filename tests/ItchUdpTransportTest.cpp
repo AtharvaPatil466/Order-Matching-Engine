@@ -268,6 +268,62 @@ void test_UdpSendFailureIsNotCountedAsSent() {
     } END
 }
 
+// Line B carries the same bytes, and neither line's failures touch the other.
+void test_UdpSecondLine() {
+    TEST(UdpSecondLine) {
+        ItchUdpSubscriber a, b;
+        CHECK(a.start("127.0.0.1", 0) && b.start("127.0.0.1", 0));
+        ItchUdpPublisher pub("FEED");
+        pub.setLineB("127.0.0.1", b.boundPort());
+        CHECK(pub.start("127.0.0.1", a.boundPort()));
+        for (int i = 0; i < 5; ++i) {
+            pub.publish("X", 1);
+            pub.flush();
+        }
+        CHECK(waitFor([&] { return a.mold().messagesDelivered() == 5 && b.mold().messagesDelivered() == 5; }));
+        CHECK(a.mold().gapsObserved() == 0 && b.mold().gapsObserved() == 0);
+        CHECK(pub.datagramsSent() == 5 && pub.datagramsSentB() == 5);
+        CHECK(pub.sendFailures() == 0 && pub.sendFailuresB() == 0);
+        pub.stop();
+
+        // A line refused by the kernel (a broadcast address without
+        // SO_BROADCAST) counts its own failures; the other still delivers.
+        ItchUdpPublisher broken("FEED");
+        broken.setNextSequence(6);
+        broken.setLineB("127.0.0.1", b.boundPort());
+        CHECK(broken.start("255.255.255.255", 9));
+        broken.publish("Y", 1);
+        broken.flush();
+        CHECK(waitFor([&] { return b.mold().messagesDelivered() == 6; }));
+        CHECK(broken.sendFailures() == 1 && broken.datagramsSent() == 0);
+        CHECK(broken.sendFailuresB() == 0 && broken.datagramsSentB() == 1);
+        broken.stop(); a.stop(); b.stop();
+    } END
+}
+
+// Multicast leaves by the interface it is told to; one this host does not have
+// is refused at start, on either line.
+void test_UdpMulticastInterface() {
+    TEST(UdpMulticastInterface) {
+        ItchUdpSubscriber sub;
+        CHECK(sub.start("0.0.0.0", 0));
+        CHECK(sub.joinMulticastGroup("239.255.77.1", "127.0.0.1"));
+        ItchUdpPublisher pub("FEED");
+        pub.setInterface("127.0.0.1");
+        CHECK(pub.start("239.255.77.1", sub.boundPort()));
+        pub.publish("X", 1);
+        pub.flush();
+        CHECK(waitFor([&] { return sub.mold().messagesDelivered() == 1; }));
+        pub.stop(); sub.stop();
+
+        ItchUdpPublisher noA("FEED"), noB("FEED");
+        noA.setInterface("192.0.2.1");
+        CHECK(!noA.start("239.255.77.1", 9));
+        noB.setLineB("239.255.77.2", 9, "192.0.2.1");
+        CHECK(!noB.start("239.255.77.1", 9));
+    } END
+}
+
 int main() {
     std::cout << "Running ItchUdpTransportTest\n";
 
@@ -278,6 +334,8 @@ int main() {
     test_UdpItchAddOrderEndToEnd();
     test_UdpPublisherRestartContinuesSequence();
     test_UdpSendFailureIsNotCountedAsSent();
+    test_UdpSecondLine();
+    test_UdpMulticastInterface();
 
     std::cout << "\n" << tests_passed << " passed, "
               << tests_failed << " failed\n";

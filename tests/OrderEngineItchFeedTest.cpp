@@ -15,6 +15,9 @@
 //     snapshot rebuilds the replayed book.
 //   * The client loses datagrams on purpose and still converges, through the
 //     SoupBinTCP retransmission service.
+//   * With --itch-dest-b, the same feed leaves on two lines: a client that
+//     loses half of each, and has nowhere to re-request from, still holds the
+//     right books.
 //   * With --session-schedule, each scheduled transition reaches the client as
 //     an 'H' Trading Action.
 //
@@ -145,6 +148,30 @@ TEST(OrderEngineItchFeed, LostDatagramsAreRecoveredFromTheRetransmissionService)
     EXPECT_GE(client.dropped(), 1u);   // the datagrams carrying those numbers
     EXPECT_GE(client.recoveredMessages(), 5u);
     EXPECT_EQ(client.error(), "");
+    EXPECT_TRUE(e.stop());
+}
+
+TEST(OrderEngineItchFeed, EitherLineCoversWhatTheOtherLoses) {
+    Files files("lines");
+    ItchFeedClient client(kSession);
+    client.loseAlternately();
+    ASSERT_TRUE(client.startLineB() && client.start());
+    Engine e;
+    boot(e, files, client, 25, {"--itch-dest-b", "127.0.0.1:" + std::to_string(client.portB())});
+    ASSERT_GT(e.pid, 0);
+
+    Trader t(e.ports.gateway);
+    ASSERT_TRUE(t.ok());
+    for (SymbolId s = 0; s < kSymbols; ++s) tradeEverything(t, s);
+
+    EXPECT_EQ(converge(client, e.ports.admin), "");
+    EXPECT_EQ(client.error(), "");
+    EXPECT_GE(client.dropped(), 4u) << "too little was lost to show anything";
+    EXPECT_EQ(client.recoveredMessages(), 0u);
+    const uint16_t admin = e.ports.admin;
+    EXPECT_GT(metric(admin, "itchDatagramsSentB"), 0);
+    EXPECT_EQ(metric(admin, "itchSendFailures"), 0);
+    EXPECT_EQ(metric(admin, "itchSendFailuresB"), 0);
     EXPECT_TRUE(e.stop());
 }
 

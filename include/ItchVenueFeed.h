@@ -105,6 +105,10 @@ struct ItchVenueFeedConfig {
     std::string destIp;                         // multicast group (or unicast)
     uint16_t    destPort = 0;
     uint8_t     ttl = 1;                        // multicast TTL
+    std::string interfaceIp;                    // multicast leaves by this address; empty = routed
+    std::string destIpB;                        // line B: a second copy of every datagram; empty = none
+    uint16_t    destPortB = 0;
+    std::string interfaceIpB;
     std::string seqFile;                        // sequence reservation; empty = none
     uint64_t    seqReserveBlock = 65536;        // numbers reserved per durable write, >= 1
     size_t      retransmitCapacity = 1 << 16;   // journal entries kept for re-requests
@@ -165,9 +169,17 @@ public:
             udp_.setNextSequence(next);
         }
         if (!cfg_.retransmitStoreFile.empty() && !openStore(error)) return false;
+        udp_.setInterface(cfg_.interfaceIp);
+        if (!cfg_.destIpB.empty()) udp_.setLineB(cfg_.destIpB, cfg_.destPortB, cfg_.interfaceIpB);
         if (!udp_.start(cfg_.destIp, cfg_.destPort, cfg_.ttl)) {
-            return abandonStart(error, "ITCH feed: cannot open UDP toward " + cfg_.destIp + ":" +
-                                           std::to_string(cfg_.destPort));
+            const auto line = [](const std::string& ip, uint16_t port, const std::string& from) {
+                return ip + ":" + std::to_string(port) + (from.empty() ? "" : " from " + from);
+            };
+            return abandonStart(error, "ITCH feed: cannot open UDP toward " +
+                                           line(cfg_.destIp, cfg_.destPort, cfg_.interfaceIp) +
+                                           (cfg_.destIpB.empty() ? "" : " and " +
+                                            line(cfg_.destIpB, cfg_.destPortB, cfg_.interfaceIpB)) +
+                                           ": " + std::strerror(errno));
         }
         if (cfg_.retransmit) {
             retransmit_ = std::make_unique<ItchRetransmissionService>(journal_, cfg_.session);
@@ -311,6 +323,10 @@ public:
     uint64_t messagesSent()  const { return messagesSent_.load(std::memory_order_relaxed); }
     // Every datagram, heartbeats and End of Session included.
     uint64_t datagramsSent() const { return udp_.datagramsSent(); }
+    // Datagrams the kernel refused, and the same two for line B.
+    uint64_t sendFailures() const { return udp_.sendFailures(); }
+    uint64_t datagramsSentB() const { return udp_.datagramsSentB(); }
+    uint64_t sendFailuresB() const { return udp_.sendFailuresB(); }
     uint64_t heartbeatsSent() const { return heartbeatsSent_.load(std::memory_order_relaxed); }
     uint64_t resyncs() const {
         uint64_t n = 0;

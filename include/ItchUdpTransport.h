@@ -60,24 +60,32 @@ public:
     ItchUdpPublisher(const ItchUdpPublisher&) = delete;
     ItchUdpPublisher& operator=(const ItchUdpPublisher&) = delete;
 
+    // Before start(): send every datagram a second time, to this address, right
+    // after the first (line B). A subscriber takes both and keeps whichever copy
+    // of a number arrives first, so a datagram lost on one line is covered by
+    // the other. `interfaceIp`, for a multicast line, is this host's address on
+    // the network it leaves by; "" lets the routing table pick.
+    void setLineB(const std::string& ip, uint16_t port, const std::string& interfaceIp = {}) {
+        b_.ip = ip;
+        b_.port = port;
+        b_.interfaceIp = interfaceIp;
+    }
+    // The same for the first line (A).
+    void setInterface(const std::string& interfaceIp) { a_.interfaceIp = interfaceIp; }
+
     // Configure the destination. For multicast set destIp to the
     // group address (e.g. "239.0.0.1"); IP_MULTICAST_TTL defaults
-    // to 1, override before start() if you need wider scope.
+    // to 1, override before start() if you need wider scope. False if either
+    // line cannot be opened.
     bool start(const std::string& destIp, uint16_t destPort,
                uint8_t multicastTtl = 1) {
         if (running_.load(std::memory_order_relaxed)) return false;
-        fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
-        if (fd_ < 0) return false;
-
-        // Set multicast TTL — harmless on unicast destinations.
-        ::setsockopt(fd_, IPPROTO_IP, IP_MULTICAST_TTL,
-                     &multicastTtl, sizeof(multicastTtl));
-
-        std::memset(&dest_, 0, sizeof(dest_));
-        dest_.sin_family = AF_INET;
-        dest_.sin_port   = htons(destPort);
-        if (::inet_pton(AF_INET, destIp.c_str(), &dest_.sin_addr) != 1) {
-            ::close(fd_); fd_ = -1; return false;
+        a_.ip = destIp;
+        a_.port = destPort;
+        if (!a_.open(multicastTtl) || (!b_.ip.empty() && !b_.open(multicastTtl))) {
+            a_.close();
+            b_.close();
+            return false;
         }
 
         // Create the MoldUDP64Publisher with a sink that does sendto().
@@ -88,11 +96,8 @@ public:
             session_,
             [this](std::string_view bytes) {
                 if (beforeSend_) beforeSend_();
-                const ssize_t n = ::sendto(fd_, bytes.data(), bytes.size(), 0,
-                                           reinterpret_cast<sockaddr*>(&dest_), sizeof(dest_));
-                auto& counter = (n == static_cast<ssize_t>(bytes.size())) ? datagramsSent_
-                                                                          : sendFailures_;
-                counter.fetch_add(1, std::memory_order_relaxed);
+                a_.send(bytes);
+                if (b_.fd >= 0) b_.send(bytes);
             },
             mtu_));
         // A restart continues the sequence under the same session. Starting
@@ -113,7 +118,8 @@ public:
             mold_->flush();          // don't lose buffered messages
             resumeSeq_ = mold_->nextSequence();
         }
-        if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
+        a_.close();
+        b_.close();
         mold_.reset();
     }
 
@@ -145,23 +151,64 @@ public:
     }
     // Messages in the open datagram: numbered from nextSequence(), not yet sent.
     size_t pendingCount() const { return mold_ ? mold_->pendingCount() : 0; }
-    uint64_t datagramsSent() const { return datagramsSent_.load(std::memory_order_relaxed); }
+    // On line A; line B's own are the two below.
+    uint64_t datagramsSent() const { return a_.sent.load(std::memory_order_relaxed); }
     // sendto() refusals (EMSGSIZE, ENOBUFS, unreachable...). The sequence the
     // datagram carried is still consumed, so subscribers see a gap and recover
     // it from the retransmission journal.
-    uint64_t sendFailures()  const { return sendFailures_.load(std::memory_order_relaxed); }
+    uint64_t sendFailures()  const { return a_.failed.load(std::memory_order_relaxed); }
+    uint64_t datagramsSentB() const { return b_.sent.load(std::memory_order_relaxed); }
+    uint64_t sendFailuresB()  const { return b_.failed.load(std::memory_order_relaxed); }
 
 private:
+    // One destination, with a socket of its own.
+    struct Line {
+        std::string ip;
+        uint16_t    port{0};
+        std::string interfaceIp;
+        int         fd{-1};
+        sockaddr_in dest{};
+        std::atomic<uint64_t> sent{0};
+        std::atomic<uint64_t> failed{0};
+
+        bool open(uint8_t ttl) {
+            dest = {};
+            dest.sin_family = AF_INET;
+            dest.sin_port = htons(port);
+            in_addr from{};
+            if (::inet_pton(AF_INET, ip.c_str(), &dest.sin_addr) != 1) return false;
+            if (!interfaceIp.empty() && ::inet_pton(AF_INET, interfaceIp.c_str(), &from) != 1) return false;
+            fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            if (fd < 0) return false;
+            // Harmless on unicast destinations.
+            ::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+            if (!interfaceIp.empty() &&
+                ::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &from, sizeof(from)) != 0) {
+                close();
+                return false;
+            }
+            return true;
+        }
+        void close() {
+            if (fd >= 0) ::close(fd);
+            fd = -1;
+        }
+        void send(std::string_view bytes) {
+            const ssize_t n = ::sendto(fd, bytes.data(), bytes.size(), 0,
+                                       reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
+            (n == static_cast<ssize_t>(bytes.size()) ? sent : failed)
+                .fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+
     std::string                              session_;
     size_t                                   mtu_;
-    int                                      fd_{-1};
-    sockaddr_in                              dest_{};
+    Line                                     a_;
+    Line                                     b_;   // unused while its ip is ""
     std::atomic<bool>                        running_{false};
     std::unique_ptr<MoldUDP64Publisher>      mold_;
     std::function<void()>                    beforeSend_;   // set before start()
     uint64_t                                 resumeSeq_{1};  // next seq after a restart
-    std::atomic<uint64_t>                    datagramsSent_{0};
-    std::atomic<uint64_t>                    sendFailures_{0};
 };
 
 // ─── Subscriber ─────────────────────────────────────────────────────────────

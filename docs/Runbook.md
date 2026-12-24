@@ -218,7 +218,7 @@ grep -F "Order Gateway listening on 127.0.0.1:9001" /var/lib/orderengine/engine.
 | `--journal-max-mb MB` | `OB_JOURNAL_MAX_SIZE_MB` | off | Checkpoint once the journal reaches MB megabytes |
 | `--journal-sync group\|immediate` | `OB_JOURNAL_SYNC` | group | `group`: a worker syncs at the end of a request, or of a run of requests queued behind one another, which share the sync. `immediate`: a sync inside every append. Either way the order port answers a request once its entry is synced (§8, "What it costs"). Also `journal_sync` |
 | `--replay-legacy-journal` | `OB_REPLAY_LEGACY_JOURNAL=1` | off | Replay an epoch-0 journal (§2) |
-| `--session-schedule PRE,OPEN,CLOSE_AUCTION,CLOSE` | `OB_SESSION_SCHEDULE` | off | Session timetable, HH:MM UTC |
+| `--session-schedule PRE,OPEN,CLOSE_AUCTION,CLOSE` | `OB_SESSION_SCHEDULE` | off | Session timetable, HH:MM UTC. Without it `MOC`, `LOC` and a `DAY` order with no expiry are refused |
 | `--itch-dest IPV4:PORT` | `OB_ITCH_DEST` | off | Publish ITCH over MoldUDP64 to this address (§8, "ITCH market-data feed"). Also `itch_dest` |
 | `--itch-session S` | `OB_ITCH_SESSION` | OBENGINE | MoldUDP64 session. Also `itch_session` |
 | `--itch-seq-file PATH` | `OB_ITCH_SEQ_FILE` | — | The feed's sequence, kept across restarts; required with a journal. Also `itch_seq_file` |

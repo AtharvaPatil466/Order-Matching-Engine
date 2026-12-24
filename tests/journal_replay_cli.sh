@@ -69,6 +69,7 @@ grep -E '^(sym=|Total)' "$TMP/dump.log" | diff "$TMP/want" - || fail "--dump-ord
 grep -q '^Symbol 1:' "$TMP/machine.log" || fail "TimeMachine lost symbol 1"
 
 "$CLI" --journal "$TMP/none.wal" --dump-orders > "$TMP/none.log" 2>&1 && fail "a missing journal is a success"
+"$MACHINE" --journal "$TMP/none.wal" >> "$TMP/none.log" 2>&1 && fail "TimeMachine: a missing journal is a success"
 [ ! -e "$TMP/none.wal" ] || fail "a missing journal was created"
 
 echo "PASS: the tools show every order, and say so when they cannot"

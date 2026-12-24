@@ -1165,7 +1165,10 @@ is auction-only and does not get to become a limit at the clearing price. Unfill
 orders are cancelled likewise (`cancelLocOrders()`).
 
 An `MOC` / `LOC` sent before the close waits in `onCloseOrders_` until the book enters
-`AuctionClose`. Any still waiting when the book enters `PostClose` — the close never ran: a
+`AuctionClose`. On an engine with no session end scheduled (`setSessionEndScheduled`, Rule 8.5:
+`OrderEngine` without `--session-schedule`) no close comes, so `submitOrder` refuses both with
+`OrderTypeNotAllowedInState`; they used to be acked and wait for good (pinned by
+`tests/AdmissionTifTest.cpp`). A standby or a restart replays the ones already in a journal. Any still waiting when the book enters `PostClose` — the close never ran: a
 halt over it, or a volatility auction run into it — is cancelled. It used to wait for the next
 day's close and execute there (roadmap 1.8-H3, AUCT-8 / OTM-9; pinned by
 `tests/OnCloseSessionEndTest.cpp`). A close reached through a halt (`AuctionClose` or

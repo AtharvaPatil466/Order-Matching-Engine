@@ -464,9 +464,8 @@ Each lane of this round chose a rule where the review did not settle one. They a
 Open on this commit.
 
 **Matching**
-- An order the uncross does not reach rests into Continuous with its minimum quantity unmet and can execute below it as a maker (MEDIUM). Nothing tests a parked minimum-quantity market order in the cross; that path is unexercised.
+- An order the uncross does not reach rests into Continuous with its minimum quantity unmet and can execute below it as a maker (MEDIUM).
 - The released-LOC list still swap-removes (LOW). The list only decides the order in which released LOC orders are cancelled at the close; their priority comes from the book's level queues, so matching is unaffected, but after a removal those cancel events are not in arrival order.
-- MOC/LOC are accepted with no session schedule and can never execute (MEDIUM).
 - A market order's notional with the collar off is valued at the reference price, an underestimate for a buy that walks the book.
 - Pro-rata and market-maker roles cannot be enabled in the binary.
 

@@ -2336,6 +2336,12 @@ SubmitResult MatchingEngine::submitOrder(SymbolId symbolId, OrderId orderId,
           !sessionEndScheduled_.load(std::memory_order_acquire)))) [[unlikely]] {
         return rejectedAsync(RejectReason::MissingRequiredField);
     }
+    // The same for an order that executes only at the close: with no close to
+    // come it was acked, and waited for good.
+    if ((type == OrderType::MOC || type == OrderType::LOC) &&
+        !sessionEndScheduled_.load(std::memory_order_acquire)) [[unlikely]] {
+        return rejectedAsync(RejectReason::OrderTypeNotAllowedInState);
+    }
     // MR-6: an order already past its expiry is refused, not acked and left
     // to the next sweep. Read only when an expiry is set (GTD, or DAY with
     // one), so a plain order costs no clock read.

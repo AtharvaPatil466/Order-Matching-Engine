@@ -382,7 +382,8 @@ public:
 
     // A DAY order with no expiryTime ends with the session, here. With no
     // session end scheduled nothing would end it — it rested as GTC — so
-    // while this is false submitOrder refuses one (PRIOR-7). True by default,
+    // while this is false submitOrder refuses one (PRIOR-7), and any MOC or
+    // LOC, which executes only at the close. True by default,
     // for an in-process owner that ends sessions itself; OrderEngine sets it
     // false, and a SessionScheduler sets it true.
     void setSessionEndScheduled(bool scheduled) {

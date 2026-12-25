@@ -147,8 +147,13 @@ void everyWorkersStepIsDurable(const std::string& path) {
 
 int main() {
     const std::string path = uniqueTempPath("sync_outside_lock.wal");
+    std::filesystem::remove(path);
+    // io_uring syncs by itself and refuses beginSync(); the engine's half holds there too.
+    const bool ring = Journal(path, Journal::SyncPolicy::GroupCommit, 2).usesRing();
+    if (ring) std::puts("io_uring: the split commit is not used, its two cases skipped");
     for (void (*test)(const std::string&) :
          {appendsJoinTheNextSync, aFailedSyncCutsOnlyItsOwn, everyWorkersStepIsDurable}) {
+        if (ring && test != everyWorkersStepIsDurable) continue;
         std::filesystem::remove(path);
         test(path);
     }

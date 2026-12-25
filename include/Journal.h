@@ -1221,6 +1221,15 @@ public:
         }
     }
 
+    // Whether commits go through io_uring: built with it, and the kernel allows it.
+    bool usesRing() const {
+#if defined(__linux__) && defined(OB_HAVE_LIBURING)
+        return useIoUring_;
+#else
+        return false;
+#endif
+    }
+
     // ── A commit whose sync runs outside the append lock ──
     //
     // commitPending() holds the caller's append lock across the disk sync, so
@@ -2339,14 +2348,6 @@ private:
             "journal_write_failures_total",
             "Journal writes or syncs the disk refused; each one halts that journal");
         kWriteFailures.increment();
-    }
-
-    bool usesRing() const {
-#if defined(__linux__) && defined(OB_HAVE_LIBURING)
-        return useIoUring_;
-#else
-        return false;
-#endif
     }
 
     // Returns true iff the durable barrier actually made the bytes durable.

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cerrno>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 #include <unistd.h>
 #include <fcntl.h>
@@ -864,6 +866,7 @@ public:
             return;
         }
 
+        settleSync();
         if (!batch_.empty()) {
             // Drain, do not commit once. commitBatch() writes a PREFIX and
             // deliberately keeps an unwritten suffix in batch_ for the next
@@ -1139,7 +1142,10 @@ public:
     // One counter serves both numbers: the index is the position plus an offset
     // fixed when the file was opened, so whatever rewinds the one rewinds the
     // other.
-    uint64_t lastIndex() const { return sequence_ + batch_.size() + indexOffset_; }
+    uint64_t lastIndex() const {
+        // A batch being synced is numbered and still held in batch_.
+        return sequence_ + batch_.size() - syncingEntries_ + indexOffset_;
+    }
 
     // Every record up to this index is on stable storage. Any thread, no lock.
     // A record is in the file before it is durable, and a failed sync cuts it
@@ -1207,6 +1213,7 @@ public:
     // Unlike flush() it does not wait for an io_uring chain to become durable.
     // Stops on no progress (see flush()); a no-op when halted.
     void commitPending() {
+        settleSync();
         while (!batch_.empty()) {
             const size_t before = batch_.size();
             commitBatch();
@@ -1214,13 +1221,87 @@ public:
         }
     }
 
-    // The append rule (commit once the oldest entry has waited the commit
-    // delay) for a writer that is idling and so has no append to apply it.
-    // True if it did.
-    bool commitIfDue() {
-        if (batch_.empty() || now() - batch_.front().timestamp < maxCommitDelay_) return false;
-        commitPending();
-        return true;
+    // ── A commit whose sync runs outside the append lock ──
+    //
+    // commitPending() holds the caller's append lock across the disk sync, so
+    // every other writer waits it out, then syncs for itself. These three are
+    // the same commit in parts, so that writers append meanwhile and the next
+    // sync covers them all:
+    //
+    //     under the lock:   beginSync()    number, seal and write the batch
+    //     without it:       runSync()      the disk sync
+    //     under the lock:   settleSync()   report it durable, or halt
+    //
+    // One sync at a time, and nothing is written to the file during it: what is
+    // appended waits in memory, so a sync that fails cuts back exactly its own
+    // records. Whoever holds the lock and must write or close the file settles
+    // the sync first (commitBatch and flush do), waiting for runSync(), which
+    // takes no lock but syncMu_ and so always ends.
+    //
+    // beginSync() is false when there is nothing to sync, when one is running,
+    // when the journal has halted, and on io_uring, whose chain syncs by itself.
+    bool beginSync() {
+        if (usesRing() || syncRunning()) return false;
+        settleSync();
+        return beginCommitSync();
+    }
+
+    // After a beginSync() that said true, on that thread, without the lock.
+    void runSync() {
+        int err = 0;
+        const bool ok = !syncWanted_ || syncFd(syncingFd_) || (err = errno, false);
+        {
+            std::lock_guard<std::mutex> lk(syncMu_);
+            syncOk_ = ok;
+            syncErr_ = err;
+            syncRunning_ = false;
+            ++syncsRun_;
+        }
+        syncDone_.notify_all();
+    }
+
+    bool syncRunning() const {
+        std::lock_guard<std::mutex> lk(syncMu_);
+        return syncRunning_;
+    }
+
+    // Which sync is running, read under the lock; then, without it, wait for
+    // that one to end. Its caller settles it.
+    uint64_t runningSync() const {
+        std::lock_guard<std::mutex> lk(syncMu_);
+        return syncsRun_;
+    }
+    void awaitSync(uint64_t running) const {
+        std::unique_lock<std::mutex> lk(syncMu_);
+        syncDone_.wait(lk, [&] { return syncsRun_ != running; });
+    }
+
+    // Take in the sync begun last, waiting for it if it still runs. A no-op
+    // when it has been, or there was none.
+    void settleSync() {
+        if (syncingEntries_ == 0) return;
+        bool ok = false;
+        int err = 0;
+        {
+            std::unique_lock<std::mutex> lk(syncMu_);
+            syncDone_.wait(lk, [this] { return !syncRunning_; });
+            ok = syncOk_;
+            err = syncErr_;
+        }
+        endCommitSync(ok, err);
+    }
+
+    // Appends stop committing by count and age: the owner syncs at the end of
+    // each of its steps and before it idles, and an append that commits holds
+    // the lock across a sync. For MatchingEngine, with a step-end hook.
+    // io_uring's commits do not wait for the disk, and stay as they are.
+    void commitOnlyWhenAsked(bool on) { commitOnlyWhenAsked_ = on; }
+
+    // The append rule (the oldest entry has waited the commit delay) for a
+    // writer that is idling and so has no append to apply it. True: sync now.
+    bool commitDue() const {
+        return !batch_.empty() && !syncRunning() &&
+               now() - batch_.front().timestamp >= maxCommitDelay_;
     }
 
     // Cut a torn final write found at open (JRN-2, roadmap D2): fewer bytes
@@ -1397,8 +1478,16 @@ protected:
         // exactly which appends are now durable. See DurabilityGate.
         ++entriesAppended_;
 
-        if (syncPolicy_ == SyncPolicy::Immediate || batch_.size() >= batchSize_ ||
-            now() - batch_.front().timestamp >= maxCommitDelay_) {   // D3
+        if (syncPolicy_ == SyncPolicy::Immediate) {
+            commitBatch();
+            return;
+        }
+        if (commitOnlyWhenAsked_ && !usesRing()) return;
+        // A sync running outside the lock is not waited for here: the entry
+        // joins the batch after it.
+        if ((batch_.size() >= batchSize_ ||
+             now() - batch_.front().timestamp >= maxCommitDelay_) &&   // D3
+            !syncRunning()) {
             commitBatch();
         }
     }
@@ -1466,8 +1555,16 @@ protected:
     // when the ring failed to init), and as the io_uring SQE-exhaustion
     // fallback. A real error at either step halts the journal (see halt()).
     void commitBatchSync() {
-        if (!file_ || batch_.empty()) {
-            return;
+        settleSync();
+        if (!beginCommitSync()) return;
+        runSync();
+        settleSync();
+    }
+
+    // Up to the sync: true when runSync() is to follow. No sync is unsettled.
+    bool beginCommitSync() {
+        if (!file_ || halted() || batch_.empty()) {
+            return false;
         }
 
         auto& fi = FaultInjector::instance();
@@ -1482,7 +1579,7 @@ protected:
         }
 
         if (toWrite == 0) {
-            return;  // nothing to do this round
+            return false;  // nothing to do this round
         }
 
         // Assign sequence numbers + CRCs to the prefix we're about to write.
@@ -1511,14 +1608,14 @@ protected:
         writePendingHeader();
         if (halted()) {
             keepUnwritten(toWrite);
-            return;
+            return false;
         }
         // Where this commit starts: the size a failure cuts the file back to.
         const size_t before = bytesOnDisk_.load(std::memory_order_relaxed);
         if (!writeBatch(toWrite)) {
             halt("writing journal records", errno, before);
             keepUnwritten(toWrite);
-            return;
+            return false;
         }
 
         // Durability barrier. The ack (onDurable_, fired below) must happen
@@ -1531,18 +1628,28 @@ protected:
         // that did not make the data durable. (Data still sits in the buffer
         // cache; on a clean exit it is readable, but it is NOT durable, so we
         // must withhold the ack.)
-        bool durable = false;
-        if (!fi.shouldFail("journal.commit.fsync_fail")) {
-            durable = syncFile();
-            // A REAL sync failure halts the journal — see halt(). The fault
-            // point above is a different thing: an fsync that has not happened
-            // YET, whose ack is withheld and retried by design.
-            if (!durable) {
-                halt("fdatasync", errno, before);
-                keepUnwritten(toWrite);
-                return;
-            }
+        syncWanted_ = !fi.shouldFail("journal.commit.fsync_fail");
+        syncingFd_ = fileno(file_);
+        syncingFrom_ = before;
+        syncingEntries_ = toWrite;
+        std::lock_guard<std::mutex> lk(syncMu_);
+        syncRunning_ = true;
+        return true;
+    }
+
+    // The sync of the batch's first syncingEntries_ has ended.
+    void endCommitSync(bool synced, int err) {
+        const size_t toWrite = std::exchange(syncingEntries_, 0);
+        // A REAL sync failure halts the journal — see halt(). The fault point
+        // is a different thing: an fsync that has not happened YET, whose ack
+        // is withheld and retried by design. Nothing was written behind these
+        // records, so cutting back to where they start cuts only them.
+        if (!synced) {
+            halt("fdatasync", err, syncingFrom_);
+            keepUnwritten(toWrite);
+            return;
         }
+        const bool durable = syncWanted_;
 
         if (durable) nowDurable(sequence_ + indexOffset_);
 
@@ -2234,6 +2341,14 @@ private:
         kWriteFailures.increment();
     }
 
+    bool usesRing() const {
+#if defined(__linux__) && defined(OB_HAVE_LIBURING)
+        return useIoUring_;
+#else
+        return false;
+#endif
+    }
+
     // Returns true iff the durable barrier actually made the bytes durable.
     // Callers gate the ack (onDurable_) on this: an ack may only be sent once
     // the data is provably on stable storage.
@@ -2281,6 +2396,7 @@ public:
 private:
     // ── Drain barrier (all platforms; body only on the async path) ──
     void drainCompletions() {
+        settleSync();
 #if defined(__linux__) && defined(OB_HAVE_LIBURING)
         if (useIoUring_) {
             std::unique_lock<std::mutex> lk(ringMu_);
@@ -2663,6 +2779,19 @@ private:
     uint64_t            lastTimestamp_{0};   // see lastTimestamp()
     uint64_t            entriesAppended_{0};
     std::vector<JournalEntry> batch_;
+    bool commitOnlyWhenAsked_{false};
+    // The sync begun and not yet settled (beginSync). Under the append lock;
+    // runSync() reads the first two, which no one changes until it has ended.
+    int    syncingFd_{-1};
+    bool   syncWanted_{true};        // false: the fsync_fail fault skips it
+    size_t syncingEntries_{0};       // the front of batch_ it covers; 0: none
+    size_t syncingFrom_{0};          // the file's size before them
+    mutable std::mutex syncMu_;      // the four below; never held over I/O
+    mutable std::condition_variable syncDone_;
+    bool     syncRunning_{false};
+    bool     syncOk_{false};
+    int      syncErr_{0};
+    uint64_t syncsRun_{0};
     // CONTRACT: onDurable_ fires on the reaper thread — must be lock-free and
     // must not touch OrderBook state.
     //

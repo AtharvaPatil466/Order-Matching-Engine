@@ -210,13 +210,18 @@ void reapedSessionCatchesUp() {
                   "send IOC");
         for (int i = 0; i < kBurst; ++i) CHECK(taker.answer().r.type == kAck, "IOC");
         fills += kBurst;
+        // Answers do not wait for the store's sync, reports do. Without this wait a
+        // slow disk lets the taker run thousands of fills ahead, and their reports,
+        // released at once, get it reaped too.
+        CHECK(taker.await([&](const Frame& f) { return f.r.orderId == static_cast<OrderId>(fills); }),
+              "the burst's last fill");
         takerReports += taker.reports.size();
         taker.reports.clear();
     };
     // A Linux kernel can buffer tens of MB for a socket that is not read
     // (48,600 fills' worth in one ASan run), so the wait is capped: past it
     // the session leaves on its own, and the resume below is the same.
-    constexpr int kMaxFills = 8000;
+    constexpr int kMaxFills = 16000;
     while (v.gateway.clientCount() == 2 && fills < kMaxFills / 2) burst();
     const bool reaped = v.gateway.clientCount() == 1;
     const int beforeReap = fills;
@@ -236,8 +241,6 @@ void reapedSessionCatchesUp() {
     // Every fill is stored once the taker hears of a report released after
     // its last one: the store syncs in release order, one batch at a time, off
     // the event thread, and a batch can end inside one request's reports.
-    CHECK(taker.await([&](const Frame& f) { return f.r.orderId == static_cast<OrderId>(fills); }),
-          "the last fill");
     constexpr OrderId kMarker = 900'000;   // rests below the maker's sell
     CHECK(taker.request(limit(kTaker, kMarker, Side::Buy, 99, 1)).r.type == kAck, "marker");
     CHECK(taker.await([&](const Frame& f) { return f.r.orderId == kMarker; }), "marker's report");

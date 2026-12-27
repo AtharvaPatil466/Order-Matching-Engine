@@ -1369,6 +1369,12 @@ answers waiting is not read until half have gone out. If its connection is reset
 meanwhile it is dropped at once; a client that only ended its sending side keeps
 its session, and its answers, until it is read again.
 
+Answers do not wait for the report store, reports do. A client that sends
+thousands of orders without waiting for their reports can, when the store's disk
+is slow, be owed more than 1 MiB of them at once, and is then disconnected
+although it was reading. Nothing is lost: it logs in again and resumes. Wait for
+reports now and then, or resume on every disconnect.
+
 `benchmarks/ReportStoreBenchmark DIR OrderEngine [-- extra flags]` measures it
 on your disk. What it printed on two (2026-12-22; IOCs against a resting sell,
 `--symbols 4 --threads 4`, loopback; microseconds per IOC, means; before is

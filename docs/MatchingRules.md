@@ -62,12 +62,20 @@ cap rather than failing it.
 
 An order with no limit is valued at the highest price it can trade at (STP-12): a `Market` or
 `MOC` buy at the collar (Rule 9.5), a sell at the opposite touch; a `Stop` or `MIT` from its
-trigger the same way; a `StopLimit` at its limit; a `TrailingStop` at its trigger as parked. With
-the collar off, or nothing on the opposite side, a market order is valued at the reference price,
-and the engine's fat-finger cap falls back to its own reference (`setReferencePrice` or the last
-trade). An order with no price at all is refused by a notional cap rather than valued at 0, which
-is what every cap used to read for it. The engine's fat-finger cap for these orders runs on the
-book's thread, so on the async path the order is acknowledged and then rejected by the worker.
+trigger the same way; a `StopLimit` at its limit; a `TrailingStop` at its trigger as parked.
+With the collar off, or nothing on the opposite side, a market order is valued at the reference
+price (the nearest quote before the first print), except that a buy with the collar off is
+valued at what the resting asks charge for its quantity when that is more: each level it reaches
+at its own price, hidden size and iceberg reserve included, its own and expired asks left out,
+rounded up per unit; in a call period, and for an `MOC`, all of it at the deepest price it
+needs, since a cross prints at one price. A `Stop` or `MIT` is still valued from its trigger,
+not from the asks it will meet. Replay runs a participant's cap on journaled orders again, and
+there keeps the reference price, so a journal written before the asks were counted replays as it
+did. The engine's fat-finger cap falls back to its own reference (`setReferencePrice` or the
+last trade). An order with no price at all is refused by a notional cap rather than valued at 0,
+which is what every cap used to read for it. The engine's fat-finger cap for these orders runs
+on the book's thread, so on the async path the order is acknowledged and then rejected by the
+worker.
 
 > `OrderBook::notionalPrice`, `MatchingEngine::checkBookValuedNotional`; pinned by
 > `tests/MarketNotionalTest.cpp`

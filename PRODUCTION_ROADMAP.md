@@ -1,8 +1,8 @@
 # Order Matching Engine: Tier-1 Production Roadmap
 
-This document outlines the architectural, operational, and regulatory delta between the current hyper-optimized C++ matching engine prototype and a **Tier-1 Institutional Production Exchange** (e.g., NASDAQ, CME, or a top-tier Alternative Trading System).
+This document outlines the architectural, operational, and regulatory delta between the current C++ matching engine prototype and a **Tier-1 Institutional Production Exchange** (e.g., NASDAQ, CME, or a top-tier Alternative Trading System).
 
-While the core algorithmic latency (~40ns adds, ~70ns matches) is state-of-the-art for user-space, deploying a real financial venue requires solving hardware networking, distributed consensus, and rigorous mathematical verification.
+What is known about its speed, one run on a shared x86 VM, is in `BENCHMARKS.md`. Deploying a real financial venue requires solving hardware networking, distributed consensus, and rigorous mathematical verification.
 
 ---
 

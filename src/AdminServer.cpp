@@ -499,6 +499,9 @@ std::string AdminServer::generateReadyzResponse() const {
         if (s.journalOnly) return serviceUnavailable("{\"status\":\"witness_leads_nobody_trades\"}");
     }
     if (ready_.load(std::memory_order_acquire)) {
+        // Every request is refused until a restart (Rule 2.7).
+        if (engine_.getJournal() && engine_.getJournal()->halted())
+            return serviceUnavailable("{\"status\":\"journal_halted\"}");
         if (const char* status = readyCheck_ ? readyCheck_() : nullptr)
             return serviceUnavailable(std::string("{\"status\":\"") + status + "\"}");
         return buildHttpResponse("{\"status\":\"ready\"}");

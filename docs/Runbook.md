@@ -320,7 +320,7 @@ for your replay time.
 | Endpoint | Auth | Returns |
 |---|---|---|
 | `GET /health` | none | `{"status":"ok"}` |
-| `GET /readyz` | none | 200 `{"status":"ready"}`, or 503 before the engine is ready, on a standby or replica (`{"status":"standby"}`), and in a quorum on a primary that has none (`no_quorum`) or was replaced (`deposed`) and on a witness that leads (`witness_leads_nobody_trades`) (§10) |
+| `GET /readyz` | none | 200 `{"status":"ready"}`, or 503 before the engine is ready, once its journal has halted (`journal_halted`, §7), on a standby or replica (`{"status":"standby"}`), and in a quorum on a primary that has none (`no_quorum`) or was replaced (`deposed`) and on a witness that leads (`witness_leads_nobody_trades`) (§10) |
 | `GET /metrics` | token | JSON: `submitted`, `processed`, `rateLimited`, `backpressureRejected`, `queueDropped`, `pendingOrders`, the order port's `gatewayReportsDropped`, `gatewayReportsWithheld`, `gatewayReportsUndelivered`, `gatewaySnapshotsQueued`, `gatewayBooksAwaitingResync`, the report streams' counters (§8, "Report streams"), with `--itch-dest` the ITCH feed's counters (§8), and `e2eLatency` percentiles in ns |
 | `GET /prometheus` | token | Text exposition of the metrics registry, then every counter `/metrics` lists by name (the order port's and the ITCH feed's), untyped, under the same name |
 | `GET /book?symbolId=N` | token | 10 levels per side and the last trade; 503 `journal_halted` while the journal is halted (§7) |
@@ -706,7 +706,7 @@ If a write, flush or sync of the journal fails (a full disk, for one), the
 journal halts: the process prints `[Journal] HALTED: <what> failed for <path>`,
 logs `journal.halted`, and **keeps running with every book frozen**. Every
 request is answered `JournalHalted`, expiry and session transitions stop, and
-`/book`, `/auction` and `/audit` answer 503 (§4). Nothing clears a halt but a
+`/readyz`, `/book`, `/auction` and `/audit` answer 503 (§4). Nothing clears a halt but a
 restart. Free space, then restart: replay restores everything that was
 acknowledged. A cancel, modify or replace whose own record failed changed
 nothing: it is recorded before it is applied. A new order, a session transition
@@ -716,6 +716,22 @@ halt; it was never acknowledged, and the restart drops it (MatchingRules Rule 2.
 A journal the process may not write at all (another user's file) stops the
 engine from starting: `opening it for writing failed`. Give it the file (§11,
 "The engine's user").
+
+A journal whose file is **removed or replaced while the engine runs** halts at
+the next request, which is refused: `finding its file under its name ... failed`.
+Do not stop the engine yet. A restart would not find what it acknowledged, but
+the open file still holds it: on Linux copy `/proc/PID/fd/N` (the message names
+both) to the journal's path, then restart. On macOS there is no such path, so
+look for where the file was moved to. Never rotate or clean up the journal by
+hand; checkpoints keep it small.
+
+**If you ran an earlier build:** before `851a1ae` (2026-12-24) an engine whose
+journal file existed but could not be opened for writing started, reported ready
+and acknowledged every order without saving any. Until the check above
+(2026-12-28), one whose file was removed or replaced while it ran did the same
+from that moment on. Orders acknowledged in either state were lost at the next
+stop, and nothing can bring them back. The sign of the first is a journal that
+did not grow while orders were taken.
 
 Stop the engine before the next section:
 

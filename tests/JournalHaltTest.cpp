@@ -383,6 +383,41 @@ void testUnwritableJournalHalts() {
     assert(readable > 0 && !readerHalted);
 }
 
+// The journal's file is removed, or another put in its place, while the engine
+// runs: writes and syncs go on succeeding on the open file, which the next start
+// does not find. The next order must be refused, not acknowledged, and what was
+// acknowledged must still be readable through the open file.
+void testFileGoneHalts() {
+    for (const auto policy : {Journal::SyncPolicy::Immediate, Journal::SyncPolicy::GroupCommit}) {
+        for (const bool replaced : {false, true}) {
+            const std::string path = uniqueTempPath("journal_halt_gone.wal");
+            const std::string aside = path + ".aside";
+            std::remove(path.c_str());
+            MatchingEngine engine;
+            engine.addSymbol(kSym);
+            engine.enableJournal(path, policy);
+            engine.start();
+            assert(restingBuy(engine, 1).rejectReason == RejectReason::None);
+            assert(engine.syncJournalForReports());
+            assert(std::rename(path.c_str(), aside.c_str()) == 0);
+            if (replaced) std::fclose(std::fopen(path.c_str(), "w"));
+            const bool taken = restingBuy(engine, 2).rejectReason == RejectReason::None;
+            const bool durable = engine.syncJournalForReports();
+            const RejectReason after = restingBuy(engine, 3).rejectReason;
+            engine.stop();
+            const size_t kept = Journal(aside).readAll().size();
+            std::remove(path.c_str());
+            std::remove(aside.c_str());
+            std::printf("  journal file %s: order %s, then %s; %zu record(s) in the open file\n",
+                        replaced ? "replaced" : "removed", taken && durable ? "acknowledged" : "not acknowledged",
+                        after == RejectReason::JournalHalted ? "JournalHalted" : "taken", kept);
+            assert(!(taken && durable) && "an order was acked into a file a restart does not find");
+            assert(after == RejectReason::JournalHalted);
+            assert(kept > 0);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -393,6 +428,7 @@ int main() {
     testCheckpointDirectorySyncFailureHalts();
     testNewJournalDirectorySyncFailureHalts();
     testUnwritableJournalHalts();
+    testFileGoneHalts();
     std::puts("JournalHaltTest passed");
     return 0;
 }

@@ -222,6 +222,8 @@ void TcpGateway::stop() {
             close(fd);
         }
         clients_.clear();
+        sessionsOf_.clear();
+        hearsAll_.clear();
     }
 
     if (listenFd_ >= 0) {
@@ -803,7 +805,9 @@ bool TcpGateway::handleLogin(int fd, ClientState& state,
 
     if (state.identity.valid() && state.identity.dropCopy())
         dropCopySessions_.fetch_sub(1, std::memory_order_relaxed);
+    unindex(fd, state);   // a second login replaces the first
     state.identity = std::move(id);
+    indexIdentity(fd, state);
     state.lastActivity = std::chrono::steady_clock::now();   // its idle clock starts here
     // A drop copy always gets its reports tagged: they are many participants'.
     state.tagged = state.identity.dropCopy();
@@ -975,6 +979,7 @@ void TcpGateway::processMessage(int fd, ClientState& state, const OrderRequest& 
         std::find(state.claimed.begin(), state.claimed.end(), participant) ==
             state.claimed.end()) {
         state.claimed.push_back(participant);
+        indexParticipant(fd, participant);
     }
 
     // A store that failed withholds every report from then on, so nothing new
@@ -1815,22 +1820,49 @@ void TcpGateway::drainReportStore() {
     releaseReports();
 }
 
-// ponytail: a scan of every session per report; index sessions by
-// participant if a deployment runs enough sessions for it to show.
+void TcpGateway::indexParticipant(int fd, ParticipantId p) {
+    std::vector<int>& fds = sessionsOf_[p];
+    if (std::find(fds.begin(), fds.end(), fd) == fds.end()) fds.push_back(fd);
+}
+
+void TcpGateway::indexIdentity(int fd, const ClientState& state) {
+    // A drop copy that lists no participant hears every one.
+    if (state.identity.dropCopy() && state.identity.allowed().empty()) hearsAll_.push_back(fd);
+    for (const ParticipantId p : state.identity.allowed()) indexParticipant(fd, p);
+}
+
+void TcpGateway::unindex(int fd, const ClientState& state) {
+    std::erase(hearsAll_, fd);
+    for (const auto* participants : {&state.identity.allowed(), &state.claimed}) {
+        for (const ParticipantId p : *participants) {
+            auto it = sessionsOf_.find(p);
+            if (it == sessionsOf_.end()) continue;
+            std::erase(it->second, fd);
+            if (it->second.empty()) sessionsOf_.erase(it);
+        }
+    }
+}
+
 void TcpGateway::sendReport(ParticipantId p, const GatewayResponse& resp, uint64_t streamSeq) {
     if (deposed()) return;   // stored, and the new primary has it too
     const GatewayReportStream stream{p, streamSeq};
     bool sent = false;
-    for (auto& [fd, state] : clients_) {
-        if (state.writeBufOverflowed || !serves(state, p)) continue;
+    const auto sendTo = [&](int fd) {
+        auto it = clients_.find(fd);
+        if (it == clients_.end()) return;
+        const ClientState& state = it->second;
+        if (state.writeBufOverflowed || !serves(state, p)) return;
         sent = true;
         // Catching up on this participant: it reads this one from the store,
         // after the ones before it.
         if (std::any_of(state.replays.begin(), state.replays.end(),
                         [p](const ClientState::Replay& r) { return r.participant == p; }))
-            continue;
+            return;
         sendResponse(fd, resp, /*unsolicited=*/true, state.tagged ? &stream : nullptr);
-    }
+    };
+    if (const auto its = sessionsOf_.find(p); its != sessionsOf_.end())
+        for (const int fd : its->second) sendTo(fd);
+    for (const int fd : hearsAll_) sendTo(fd);
     if (!sent) {
         // No live session. With a store the report waits there for a resume;
         // without one it is gone.
@@ -1890,10 +1922,12 @@ void TcpGateway::removeClient(int fd) {
     removeFromEventLoop(fd);
     {
         std::lock_guard<std::mutex> lock(clientsMutex_);
-        if (auto it = clients_.find(fd);
-            it != clients_.end() && it->second.identity.valid() && it->second.identity.dropCopy())
-            dropCopySessions_.fetch_sub(1, std::memory_order_relaxed);
-        clients_.erase(fd);
+        if (auto it = clients_.find(fd); it != clients_.end()) {
+            if (it->second.identity.valid() && it->second.identity.dropCopy())
+                dropCopySessions_.fetch_sub(1, std::memory_order_relaxed);
+            unindex(fd, it->second);
+            clients_.erase(it);
+        }
     }
     close(fd);
     obSink().log(obEvent("gateway_disconnect").kv("fd", (long long)fd));

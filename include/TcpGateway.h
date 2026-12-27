@@ -660,6 +660,11 @@ private:
     // Event thread, each pass: feed catching-up sessions from the store.
     void pumpReplays();
     bool serves(const ClientState& state, ParticipantId p) const;
+    // Every place a session gains or loses participants keeps sessionsOf_ and
+    // hearsAll_ to it: a login, a first claim, removeClient.
+    void indexIdentity(int fd, const ClientState& state);
+    void indexParticipant(int fd, ParticipantId p);
+    void unindex(int fd, const ClientState& state);
     void reapOverflowed();
 
     // What one framed request turned out to be. The two payloads are small and
@@ -731,6 +736,11 @@ private:
 
     std::unordered_map<int, ClientState> clients_;
     mutable std::mutex clientsMutex_;
+    // Event thread: the sessions a participant's reports may go to, so a report
+    // does not look at every session, and the drop copies of every participant.
+    // serves() still decides.
+    std::unordered_map<ParticipantId, std::vector<int>> sessionsOf_;
+    std::vector<int> hearsAll_;
     std::unordered_set<uint32_t> allowedIPs_;  // IPv4 addresses in network byte order
 
     // Graceful shutdown: self-pipe to wake event loop

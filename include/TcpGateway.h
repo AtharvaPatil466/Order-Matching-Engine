@@ -363,7 +363,15 @@ public:
     void setBindAddress(const std::string& address) { bindAddress_ = address; }
 
     bool start(uint16_t port, int backlog = 128);
-    void stop();
+    // Answers what was read, closes every session and returns true. False when a
+    // worker finished none of the requests it was given for kStopWait: it is
+    // wedged, or its disk is. Requests it has not finished are then not
+    // answered, sessions are left open, and the process should end at once
+    // without a final checkpoint (std::_Exit; as after a kill -9, the journal has
+    // every acknowledged order). MatchingEngine::stopAsync() waits for that
+    // worker without a bound. A later stop() tries again; the destructor does so
+    // until it succeeds, since the workers and the event thread use this object.
+    bool stop();
     bool isRunning() const { return running_; }
     uint16_t port() const { return port_; }
     size_t clientCount() const {
@@ -639,8 +647,11 @@ private:
         return commit_ ? std::min(durable, commit_->committed()) : durable;
     }
     void noteCommitState(uint64_t durable, uint64_t point);
+    // stop(): wait for the event loop to end (`loop`), or else for the workers to
+    // finish what is queued now. False: kStopWait went by with none of it done.
+    bool awaitStop(bool loop);
+    bool answerWhatWasRead();
     // Synced step ends a full queue dropped, released as if they had arrived.
-    void answerWhatWasRead();
     void releaseLostStepEnds();
     // Write what `state` is owed up to its first answer still waiting.
     void flushOwed(int fd, ClientState& state);
@@ -745,6 +756,15 @@ private:
 
     // Graceful shutdown: self-pipe to wake event loop
     int shutdownPipe_[2] = {-1, -1};
+    // How long stop() lets the workers go without finishing a request. Only a disk
+    // sync can hold a sound worker for long: Linux gives one disk command 30 s
+    // before it resets the device and tries again, so a sync that ends well can
+    // take longer than that. Twice it, and under the 90 s systemd waits before it
+    // kills. Each request finished starts it again: a long queue is not a wedge.
+    static constexpr std::chrono::seconds kStopWait{60};
+    std::chrono::milliseconds stopWait_{kStopWait};   // less only in a test
+    std::atomic<bool> loopEnded_{false};
+    bool stopCutShort_{false};          // the last stop() returned false
     // Work for the event thread (wakeForWork): a byte here runs a pass.
     int wakePipe_[2] = {-1, -1};
     std::atomic<bool> wakePending_{false};

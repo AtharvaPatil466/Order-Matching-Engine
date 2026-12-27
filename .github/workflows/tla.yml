@@ -42,6 +42,9 @@ name: TLA+ Model Checking
 # AuctionBrokenHalt.cfg (a halt that resumes to Continuous from a closing
 # auction) must fail the same way.
 #
+# MpscQueueBroken.cfg (a producer publishes its slot before writing it) must
+# fail on NoSpuriousItems.
+#
 # EngineConsumerBroken.cfg (the worker samples its wake counter after the
 # empty check) must stop with "Deadlock reached": TLC's deadlock check is on
 # for every spec (spec/check.sh), and each spec that legitimately ends says
@@ -212,6 +215,7 @@ jobs:
           Auction AuctionBrokenEdge.cfg Action property ValidTransitions is violated
           Auction AuctionBrokenDate.cfg Action property ValidTransitions is violated
           Auction AuctionBrokenHalt.cfg Invariant NoReopenAfterClose is violated
+          MpscQueue MpscQueueBroken.cfg Invariant NoSpuriousItems is violated
           EngineConsumer EngineConsumerBroken.cfg Error: Deadlock reached.
           SnapshotLocked SnapshotLockedBroken.cfg Invariant SnapshotIsPointInTime is violated
           EOF

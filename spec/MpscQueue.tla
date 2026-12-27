@@ -25,8 +25,18 @@
 \* here (TSan and the stress tests are the evidence for that). Not
 \* modelled either: FaultInjector's spurious-empty pop, and RingBuffer.h.
 \* Bound: 2 producers x 2 items, 2 slots.
+\*
+\* Non-vacuity: CONSTANT BUG
+\*   "publish_before_write"  a producer stores the slot's sequence before its
+\*                           data, so the consumer can read a slot nobody has
+\*                           written yet -> NoSpuriousItems
+\*                           (MpscQueueBroken.cfg, required by tla.yml)
 
 EXTENDS Naturals, Sequences, FiniteSets, TLC
+
+CONSTANT BUG    \* "none" in MpscQueue.cfg; see the header
+
+ASSUME BUG \in {"none", "publish_before_write"}
 
 \* --- Bounded model parameters ----------------------------------------------
 \* Inlined here rather than passed via the cfg because TLC's cfg syntax
@@ -89,6 +99,12 @@ Init ==
 \*   "writeData" : write slot data
 \*   "publish"   : write slot seq = pos + 1 (release)
 \*   "done"      : inbox empty, terminal
+\* BUG = "publish_before_write" swaps "writeData" and "publish".
+
+PublishFirst == BUG = "publish_before_write"
+
+\* Where a producer goes once its push is complete.
+AfterPush(p) == IF Len(inbox[p]) > 0 THEN "idle" ELSE "done"
 
 ProducerStart(p) ==
     /\ producerPC[p] = "idle"
@@ -141,7 +157,8 @@ ProducerCAS_Success(p) ==
     /\ producerPC[p] = "cas"
     /\ writePos = producerLocal[p].pos
     /\ writePos' = producerLocal[p].pos + 1
-    /\ producerPC' = [producerPC EXCEPT ![p] = "writeData"]
+    /\ producerPC' = [producerPC EXCEPT
+                          ![p] = IF PublishFirst THEN "publish" ELSE "writeData"]
     /\ UNCHANGED <<readPos, slotSeq, slotData, producerLocal,
                    producerLog, inbox, consumerPC, consumerLocal, consumerLog>>
 
@@ -159,7 +176,8 @@ ProducerWriteData(p) ==
     /\ slotData' = [slotData EXCEPT
                        ![producerLocal[p].pos % SlotCount] =
                             producerLocal[p].item]
-    /\ producerPC' = [producerPC EXCEPT ![p] = "publish"]
+    /\ producerPC' = [producerPC EXCEPT
+                          ![p] = IF PublishFirst THEN AfterPush(p) ELSE "publish"]
     /\ UNCHANGED <<writePos, readPos, slotSeq, producerLocal, producerLog,
                    inbox, consumerPC, consumerLocal, consumerLog>>
 
@@ -172,7 +190,7 @@ ProducerPublish(p) ==
     /\ producerLog' = [producerLog EXCEPT
                           ![p] = Append(@, producerLocal[p].item)]
     /\ producerPC' = [producerPC EXCEPT
-                          ![p] = IF Len(inbox[p]) > 0 THEN "idle" ELSE "done"]
+                          ![p] = IF PublishFirst THEN "writeData" ELSE AfterPush(p)]
     /\ UNCHANGED <<writePos, readPos, slotData, producerLocal,
                    inbox, consumerPC, consumerLocal, consumerLog>>
 

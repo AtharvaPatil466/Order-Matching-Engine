@@ -373,7 +373,8 @@ void OrderBook::setRiskLimits(ParticipantId participantId, const RiskLimits& lim
 // ratchets: a sell's can rise later, and this does not see that (ponytail:
 // valued as parked; re-check at election if a venue needs it bounded).
 // Called before validation on the engine's path, so garbage fields value at 0.
-Price OrderBook::notionalPriceLocked(Side side, OrderType type, Price price, Price stopPrice,
+Price OrderBook::notionalPriceLocked(ParticipantId participantId, Side side, OrderType type,
+                                     Price price, Quantity qty, Price stopPrice,
                                      Price stopLimitPrice, Price trailAmount) const {
     const bool isBuy = side == Side::Buy;
     const bool collarOn = marketProtectionPct_ > 0.0;
@@ -395,16 +396,48 @@ Price OrderBook::notionalPriceLocked(Side side, OrderType type, Price price, Pri
     case OrderType::MOC: {
         const FlatPriceMap& opposite = isBuy ? asks_ : bids_;
         if (!collarOn || opposite.empty()) {
-            if (referencePrice_ > 0) return referencePrice_;
             // No print yet, so no reference (MR-1): the nearest quote stands in.
             const FlatPriceMap& same = isBuy ? bids_ : asks_;
-            return !opposite.empty() ? opposite.bestPrice() : same.empty() ? 0 : same.bestPrice();
+            const Price reference = referencePrice_ > 0 ? referencePrice_
+                                  : !opposite.empty()   ? opposite.bestPrice()
+                                  : same.empty()        ? 0 : same.bestPrice();
+            // Nothing bounds an uncollared buy but the asks themselves. Not in
+            // replay, which runs a participant's cap on journaled orders again:
+            // one admitted before the asks were counted must still be admitted.
+            // This only raises the value, so one admitted since is as well.
+            if (!isBuy || replayMode_) return reference;
+            return std::max(reference, buySweepPrice(participantId, type, qty));
         }
         return isBuy ? marketCollar(opposite, true) : opposite.bestPrice();
     }
     default:
         return price;
     }
+}
+
+// What the resting asks, hidden size and iceberg reserve included, charge a buy
+// of `qty`, per unit and rounded up; what they cannot fill costs nothing. An
+// order for a cross pays one price for all of it, so the deepest it needs. The
+// buyer's own asks and the expired ones do not fill it, so those behind count.
+// The breaker is not a bound: what it stops trades on at the reopening cross.
+// ponytail: walks the orders the sweep would, for market buys with no collar.
+Price OrderBook::buySweepPrice(ParticipantId participantId, OrderType type, Quantity qty) const {
+    if (qty == 0) return 0;
+    Quantity need = qty;
+    __int128 cost = 0;   // under 2^63 * 2^64
+    Price deepest = 0;
+    asks_.forEachLevelWhile([&](Price levelPrice, const OrderList& level) {
+        for (const Order* o = level.front(); o && need > 0; o = o->next) {
+            if (o->participantId == participantId || makerExpired(*o)) continue;
+            const Quantity take = std::min(need, o->remainingQty);
+            cost += static_cast<__int128>(levelPrice) * take;
+            need -= take;
+            deepest = levelPrice;
+        }
+        return need > 0;
+    });
+    if (type == OrderType::MOC || inAuctionState()) return deepest;
+    return static_cast<Price>((cost + qty - 1) / qty);
 }
 
 // |px - reference| <= reference * cbThreshold_, in integers: the deviation is
@@ -1292,8 +1325,9 @@ AddOrderResult OrderBook::addOrderLocked(OrderId orderId, ParticipantId particip
 
     // --- Pre-trade risk checks ---
 #ifndef OB_LEAN_MODE
-    const Price riskPrice = valuedOffTheBook(type) ? notionalPriceLocked(side, type, price, stopPrice,
-                                                                         stopLimitPrice, trailAmount)
+    const Price riskPrice = valuedOffTheBook(type) ? notionalPriceLocked(
+                                                         participantId, side, type, price, qty,
+                                                         stopPrice, stopLimitPrice, trailAmount)
                                                    : price;
     if (!riskChecksBypassed && !checkRiskLimits(participantId, side, riskPrice, qty)) [[unlikely]] {
         const RejectReason reason =

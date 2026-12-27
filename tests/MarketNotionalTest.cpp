@@ -3,14 +3,18 @@
 // A Market or stop order carries no limit, so every notional cap read its price
 // as 0 and let it through at any size. It is now valued at the highest price it
 // can trade at: a buy at the collar, a sell at the touch; a stop from its trigger;
-// the reference price where there is no collar. An order with no price to be
+// the reference price where there is no collar, or, for a buy, what the resting
+// asks would charge for its size if that is more. An order with no price to be
 // valued at is refused by a cap, not waved through.
 
 #include "MatchingEngine.h"
 #include "OrderBook.h"
+#include "TempPath.h"
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
+#include <functional>
 #include <limits>
 #include <variant>
 
@@ -73,6 +77,84 @@ TEST(BookNotional, MarketWithoutACollarAtTheReferencePrice) {
     expectValuedAt("collar off", 1000, {OrderType::Market, Side::Buy}, /*collarOn=*/false);
     // Collar on but nothing opposite: the resting bid seeded the reference.
     expectValuedAt("empty side", 1000, {OrderType::Market, Side::Buy}, true, Side::Buy);
+}
+
+// ─── Collar off: a buy pays what the resting asks charge ────────────────────
+
+// Low prices, so that asks 20% apart fit in one book.
+constexpr Price kLow = 10'000;     // 1.0000
+constexpr Quantity kLots = 1000;   // notional 1,000 at kLow
+
+// 400 at 1.00, 300 hidden at 1.10, an iceberg of 1,000 showing 100 at 1.20. No
+// print yet, so the best ask stands in for the reference and values a buy of
+// 1,000 at 1,000; it pays 400 + 330 + 360 = 1,090.
+void restLadder(OrderBook& b) {
+    b.setMarketProtectionPct(0.0);
+    (void)b.addOrder(1, kMaker, Side::Sell, kLow, 400, OrderType::Limit);
+    (void)b.addOrder(2, kMaker, Side::Sell, 11'000, 300, OrderType::Hidden);
+    (void)b.addOrder(3, kMaker, Side::Sell, 12'000, 1000, OrderType::Iceberg, 0, 100);
+}
+
+// A buy of kLots passes a cap of `value` and is refused one below it.
+void expectLadderBuyCosts(Price value, OrderType type,
+                          const std::function<void(OrderBook&)>& prepare) {
+    for (const Price cap : {value - 1, value}) {
+        OrderBook b(kSym);
+        prepare(b);
+        RiskLimits limits;
+        limits.maxOrderNotional = cap;
+        b.setRiskLimits(kTrader, limits);
+        const AddOrderResult r = b.addOrder(9, kTrader, Side::Buy, 0, kLots, type);
+        EXPECT_EQ(std::holds_alternative<OrderId>(r), cap == value) << "cap " << cap;
+        if (const auto* why = std::get_if<RejectReason>(&r)) {
+            EXPECT_EQ(*why, RejectReason::RiskLimitBreached);
+        }
+    }
+}
+
+TEST(BookNotional, UncollaredBuyPaysForEveryAskItReaches) {
+    expectLadderBuyCosts(1090, OrderType::Market, restLadder);
+}
+
+TEST(BookNotional, UncollaredBuyIsNotPricedByItsOwnAsks) {
+    // The trader's own 1,000 at 1.00 never fill it: under CancelResting the sweep
+    // removes them and goes on to the asks behind.
+    expectLadderBuyCosts(1090, OrderType::Market, [](OrderBook& b) {
+        b.setMarketProtectionPct(0.0);
+        b.setSTPMode(kTrader, STPMode::CancelResting);
+        (void)b.addOrder(8, kTrader, Side::Sell, kLow, kLots, OrderType::Limit);
+        restLadder(b);
+    });
+}
+
+TEST(BookNotional, UncollaredBuyIsNotPricedByAnExpiredAsk) {
+    uint64_t now = 100;
+    expectLadderBuyCosts(1090, OrderType::Market, [&](OrderBook& b) {
+        now = 100;
+        b.setExpiryHooks([&now] { return now; }, {});
+        (void)b.addOrder(8, kMaker, Side::Sell, kLow, kLots, OrderType::Limit, 0, 0,
+                         TimeInForce::GTD, 200);
+        restLadder(b);
+        now = 200;   // past it, and no sweep has run: the buy will cancel it
+    });
+}
+
+TEST(BookNotional, UncollaredBuyIsNeverValuedBelowTheReference) {
+    // 400 asked at 0.50 under a reference of 1.00: the 1,000 are still worth 1,000.
+    expectLadderBuyCosts(1000, OrderType::Market, [](OrderBook& b) {
+        b.setMarketProtectionPct(0.0);
+        b.setReferencePrice(kLow);
+        (void)b.addOrder(1, kMaker, Side::Sell, kLow / 2, 400, OrderType::Limit);
+    });
+}
+
+// A cross prints at one price, so the whole order would pay the deepest level's.
+TEST(BookNotional, UncollaredBuyForACrossPaysOnePrice) {
+    expectLadderBuyCosts(1200, OrderType::MOC, restLadder);
+    expectLadderBuyCosts(1200, OrderType::Market, [](OrderBook& b) {
+        restLadder(b);
+        b.setTradingState(TradingState::AuctionOpen);
+    });
 }
 
 TEST(BookNotional, MocIsValuedLikeAMarketOrder) {
@@ -211,6 +293,72 @@ TEST_P(EngineNotional, FatFingerCapRefusesWhatItCannotValue) {
     }
     engine.waitForDrain();
     EXPECT_EQ(engine.getFatFingerRejectCount(), 1u);
+}
+
+TEST_P(EngineNotional, FatFingerCapCostsAnUncollaredBuyLevelByLevel) {
+    engine.getOrderBook(kSym)->setMarketProtectionPct(0.0);
+    engine.getOrderBook(kSym)->setCircuitBreakerThreshold(1e9);   // let it reach 2.00
+    ASSERT_TRUE(engine.submitOrder(kSym, 1, kMaker, Side::Sell, kLow, kLots, OrderType::Limit)
+                    .isAccepted());
+    ASSERT_TRUE(engine.submitOrder(kSym, 4, kMaker, Side::Sell, 2 * kLow, kLots, OrderType::Limit)
+                    .isAccepted());
+    engine.waitForDrain();
+    // 2,000 cost 1,000 + 2,000; at the reference they were 2,000.
+    engine.setFatFingerLimits(kSym, 0, 0.0, 2999);
+    const SubmitResult refused =
+        engine.submitOrder(kSym, 2, kTrader, Side::Buy, 0, 2 * kLots, OrderType::Market);
+    if (!async()) {
+        EXPECT_EQ(refused.rejectReason, RejectReason::FatFingerReject);
+    }
+    engine.waitForDrain();
+    ASSERT_NE(engine.getOrderBook(kSym)->getOrder(1), nullptr) << "it traded";
+    engine.setFatFingerLimits(kSym, 0, 0.0, 3000);
+    EXPECT_TRUE(engine.submitOrder(kSym, 3, kTrader, Side::Buy, 0, 2 * kLots, OrderType::Market)
+                    .isAccepted());
+    engine.waitForDrain();
+    EXPECT_EQ(engine.getOrderBook(kSym)->getOrder(4), nullptr) << "it did not trade";
+}
+
+// Replay re-runs a participant's cap on every journaled order. An order an
+// older build admitted at the reference price must not be refused by what it
+// would be valued at now: that would stop the boot.
+TEST(EngineNotionalReplay, AnOrderAdmittedAtTheReferencePriceReplays) {
+    const std::string path = uniqueTempPath("market_notional_replay") + ".wal";
+    const auto book = [](MatchingEngine& e) {
+        e.addSymbol(kSym);
+        e.getOrderBook(kSym)->setMarketProtectionPct(0.0);
+        e.getOrderBook(kSym)->setCircuitBreakerThreshold(1e9);
+    };
+    {
+        // No cap here, so the journal holds what the old valuation let through.
+        MatchingEngine old;
+        book(old);
+        ASSERT_TRUE(old.enableJournal(path, Journal::SyncPolicy::GroupCommit));
+        old.start();
+        (void)old.submitOrder(kSym, 1, kMaker, Side::Sell, kLow, kLots, OrderType::Limit);
+        (void)old.submitOrder(kSym, 2, kMaker, Side::Sell, 2 * kLow, kLots, OrderType::Limit);
+        ASSERT_TRUE(old.submitOrder(kSym, 3, kTrader, Side::Buy, 0, 2 * kLots, OrderType::Market)
+                        .isAccepted());
+        old.stop();
+    }
+    MatchingEngine restarted;
+    book(restarted);
+    RiskLimits limits;
+    limits.maxOrderNotional = 2000;   // the reference's value; the asks charge 3,000
+    restarted.setRiskLimits(kSym, kTrader, limits);
+    ASSERT_TRUE(restarted.enableJournal(path, Journal::SyncPolicy::GroupCommit));
+    restarted.replayJournal();
+    EXPECT_EQ(restarted.replayRefusals(), 0u);
+    EXPECT_EQ(restarted.getOrderBook(kSym)->getOrder(1), nullptr);
+    EXPECT_EQ(restarted.getOrderBook(kSym)->getOrder(2), nullptr) << "the buy did not replay";
+
+    // Live again, the cap judges at what the asks charge.
+    restarted.start();
+    (void)restarted.submitOrder(kSym, 4, kMaker, Side::Sell, 3 * kLow, kLots, OrderType::Limit);
+    EXPECT_EQ(restarted.submitOrder(kSym, 5, kTrader, Side::Buy, 0, kLots, OrderType::Market)
+                  .rejectReason, RejectReason::RiskLimitBreached);
+    restarted.stop();
+    std::filesystem::remove(path);
 }
 
 // HierarchicalRiskManager's maxOrderNotional, on the path that calls it.

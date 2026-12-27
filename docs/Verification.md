@@ -446,6 +446,7 @@ Its self-test (in `tla.yml`) takes a hand-written run with a deposed primary, a 
 | `spec/TraceMatchingEngine.tla` | Trace validation: `MatchingEngine.tla` constrained to follow a recorded C++ trace (`tests/TraceValidationTest.cpp`) |
 | `spec/MatchingEngineBroken*.cfg` | Seven non-vacuity variants, one injected bug each; CI requires each to fail on its property |
 | `spec/MpscQueue.tla` | MPSC ring: no item invented or duplicated, per-producer FIFO, every item eventually consumed |
+| `spec/MpscQueueBroken.cfg` | Non-vacuity variant: a slot is published before its item is written; CI requires `NoSpuriousItems` to fail |
 | `spec/EngineConsumer.tla` | Worker loop wake-up protocol (`MatchingEngine::workerLoop`): no item invented or duplicated, every item eventually consumed, no lost wake-up (deadlock) |
 | `spec/EngineConsumerBroken.cfg` | Non-vacuity variant: wake counter sampled after the empty check; CI requires `Deadlock reached` |
 | `spec/SnapshotLocked.tla` | Torn-snapshot prevention: `getSnapshot` under `bookLock_` |

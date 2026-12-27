@@ -108,6 +108,17 @@ bool loadParticipantAuth(const std::string& credPath, bool authDisabled, Partici
     return false;
 }
 
+// A worker that does not finish would hang the engine's own stop as well, and a
+// final checkpoint must not be written around it. So the process ends here, as a
+// kill -9 would end it: the journal has every order that was acknowledged.
+void stopOrderPortOrExit(TcpGateway& gateway) {
+    if (gateway.stop()) return;
+    std::cerr << "[Engine] FATAL: a worker did not finish, most likely stuck in a disk write. Exiting "
+                 "without a final checkpoint;\n"
+                 "         the next start replays the journal (docs/Runbook.md §5)." << std::endl;
+    std::_Exit(1);
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -716,7 +727,7 @@ int main(int argc, char* argv[]) {
         TcpGateway& gateway;
         MatchingEngine& engine;
         ~StopsWorkers() {
-            gateway.stop();
+            stopOrderPortOrExit(gateway);
             engine.stopAsync();
         }
     } stopsWorkers{gateway, engine};
@@ -1277,7 +1288,7 @@ int main(int argc, char* argv[]) {
                   << ". Shutdown complete.\n";
         return 0;
     }
-    gateway.stop();
+    stopOrderPortOrExit(gateway);
     // The gateway's event thread is joined: main publishes the end of messages.
     // Events still queued in the gateway are not sent; the next start of day
     // resyncs every symbol.

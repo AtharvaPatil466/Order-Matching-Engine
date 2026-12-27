@@ -14,6 +14,7 @@
 #include "ReportStore.h"
 #include "TempPath.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -61,6 +62,7 @@ struct Venue {
         auth.addCredential("maker", "m-secret", {kMaker});
         auth.addCredential("taker", "t-secret", {kTaker});
         auth.addCredential("firm", "f-secret", {kMaker, kTaker});
+        auth.addCredential("twice", "w-secret", {kMaker, kMaker});
         auth.addDropCopyCredential("dc-maker", "d-secret", {kMaker});
         auth.addDropCopyCredential("dc-all", "a-secret", {});
         if (withAuth) gateway.setParticipantAuth(&auth);
@@ -324,6 +326,49 @@ void dropCopySeesCoveredParticipants() {
     std::puts("dropCopySeesCoveredParticipants passed");
 }
 
+// With credentials: each report reaches every session whose credential covers
+// its participant, once, whatever sessions came, went, or logged in again as
+// somebody else.
+void routingFollowsLogins() {
+    const std::string store = freshStore("replay_routing.reports");
+    Venue v(store);
+    const auto rest = [](ParticipantId p, OrderId id) { return limit(p, id, Side::Buy, 50, 1); };
+    const auto accepted = [](OrderId id) {
+        return [id](const Frame& f) { return f.r.type == kUpdate && f.r.orderId == id; };
+    };
+    const auto times = [&](const Session& s, OrderId id) {
+        return std::count_if(s.reports.begin(), s.reports.end(), accepted(id));
+    };
+    Session maker(v.port(), "maker", "m-secret"), firm(v.port(), "firm", "f-secret");
+    Session dcMaker(v.port(), "dc-maker", "d-secret"), all(v.port(), "dc-all", "a-secret");
+    {
+        Session twice(v.port(), "twice", "w-secret");
+        CHECK(maker.request(rest(kMaker, 1)).r.type == kAck, "order 1");
+        for (Session* s : {&maker, &firm, &dcMaker, &all, &twice})
+            CHECK(s->await(accepted(1)), "a session covering the maker heard nothing");
+        CHECK(firm.c.sendLogin("taker", "t-secret") && firm.answer().r.type == kAck, "log in again");
+    }
+    v.awaitClients(4);
+    Session taker(v.port(), "taker", "t-secret");   // on the descriptor `twice` had
+    CHECK(maker.request(rest(kMaker, 2)).r.type == kAck, "order 2");
+    CHECK(taker.request(rest(kTaker, 3)).r.type == kAck, "order 3");
+    CHECK(maker.request(rest(kMaker, 4)).r.type == kAck, "order 4");
+    // Order 3's report comes after 2's, and 4's after 3's, so what was not heard
+    // by then was not sent.
+    CHECK(firm.await(accepted(3)) && taker.await(accepted(3)), "the taker's sessions");
+    CHECK(maker.await(accepted(4)) && dcMaker.await(accepted(4)), "the maker's sessions");
+    CHECK(all.await(accepted(4)), "the drop copy of all");
+    CHECK(times(firm, 2) == 0, "a session heard the login it replaced");
+    CHECK(times(taker, 2) == 0, "a session heard the one before it on its descriptor");
+    CHECK(times(maker, 3) == 0 && times(dcMaker, 3) == 0, "another participant's report");
+    for (OrderId id : {1, 2, 4})
+        CHECK(times(maker, id) == 1 && times(dcMaker, id) == 1, "once each");
+    for (OrderId id : {1, 2, 3, 4}) CHECK(times(all, id) == 1, "once each, to the drop copy of all");
+    CHECK(times(firm, 1) == 1 && times(firm, 3) == 1 && times(taker, 3) == 1, "once each");
+    std::filesystem::remove(store);
+    std::puts("routingFollowsLogins passed");
+}
+
 // A drop copy has nothing to send, so silence is not a sign that it has gone.
 void quietDropCopyStays() {
     Venue v("", true, /*idleSeconds=*/2);
@@ -441,6 +486,7 @@ int main(int argc, char** argv) {
     if (only.empty() || only == "restart") restartKeepsTheStream();
     if (only.empty() || only == "reaped") reapedSessionCatchesUp();
     if (only.empty() || only == "dropcopy") dropCopySeesCoveredParticipants();
+    if (only.empty() || only == "routing") routingFollowsLogins();
     if (only.empty() || only == "idle") quietDropCopyStays();
     if (only.empty() || only == "refusals") resumeRefusals();
     if (only.empty() || only == "storefull") fullStoreWithholdsAndRefuses();

@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstring>
 #include <cerrno>
+#include <limits>
 #include <stdexcept>
 #include <type_traits>
 
@@ -68,7 +69,7 @@ TcpGateway::TcpGateway(MatchingEngine& engine)
     : engine_(engine), listenFd_(-1), evFd_(-1), running_(false) {}
 
 TcpGateway::~TcpGateway() {
-    stop();
+    while (!stop()) {}   // each try waits, and logs
     if (ordered_) engine_.setCheckpointGate(nullptr);
     if (commit_) commit_->onAdvance(nullptr);
     for (int& fd : wakePipe_) {
@@ -115,7 +116,7 @@ bool TcpGateway::isIPAllowed(uint32_t ip) const {
 }
 
 bool TcpGateway::start(uint16_t port, int backlog) {
-    if (running_) return false;
+    if (running_ || stopCutShort_) return false;
     if (engine_.commitPoint() && (!commit_ || !engine_.isAsync())) {
         std::cerr << "TcpGateway: a replicated engine needs its workers, a journal and a report "
                      "store before the order port opens: without them answers and reports could "
@@ -184,6 +185,7 @@ bool TcpGateway::start(uint16_t port, int backlog) {
 
     std::lock_guard<std::mutex> standIn(standInMu_);
     stopped_ = false;
+    loopEnded_ = false;
     running_ = true;
     if (store_) {
         storeSyncQuit_ = false;
@@ -192,12 +194,13 @@ bool TcpGateway::start(uint16_t port, int backlog) {
     eventThread_ = std::thread([this] {
         eventLoop();
         if (loopEnd_) loopEnd_();
+        loopEnded_.store(true, std::memory_order_release);
     });
     return true;
 }
 
-void TcpGateway::stop() {
-    if (!running_) return;
+bool TcpGateway::stop() {
+    if (!running_ && !stopCutShort_) return true;
     // A checkpoint that needs reports stored does not stand in for the event
     // thread until that thread is gone and what it left is stored.
     std::lock_guard<std::mutex> standIn(standInMu_);
@@ -206,10 +209,15 @@ void TcpGateway::stop() {
     // Wake event loop immediately via self-pipe
     wakeEventLoop();
 
-    // Join event loop thread first — it will exit on next timeout since running_=false
+    // Join event loop thread first — it will exit on next timeout since running_=false.
+    // It can be waiting for a wedged worker itself (a kill switch, the journal's
+    // mutex), and then nothing it uses may be touched here.
+    stopCutShort_ = !awaitStop(/*loop=*/true);
+    if (stopCutShort_) return false;
     if (eventThread_.joinable())
         eventThread_.join();
-    answerWhatWasRead();
+    stopCutShort_ = !answerWhatWasRead();
+    if (stopCutShort_) return false;
     // Reports a request released in the loop's last pass are stored, so a
     // resume after the restart finds them.
     drainReportStore();
@@ -222,6 +230,8 @@ void TcpGateway::stop() {
             close(fd);
         }
         clients_.clear();
+        sessionsOf_.clear();
+        hearsAll_.clear();
     }
 
     if (listenFd_ >= 0) {
@@ -240,6 +250,7 @@ void TcpGateway::stop() {
             shutdownPipe_[i] = -1;
         }
     }
+    return true;
 }
 
 void TcpGateway::addToEventLoop(int fd) {
@@ -277,6 +288,8 @@ void TcpGateway::removeFromEventLoop(int fd) {
 
 void TcpGateway::addWriteToEventLoop(int fd) {
 #ifdef USE_KQUEUE
+    if (auto it = clients_.find(fd); it != clients_.end() && it->second.readsPaused)
+        return;   // registered already (setReadInterest)
     struct kevent ev;
     EV_SET(&ev, fd, EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, nullptr);
     kevent(evFd_, &ev, 1, nullptr, 0, nullptr);
@@ -297,6 +310,8 @@ void TcpGateway::addWriteToEventLoop(int fd) {
 
 void TcpGateway::removeWriteFromEventLoop(int fd) {
 #ifdef USE_KQUEUE
+    if (auto it = clients_.find(fd); it != clients_.end() && it->second.readsPaused)
+        return;   // stays until the reads resume (setReadInterest)
     struct kevent ev;
     EV_SET(&ev, fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
     kevent(evFd_, &ev, 1, nullptr, 0, nullptr);
@@ -313,13 +328,25 @@ void TcpGateway::removeWriteFromEventLoop(int fd) {
 
 // Stop or start taking a session's frames. Its bytes wait in the kernel, so
 // TCP slows the client as it did when each request was answered before the
-// next was read. A paused session's disconnect is seen when it resumes.
+// next was read. A connection that is gone (reset, or closed at both ends) is
+// still seen: epoll reports that whatever it was asked for, and on kqueue the
+// write side does. A client that has only ended its sending side may be waiting
+// for its answers, so that is not looked for; it is found when reads resume. A
+// client that closed looks the same until something is sent to it.
 void TcpGateway::setReadInterest(int fd, ClientState& state, bool on) {
     state.readsPaused = !on;
 #ifdef USE_KQUEUE
     struct kevent ev;
     EV_SET(&ev, fd, EVFILT_READ, on ? EV_ENABLE : EV_DISABLE, 0, 0, nullptr);
     kevent(evFd_, &ev, 1, nullptr, 0, nullptr);
+    // Paused: EV_CLEAR, as an idle socket is always writable. Deleted first,
+    // since a filter already there would keep its own mode.
+    EV_SET(&ev, fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+    kevent(evFd_, &ev, 1, nullptr, 0, nullptr);
+    if (!on || !state.writeBuf.empty()) {
+        EV_SET(&ev, fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | (on ? 0 : EV_CLEAR), 0, 0, nullptr);
+        kevent(evFd_, &ev, 1, nullptr, 0, nullptr);
+    }
 #elif defined(USE_EPOLL)
     struct epoll_event ev{};
     ev.events = (on ? static_cast<uint32_t>(EPOLLIN) : 0u) | (state.writeArmed ? EPOLLOUT : 0u);
@@ -803,7 +830,9 @@ bool TcpGateway::handleLogin(int fd, ClientState& state,
 
     if (state.identity.valid() && state.identity.dropCopy())
         dropCopySessions_.fetch_sub(1, std::memory_order_relaxed);
+    unindex(fd, state);   // a second login replaces the first
     state.identity = std::move(id);
+    indexIdentity(fd, state);
     state.lastActivity = std::chrono::steady_clock::now();   // its idle clock starts here
     // A drop copy always gets its reports tagged: they are many participants'.
     state.tagged = state.identity.dropCopy();
@@ -975,6 +1004,7 @@ void TcpGateway::processMessage(int fd, ClientState& state, const OrderRequest& 
         std::find(state.claimed.begin(), state.claimed.end(), participant) ==
             state.claimed.end()) {
         state.claimed.push_back(participant);
+        indexParticipant(fd, participant);
     }
 
     // A store that failed withholds every report from then on, so nothing new
@@ -1578,22 +1608,55 @@ void TcpGateway::flushOwed(int fd, ClientState& state) {
 // (D7) is answered before its session closes. The workers run what is queued
 // (OrderEngine stops the gateway before the engine), one sync covers it, and
 // the answers and reports go out; a refused sync answers Error, as anywhere.
-void TcpGateway::answerWhatWasRead() {
-    if (!reports_ || !engine_.isAsync()) return;
-    engine_.waitForDrain();
+// False: a worker did not finish. Only what the workers had synced and handed
+// over is then answered, and the journal is not touched: that worker may be
+// inside its sync, holding the journal's mutex.
+bool TcpGateway::answerWhatWasRead() {
+    if (!reports_ || !engine_.isAsync()) return true;
+    const bool drained = awaitStop(/*loop=*/false);
     pumpReports();
     releaseLostStepEnds();
+    if (!drained) return false;
     const bool durable = engine_.syncJournalForReports();
     if (commit_) {
         // Whatever a quorum does not take in time is not answered: its client
         // asks the next primary (docs/HighAvailability.md 7).
         (void)engine_.awaitCommitted(engine_.durableIndex());
         pumpReports();
-        return;
+        return true;
     }
     for (size_t w = 0; w < awaited_.size(); ++w)
         releaseAnswers(w, engine_.requestsTaken(w), durable);
     if (ordered_) pumpReports();   // what that sync made durable
+    return true;
+}
+
+// Only requests queued before the call count as progress: the expiry sweep gives
+// every worker another each second, wedged neighbour or not.
+bool TcpGateway::awaitStop(bool loop) {
+    if (!engine_.isAsync()) return true;   // the loop is then the only worker: join it
+    std::vector<uint64_t> targets(engine_.workerCount());
+    for (size_t w = 0; w < targets.size(); ++w) targets[w] = engine_.requestsQueued(w);
+    uint64_t lastLeft = std::numeric_limits<uint64_t>::max();
+    auto movedAt = std::chrono::steady_clock::now();
+    for (;;) {
+        uint64_t left = 0;
+        for (size_t w = 0; w < targets.size(); ++w)
+            left += targets[w] - std::min(targets[w], engine_.requestsDone(w));
+        if (loop ? loopEnded_.load(std::memory_order_acquire) : left == 0) return true;
+        const auto now = std::chrono::steady_clock::now();
+        if (left != lastLeft) {
+            lastLeft = left;
+            movedAt = now;
+        } else if (now - movedAt >= stopWait_) {
+            obSink().log(obEvent("gateway_stop_gave_up", LogSeverity::Error)
+                             .kv("waited_ms", (long long)stopWait_.count())
+                             .kv("requests_unfinished", (unsigned long long)left)
+                             .kv("event_thread_ended", (long long)!loop));
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
 }
 
 void TcpGateway::releaseLostStepEnds() {
@@ -1815,22 +1878,49 @@ void TcpGateway::drainReportStore() {
     releaseReports();
 }
 
-// ponytail: a scan of every session per report; index sessions by
-// participant if a deployment runs enough sessions for it to show.
+void TcpGateway::indexParticipant(int fd, ParticipantId p) {
+    std::vector<int>& fds = sessionsOf_[p];
+    if (std::find(fds.begin(), fds.end(), fd) == fds.end()) fds.push_back(fd);
+}
+
+void TcpGateway::indexIdentity(int fd, const ClientState& state) {
+    // A drop copy that lists no participant hears every one.
+    if (state.identity.dropCopy() && state.identity.allowed().empty()) hearsAll_.push_back(fd);
+    for (const ParticipantId p : state.identity.allowed()) indexParticipant(fd, p);
+}
+
+void TcpGateway::unindex(int fd, const ClientState& state) {
+    std::erase(hearsAll_, fd);
+    for (const auto* participants : {&state.identity.allowed(), &state.claimed}) {
+        for (const ParticipantId p : *participants) {
+            auto it = sessionsOf_.find(p);
+            if (it == sessionsOf_.end()) continue;
+            std::erase(it->second, fd);
+            if (it->second.empty()) sessionsOf_.erase(it);
+        }
+    }
+}
+
 void TcpGateway::sendReport(ParticipantId p, const GatewayResponse& resp, uint64_t streamSeq) {
     if (deposed()) return;   // stored, and the new primary has it too
     const GatewayReportStream stream{p, streamSeq};
     bool sent = false;
-    for (auto& [fd, state] : clients_) {
-        if (state.writeBufOverflowed || !serves(state, p)) continue;
+    const auto sendTo = [&](int fd) {
+        auto it = clients_.find(fd);
+        if (it == clients_.end()) return;
+        const ClientState& state = it->second;
+        if (state.writeBufOverflowed || !serves(state, p)) return;
         sent = true;
         // Catching up on this participant: it reads this one from the store,
         // after the ones before it.
         if (std::any_of(state.replays.begin(), state.replays.end(),
                         [p](const ClientState::Replay& r) { return r.participant == p; }))
-            continue;
+            return;
         sendResponse(fd, resp, /*unsolicited=*/true, state.tagged ? &stream : nullptr);
-    }
+    };
+    if (const auto its = sessionsOf_.find(p); its != sessionsOf_.end())
+        for (const int fd : its->second) sendTo(fd);
+    for (const int fd : hearsAll_) sendTo(fd);
     if (!sent) {
         // No live session. With a store the report waits there for a resume;
         // without one it is gone.
@@ -1890,10 +1980,12 @@ void TcpGateway::removeClient(int fd) {
     removeFromEventLoop(fd);
     {
         std::lock_guard<std::mutex> lock(clientsMutex_);
-        if (auto it = clients_.find(fd);
-            it != clients_.end() && it->second.identity.valid() && it->second.identity.dropCopy())
-            dropCopySessions_.fetch_sub(1, std::memory_order_relaxed);
-        clients_.erase(fd);
+        if (auto it = clients_.find(fd); it != clients_.end()) {
+            if (it->second.identity.valid() && it->second.identity.dropCopy())
+                dropCopySessions_.fetch_sub(1, std::memory_order_relaxed);
+            unindex(fd, it->second);
+            clients_.erase(it);
+        }
     }
     close(fd);
     obSink().log(obEvent("gateway_disconnect").kv("fd", (long long)fd));

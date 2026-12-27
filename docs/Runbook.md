@@ -441,6 +441,16 @@ while kill -0 "$PID" 2>/dev/null; do sleep 0.2; done
 grep -F "[Engine] Shutdown complete." /var/lib/orderengine/engine.log
 ```
 
+If a worker finishes no request for 60 seconds of that drain (a disk write that
+does not return, most likely), the engine prints `[Engine] FATAL: a worker did
+not finish`, logs `gateway_stop_gave_up`, and exits with code 1 without a final
+checkpoint. That is no worse than a `kill -9`: requests still waiting get no
+answer, and may or may not be in the journal; everything that was acknowledged
+is, and the next start replays it. Look at the disk first. A supervisor that waits less than that
+(Docker 10 seconds by default, Kubernetes 30) kills the process before it, to
+the same effect. A process inside a disk call the kernel cannot interrupt stays
+until that call returns, whichever way it is ended.
+
 A restart on the same journal replays it before the admin port opens, and the
 book comes back in the state it was stopped in, halted or closed included, with
 every resting and parked order. A checkpoint order the restart cannot put back
@@ -1355,7 +1365,9 @@ any of it is sent. A client sending one order at a time waits for one journal
 sync per answer and gets its reports a store sync later; its next order's
 journal sync runs while that store sync does, and a disk that serializes the
 two makes it wait. Orders in flight together share syncs. A session with 256
-answers waiting is not read until half have gone out.
+answers waiting is not read until half have gone out. If its connection is reset
+meanwhile it is dropped at once; a client that only ended its sending side keeps
+its session, and its answers, until it is read again.
 
 `benchmarks/ReportStoreBenchmark DIR OrderEngine [-- extra flags]` measures it
 on your disk. What it printed on two (2026-12-22; IOCs against a resting sell,
@@ -1485,6 +1497,7 @@ record; so does a store written by a build with another report layout.
 | A client's resume answered "beyond the end of participant N's stream" | Whether the store was rotated or replaced | Streams restart at 1 after a rotation: the client resumes from 0 (§8) |
 | The primary's host is gone and there is a standby | — | §10, "Failover": make sure the old primary is dead first |
 | `/readyz` 503 `no_quorum` | Two of three nodes are gone or cut off | §10, "A lost quorum": bring one back |
+| Exit code 1 after a `SIGTERM`, `[Engine] FATAL: a worker did not finish` | The journal's disk | §5: no final checkpoint was written; fix the disk and start again, the journal is replayed |
 | Exit code 75 | An old primary heard of a newer one | Start it again (§10) |
 | `replicationConnected` 0, or `replicationLastAckAgeSeconds` climbing | `lastRefusal` on `GET /replication`, both ends' logs, the replication sidecars | §10, "Watching the lag" |
 | `[Replication] DEPOSED:` on stderr, `replicationHigherTermSeen` 1 | Which node was promoted | Stop this process at once: what it acknowledges is lost (§10) |

@@ -323,6 +323,45 @@ void routedByParticipant() {
     std::puts("routedByParticipant passed");
 }
 
+// One session with several participants, several sessions with one, and a
+// session on a descriptor another had: each hears its own participants, once.
+void routingFollowsSessions() {
+    Venue v;
+    const auto rest = [](ParticipantId p, OrderId id) { return limit(p, id, Side::Buy, 50, 1); };
+    const auto times = [](const Session& s, OrderId id) {
+        int n = 0;
+        for (const auto& r : s.reports) n += r.type == kUpdate && r.orderId == id;
+        return n;
+    };
+    const auto accepted = [](OrderId id) { return reportOf(kUpdate, id, OrderStatus::Accepted); };
+    const auto ack = GatewayResponse::Type::Ack;
+    Session one(v.gateway.port());
+    {
+        Session both(v.gateway.port());
+        assert(both.request(rest(1, 10)).type == ack);
+        assert(both.request(rest(2, 20)).type == ack);
+        assert(both.request(rest(1, 11)).type == ack);
+        assert(one.request(rest(1, 12)).type == ack);
+        assert(both.await(accepted(12)));
+        assert(one.await(accepted(12)));
+        for (OrderId id : {10, 20, 11, 12}) assert(times(both, id) == 1);
+        // Claimed with order 12, so nothing before it.
+        for (OrderId id : {10, 20, 11}) assert(times(one, id) == 0);
+    }
+    for (int i = 0; i < 500 && v.gateway.clientCount() != 1; ++i) usleep(10 * 1000);
+    assert(v.gateway.clientCount() == 1);
+    Session two(v.gateway.port());   // on the lowest free descriptor: `both`'s
+    assert(two.request(rest(2, 21)).type == ack);
+    assert(one.request(rest(1, 13)).type == ack);
+    assert(one.await(accepted(13)));
+    assert(two.request(rest(2, 22)).type == ack);
+    assert(two.await(accepted(22)));
+    assert(times(two, 13) == 0 && "a session heard the participant of the one before it");
+    assert(times(two, 21) == 1 && times(two, 22) == 1);
+    assert(times(one, 13) == 1 && times(one, 21) == 0);
+    std::puts("routingFollowsSessions passed");
+}
+
 // A session that resets its connection while reports for its orders are on
 // the way must not take the gateway with it. On Linux the direct send in
 // sendResponse had no MSG_NOSIGNAL, so the write to the reset socket raised
@@ -475,6 +514,7 @@ int main(int argc, char** argv) {
     if (only.empty() || only == "amends") amendOutcomesAreReported();
     if (only.empty() || only == "elections") electionsAndCrossingReplace();
     if (only.empty() || only == "routing") routedByParticipant();
+    if (only.empty() || only == "sessions") routingFollowsSessions();
     if (only.empty() || only == "reset") peerResetDoesNotKillTheGateway();
     if (only.empty() || only == "slow") slowConsumerIsDisconnected();
     if (only.empty() || only == "durable") nothingAheadOfTheJournal();

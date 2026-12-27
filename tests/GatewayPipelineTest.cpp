@@ -34,6 +34,13 @@
 //            session that takes its descriptor.
 //   stop:    stop() with a request read and its worker still on it answers
 //            it, and sends its stored report, before the close.
+//   wedged:  stop() with a worker that does not finish gives up and says so,
+//            whether it waits for the worker itself or for an event thread
+//            that a kill switch has waiting for it. The unfinished request is
+//            not answered; a later stop() finishes the job.
+//   gone:    a session that is not being read (256 answers waiting) and resets
+//            its connection is seen to leave at once; one that only ends its
+//            sending side stays and gets its answers.
 // Each case's 5-second receive timeout only turns a hang into a failure.
 
 #include "GatewayStreamClient.h"
@@ -68,6 +75,7 @@ struct TcpGatewayTestAccess {
     static void setStoreSyncWindow(TcpGateway& g, std::function<void()> fn) {
         g.storeSyncWindow_ = std::move(fn);
     }
+    static void setStopWait(TcpGateway& g, std::chrono::milliseconds wait) { g.stopWait_ = wait; }
     // Answers waiting for their step end, over every session. Only while the
     // event thread is parked in a test's Hold, whose mutex orders the read.
     static size_t answersWaiting(TcpGateway& g) {
@@ -512,6 +520,88 @@ void aStopAnswersWhatItRead() {
     std::puts("PASS aStopAnswersWhatItRead");
 }
 
+// The worker is held until stop() has returned, so a stop() that waits for it
+// without a bound hangs here. `killWaits`: the event thread is itself waiting
+// for that worker, in another participant's kill switch.
+void aStopGivesUpOnAWedgedWorker(bool killWaits) {
+    Venue v(/*withStore=*/true, Journal::SyncPolicy::GroupCommit);
+    Hold hold;
+    std::atomic<bool> armed{true};
+    const size_t held = v.engine.workerOf(0);
+    TcpGatewayTestAccess::setStepEndWindow(v.gateway, [&](size_t w) {
+        if (w == held && armed.exchange(false)) hold.arrive();
+    });
+    v.start();
+    Plain a(v.gateway.port()), b(v.gateway.port());
+    CHECK(a.c.sendOrder(restingBuy(1, 0, 1)), "send a");
+    hold.awaitArrival();
+    GatewayResponse r{};
+    CHECK(b.c.sendOrder(restingBuy(2, 1, 1)) && b.answer(r) && r.type == kAck,
+          "the other worker's request is answered");
+    if (killWaits) {
+        const size_t w0 = v.engine.workerOf(0);
+        OrderRequest kill{};
+        kill.type = OrderRequest::Type::KillSwitch;
+        kill.participantId = 2;
+        CHECK(b.c.sendOrder(kill), "send the kill switch");
+        awaitTrue([&] { return v.engine.requestsQueued(w0) >= 2; }, "the kill's sweep is queued");
+    }
+    TcpGatewayTestAccess::setStopWait(v.gateway, std::chrono::milliseconds(50));
+    const bool finished = v.gateway.stop();
+    const bool aQuiet = a.quiet();
+    TcpGatewayTestAccess::setStopWait(v.gateway, std::chrono::minutes(5));
+    CHECK(!v.gateway.start(0), "it does not start again half stopped");
+    hold.release();
+    CHECK(!finished, "stop() says the worker did not finish");
+    CHECK(aQuiet, "and its request got no answer");
+    CHECK(v.gateway.stop(), "once the worker is back a second stop() finishes");
+    CHECK(a.answer(r) && r.type == kAck && r.orderId == 1, "and answers the request, now durable");
+    if (killWaits) CHECK(b.answer(r) && r.type == kAck, "and the kill switch");
+    CHECK(v.gateway.clientCount() == 0, "with every session closed");
+    std::printf("PASS aStopGivesUpOnAWedgedWorker (%s)\n", killWaits ? "kill switch" : "drain");
+}
+
+// 300 requests on a held worker: the 256th stops the reading of the session.
+void aSessionNotBeingReadIsSeenToLeave(bool halfClose) {
+    constexpr OrderId kSent = 300;
+    constexpr uint64_t kReadPause = 256;     // kMaxWaitingAnswers
+    Venue v(/*withStore=*/false);
+    Hold hold;
+    std::atomic<bool> armed{true};
+    TcpGatewayTestAccess::setStepEndWindow(v.gateway, [&](size_t w) {
+        if (w == v.engine.workerOf(0) && armed.exchange(false)) hold.arrive();
+    });
+    v.start();
+    const size_t w0 = v.engine.workerOf(0);
+    Plain s(v.gateway.port()), other(v.gateway.port());
+    for (OrderId id = 1; id <= kSent; ++id) CHECK(s.c.sendOrder(restingBuy(1, 0, id)), "send");
+    hold.awaitArrival();
+    awaitTrue([&] { return v.engine.requestsQueued(w0) >= kReadPause; }, "256 requests read");
+    GatewayResponse r{};
+    if (!halfClose) {
+        const struct linger reset{1, 0};
+        CHECK(setsockopt(s.c.fd(), SOL_SOCKET, SO_LINGER, &reset, sizeof reset) == 0, "linger");
+        s.c.disconnect();
+        awaitTrue([&] { return v.gateway.clientCount() == 1; }, "its reset is seen while unread");
+        hold.release();
+    } else {
+        CHECK(::shutdown(s.c.fd(), SHUT_WR) == 0, "shutdown");
+        // Two answers for another session: a pass of the event loop has begun
+        // and ended since.
+        for (OrderId id = 1; id <= 2; ++id)
+            CHECK(other.c.sendOrder(restingBuy(2, 1, id)) && other.answer(r), "another session");
+        const size_t sessions = v.gateway.clientCount();
+        hold.release();
+        CHECK(sessions == 2, "a session that only stopped sending stays");
+        // Half the pause's answers go out before it is read again, and its end
+        // of stream found.
+        for (OrderId id = 1; id <= kReadPause / 2; ++id)
+            CHECK(s.answer(r) && r.type == kAck && r.orderId == id, "and gets its answers");
+    }
+    CHECK(v.engine.requestsQueued(w0) >= kReadPause, "what was read is run");
+    std::printf("PASS aSessionNotBeingReadIsSeenToLeave (%s)\n", halfClose ? "half close" : "reset");
+}
+
 }  // namespace
 
 // Stopping with market data still to deliver: stop()'s caller delivers it, after
@@ -564,6 +654,14 @@ int main(int argc, char** argv) {
          }},
         {"disconnect", anAnswerOutlivingItsSessionGoesNowhere},
         {"stop", aStopAnswersWhatItRead},
+        {"wedged", [] {
+             aStopGivesUpOnAWedgedWorker(/*killWaits=*/false);
+             aStopGivesUpOnAWedgedWorker(/*killWaits=*/true);
+         }},
+        {"gone", [] {
+             aSessionNotBeingReadIsSeenToLeave(/*halfClose=*/false);
+             aSessionNotBeingReadIsSeenToLeave(/*halfClose=*/true);
+         }},
         {"handover", theFeedIsHandedOverBeforeAStopDeliversTheRest},
     };
     for (const auto& [name, run] : cases)

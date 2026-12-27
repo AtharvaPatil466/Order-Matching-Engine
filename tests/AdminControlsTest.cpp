@@ -8,6 +8,7 @@
 #include "MatchingEngine.h"
 #include "TempPath.h"
 
+#include <cerrno>
 #include <arpa/inet.h>
 #include <cstdio>
 #include <cstdlib>
@@ -46,7 +47,9 @@ std::string ask(uint16_t port, const std::string& request) {
     require(::send(fd, request.data(), request.size(), MSG_NOSIGNAL) == ssize_t(request.size()), "send");
     std::string out;
     char buf[4096];
-    for (ssize_t n; (n = ::recv(fd, buf, sizeof buf, 0)) > 0;) out.append(buf, size_t(n));
+    // An interrupted read is not the end: see TestClient::recvAll.
+    for (ssize_t n; (n = ::recv(fd, buf, sizeof buf, 0)) > 0 || (n < 0 && errno == EINTR);)
+        if (n > 0) out.append(buf, size_t(n));
     ::close(fd);
     return out;
 }

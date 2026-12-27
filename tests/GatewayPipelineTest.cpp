@@ -579,6 +579,15 @@ void aSessionNotBeingReadIsSeenToLeave(bool halfClose) {
     awaitTrue([&] { return v.engine.requestsQueued(w0) >= kReadPause; }, "256 requests read");
     GatewayResponse r{};
     if (!halfClose) {
+#ifdef SO_NWRITE
+        // macOS drops a reset that overtakes the last of the orders, and the
+        // connection then stays open for everybody: wait until all are taken in.
+        awaitTrue([&] {
+            int unsent = 0;
+            socklen_t len = sizeof unsent;
+            return getsockopt(s.c.fd(), SOL_SOCKET, SO_NWRITE, &unsent, &len) == 0 && unsent == 0;
+        }, "every order reached the gateway's socket");
+#endif
         const struct linger reset{1, 0};
         CHECK(setsockopt(s.c.fd(), SOL_SOCKET, SO_LINGER, &reset, sizeof reset) == 0, "linger");
         s.c.disconnect();

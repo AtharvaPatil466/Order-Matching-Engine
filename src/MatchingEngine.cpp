@@ -1151,14 +1151,35 @@ MatchingEngine::RecordRef MatchingEngine::recordOutcome(SymbolId symbol, const O
 }
 
 bool MatchingEngine::syncDurableIndex() {
-    std::lock_guard<std::mutex> lock(journalMutex_);
+    std::unique_lock<std::mutex> lock(journalMutex_);
     if (!journal_) return true;
-    journal_->flush();
+    // The disk is waited for without the lock, so the other workers append
+    // meanwhile. One caller syncs; those that come during it wait, and one of
+    // them then syncs for all that was appended in between.
+    const uint64_t mine = journal_->lastIndex();
+    while (journal_->durableIndex() < mine) {
+        if (journal_->syncRunning()) {
+            const uint64_t running = journal_->runningSync();
+            lock.unlock();
+            journal_->awaitSync(running);
+        } else if (journal_->beginSync()) {
+            lock.unlock();
+            journal_->runSync();
+        } else {
+            break;
+        }
+        lock.lock();
+        if (!journal_->syncRunning()) journal_->settleSync();
+    }
+    // Not that way (io_uring, a fault point, a halt): under the lock. What
+    // others appended after `mine` is theirs to sync.
+    const bool covered = journal_->durableIndex() >= mine;
+    if (!covered) journal_->flush();
     if (journal_->halted()) return true;
     // The journal's own word: a record written whose sync has not happened (the
     // journal.commit.fsync_fail fault) is not pending, and not durable either.
     durableIndex_.store(journal_->durableIndex(), std::memory_order_release);
-    return journal_->pendingEntries() == 0;
+    return covered || journal_->pendingEntries() == 0;
 }
 
 void MatchingEngine::processRequest(size_t threadIndex, const OrderRequest& req) {
@@ -3032,6 +3053,12 @@ void MatchingEngine::commitJournal() {
     if (journal_) journal_->commitPending();
 }
 
+void MatchingEngine::setStepEndHook(std::function<void(size_t threadIndex)> fn) {
+    stepEndHook_ = std::move(fn);
+    std::lock_guard<std::mutex> lock(journalMutex_);
+    if (journal_) journal_->commitOnlyWhenAsked(static_cast<bool>(stepEndHook_));
+}
+
 bool MatchingEngine::syncJournalForReports() {
     if (!journal_) return true;
     // Immediate synced each append before it returned; anything else may
@@ -3043,7 +3070,7 @@ bool MatchingEngine::syncJournalForReports() {
 void MatchingEngine::commitJournalIfDue() {
     {
         std::lock_guard<std::mutex> lock(journalMutex_);
-        if (!journal_ || !journal_->commitIfDue()) return;
+        if (!journal_ || !journal_->commitDue()) return;
     }
     (void)syncDurableIndex();
 }

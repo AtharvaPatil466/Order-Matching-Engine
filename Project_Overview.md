@@ -478,13 +478,13 @@ Open on this commit.
 **Durability**
 - Under GroupCommit (`OrderEngine`'s default since lane pipeline, and the library's) a batch whose write or sync fails is cut whole, and the operations in it stay applied in memory until restart (LOW: contained by the halt freeze, answered Error, and dropped by the restart).
 - The plain journal does not record the volatility dwell start.
-- Only one write-and-fdatasync chain can be outstanding under GroupCommit (`PERF-4`), and `OrderEngine` now runs GroupCommit by default: the workers' step-end syncs take turns on the one journal file, under its mutex.
+- Only one write-and-fdatasync chain can be outstanding under GroupCommit (`PERF-4`). The other workers append while it runs and share the next one <!-- claim:journal-shared-sync -->; on an io_uring build they still wait for it under the journal's mutex.
 - Concurrent synchronous submitters can journal out of apply order (`JOURNAL-8`, library sync mode).
 - `CheckpointEquivalenceTest` does not drive the async cut or the expiry clock.
 - Kill-switch throttle credit is not persisted.
 
 **Order port pipeline (lane pipeline)**
-- Every worker's step-end sync takes the one journal's mutex and syncs under it, so syncs of different workers take turns: more workers do not mean more syncs at once. Moving the sync out from under the mutex, or a journal per worker, is the upgrade.
+- All workers share one journal file and one sync at a time. The sync runs outside the journal's mutex, so more workers mean more records per sync, not more syncs at once. A journal per worker is the next step, and would need a rule for the order of records across files.
 - A session's answers are in request order, so a session whose requests span workers waits for its slowest (head-of-line); a report may pass a later request's answer.
 - The kill switch still waits on the event thread for every worker to drain.
 - With `--report-store`, the store's sync now overlaps the next request's journal sync, and on the disks measured the two contend: on the Mac measured a lockstep client with the store still waits about two syncs per order, as before, and under `--journal-sync immediate` a pipelining one is slower than before (Runbook §8).

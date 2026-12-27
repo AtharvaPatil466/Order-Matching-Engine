@@ -985,6 +985,12 @@ set_tests_properties(JournalSubmitFailureTest PROPERTIES TIMEOUT 60 LABELS "proj
 # SIGKILL: all 40 restored — async (OrderEngine's GroupCommit(64)) via the
 # worker idle path, and a sync engine behind TcpGateway via its event loop.
 # Ports 29100-29109.
+add_executable(JournalSyncOutsideLockTest JournalSyncOutsideLockTest.cpp)
+target_link_libraries(JournalSyncOutsideLockTest PRIVATE OrderMatcher)
+enable_assertions(JournalSyncOutsideLockTest)
+add_test(NAME JournalSyncOutsideLockTest COMMAND JournalSyncOutsideLockTest)
+set_tests_properties(JournalSyncOutsideLockTest PROPERTIES TIMEOUT 60 LABELS "project;recovery")
+
 add_executable(JournalCommitDelayTest JournalCommitDelayTest.cpp)
 target_link_libraries(JournalCommitDelayTest PRIVATE OrderMatcher)
 enable_assertions(JournalCommitDelayTest)

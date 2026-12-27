@@ -526,10 +526,11 @@ public:
     // request's journal appends have returned. What the request produced is
     // released to clients from here (TcpGateway::enableExecutionReports), so
     // nothing reaches anyone ahead of the entry behind it. Set before
-    // startAsync; unset costs one test per request.
-    void setStepEndHook(std::function<void(size_t threadIndex)> fn) {
-        stepEndHook_ = std::move(fn);
-    }
+    // startAsync and after enableJournal; unset costs one test per request.
+    // The hook must sync what it releases (syncJournalForReports) within a
+    // bounded number of steps: with one set, a worker's appends do not commit
+    // by count or age (Journal::commitOnlyWhenAsked).
+    void setStepEndHook(std::function<void(size_t threadIndex)> fn);
 
     // ── Records and reports ─────────────────────────────────────────────────
     // Every event a worker emits is caused by a journal record; these name it,
@@ -550,8 +551,9 @@ public:
     // Every record up to this index is on stable storage, as far as the step
     // ends that synced know. Any thread.
     uint64_t durableIndex() const { return durableIndex_.load(std::memory_order_acquire); }
-    // Sync the journal and bring durableIndex() to its end. Any thread. False: a
-    // cut-short write (a fault point) left some of it to be tried again.
+    // Sync every record appended before the call and bring durableIndex() to
+    // them. Any thread; other writers append meanwhile, except on io_uring.
+    // False: a cut-short write (a fault point) left some to be tried again.
     bool syncDurableIndex();
     // The record at which worker `w` may still emit: its current step's first
     // (for a control request, its latest, everything before which has been

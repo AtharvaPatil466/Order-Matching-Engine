@@ -1355,7 +1355,9 @@ any of it is sent. A client sending one order at a time waits for one journal
 sync per answer and gets its reports a store sync later; its next order's
 journal sync runs while that store sync does, and a disk that serializes the
 two makes it wait. Orders in flight together share syncs. A session with 256
-answers waiting is not read until half have gone out.
+answers waiting is not read until half have gone out. If its connection is reset
+meanwhile it is dropped at once; a client that only ended its sending side keeps
+its session, and its answers, until it is read again.
 
 `benchmarks/ReportStoreBenchmark DIR OrderEngine [-- extra flags]` measures it
 on your disk. What it printed on two (2026-12-22; IOCs against a resting sell,

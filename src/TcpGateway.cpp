@@ -279,6 +279,8 @@ void TcpGateway::removeFromEventLoop(int fd) {
 
 void TcpGateway::addWriteToEventLoop(int fd) {
 #ifdef USE_KQUEUE
+    if (auto it = clients_.find(fd); it != clients_.end() && it->second.readsPaused)
+        return;   // registered already (setReadInterest)
     struct kevent ev;
     EV_SET(&ev, fd, EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, nullptr);
     kevent(evFd_, &ev, 1, nullptr, 0, nullptr);
@@ -299,6 +301,8 @@ void TcpGateway::addWriteToEventLoop(int fd) {
 
 void TcpGateway::removeWriteFromEventLoop(int fd) {
 #ifdef USE_KQUEUE
+    if (auto it = clients_.find(fd); it != clients_.end() && it->second.readsPaused)
+        return;   // stays until the reads resume (setReadInterest)
     struct kevent ev;
     EV_SET(&ev, fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
     kevent(evFd_, &ev, 1, nullptr, 0, nullptr);
@@ -315,13 +319,25 @@ void TcpGateway::removeWriteFromEventLoop(int fd) {
 
 // Stop or start taking a session's frames. Its bytes wait in the kernel, so
 // TCP slows the client as it did when each request was answered before the
-// next was read. A paused session's disconnect is seen when it resumes.
+// next was read. A connection that is gone (reset, or closed at both ends) is
+// still seen: epoll reports that whatever it was asked for, and on kqueue the
+// write side does. A client that has only ended its sending side may be waiting
+// for its answers, so that is not looked for; it is found when reads resume. A
+// client that closed looks the same until something is sent to it.
 void TcpGateway::setReadInterest(int fd, ClientState& state, bool on) {
     state.readsPaused = !on;
 #ifdef USE_KQUEUE
     struct kevent ev;
     EV_SET(&ev, fd, EVFILT_READ, on ? EV_ENABLE : EV_DISABLE, 0, 0, nullptr);
     kevent(evFd_, &ev, 1, nullptr, 0, nullptr);
+    // Paused: EV_CLEAR, as an idle socket is always writable. Deleted first,
+    // since a filter already there would keep its own mode.
+    EV_SET(&ev, fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+    kevent(evFd_, &ev, 1, nullptr, 0, nullptr);
+    if (!on || !state.writeBuf.empty()) {
+        EV_SET(&ev, fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | (on ? 0 : EV_CLEAR), 0, 0, nullptr);
+        kevent(evFd_, &ev, 1, nullptr, 0, nullptr);
+    }
 #elif defined(USE_EPOLL)
     struct epoll_event ev{};
     ev.events = (on ? static_cast<uint32_t>(EPOLLIN) : 0u) | (state.writeArmed ? EPOLLOUT : 0u);

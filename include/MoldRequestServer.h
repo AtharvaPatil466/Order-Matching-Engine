@@ -18,10 +18,13 @@
 // It is a UDP amplifier: a 20-byte request with a spoofed source makes the
 // server send up to `maxReplay` messages at whoever the source names. So:
 // at most `maxReplay` messages per request (a client that needs more asks
-// again from the next number it lacks), a token bucket per source address and
-// one for the whole server (an over-budget request is dropped, not answered),
-// and loopback unless the caller binds elsewhere (Rule 13.8 says what an
-// operator does before binding a routable address).
+// again from the next number it lacks), a budget of bytes per source address
+// and one for the whole server (MoldRequestLimits; an over-budget request is
+// dropped, not answered), and loopback unless the caller binds elsewhere. The
+// budgets bound what a forger can have sent, no more: a forged source spends
+// the budget of the address it names, and enough of them spend the server's,
+// so honest subscribers go unanswered. Rule 13.8 says what an operator does
+// before binding a routable address.
 //
 // Threading: one thread of its own receives and answers on its own socket, so
 // a burst of requests never runs on the feed's publishing thread. The journal
@@ -33,8 +36,10 @@
 #include "MoldUDP64.h"
 #include "RateLimiter.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <netinet/in.h>
@@ -46,20 +51,82 @@
 
 namespace OrderMatcher {
 
+// The budgets count datagrams of at most the MTU (1472 bytes of UDP payload),
+// so N datagrams a second is at most N * 1472 bytes a second.
+//
+// The defaults, worked out for a subscriber that lost the whole in-memory
+// window of 65536 messages: 256 requests of 256 messages, each charged 10
+// datagrams (27 of the longest messages fit in one), so 2560 datagrams. The
+// first 512 come from the burst and the rest at 512 a second: 4 s. A gap of up
+// to 13000 messages is inside the burst and waits for nothing.
 struct MoldRequestLimits {
     // Messages answered per request. The SoupBinTCP service serves 1024
     // (ITCH_RETRANSMIT_MAX_REPLAY) because a TCP peer has proved its address;
-    // a UDP source has not, so this is smaller: ~6 full datagrams per 20-byte
-    // request.
+    // a UDP source has not, so this is smaller.
     uint16_t maxReplay      = 256;
-    uint64_t perSourceRate  = 20;    // requests/s per source IPv4 address
-    uint64_t perSourceBurst = 40;
-    uint64_t globalRate     = 200;   // requests/s for the whole server
-    uint64_t globalBurst    = 400;
-    // Distinct sources tracked at once. Spoofed sources are free, so the
-    // table is bounded: when full it is cleared (the global bucket still
-    // bounds the total).
+    // Datagrams/s and burst per source IPv4 address: 0.75 MB/s (6 Mbit/s) at
+    // most toward any one address. A burst below one answer's charge refuses
+    // every request that long.
+    uint64_t perSourceRate  = 512;
+    uint64_t perSourceBurst = 512;
+    // For the whole server, four such subscribers at once: 3 MB/s (24 Mbit/s).
+    uint64_t globalRate     = 2048;
+    uint64_t globalBurst    = 2048;
+    // Distinct sources tracked at once: forged ones are free, so the table is
+    // bounded. More than the server's budget can leave part-spent at one time,
+    // so by default there is always room for a new source.
     size_t   maxSources     = 4096;
+};
+
+// What a request for `count` messages is charged: the datagrams its answer
+// needs if every message is the longest the journal takes. Charged before the
+// journal is read, so an over-budget request costs it nothing, and in full for
+// numbers it turns out not to hold. (A range with a hole in it can take one
+// datagram more: a new packet starts after the hole.)
+inline uint64_t moldAnswerDatagrams(uint16_t count, size_t mtu = MOLD_DEFAULT_MTU) {
+    const size_t perDatagram =
+        std::max<size_t>(1, (mtu - MOLD_HEADER_BYTES) / (2 + MOLD_STORE_MAX_PAYLOAD));
+    return (count + perDatagram - 1) / perDatagram;
+}
+
+// Who may still be sent how much. One thread; every `nowNs` is one monotonic
+// clock's.
+class MoldRequestBudget {
+public:
+    MoldRequestBudget(const MoldRequestLimits& limits, uint64_t nowNs)
+        : limits_(limits), global_(limits.globalRate, limits.globalBurst, nowNs) {}
+
+    // Spends `datagrams` of the source's budget and of the server's: both, or
+    // neither when either is short.
+    bool allow(uint32_t source, uint64_t datagrams, uint64_t nowNs) {
+        auto it = perSource_.find(source);
+        if (it == perSource_.end()) {
+            if (perSource_.size() >= limits_.maxSources && !dropRefilled(nowNs)) return false;
+            it = perSource_.emplace(source, TokenBucket(limits_.perSourceRate,
+                                                        limits_.perSourceBurst, nowNs)).first;
+        }
+        TokenBucket& own = it->second;
+        own.tryConsume(nowNs, 0);
+        return own.availableTokens() >= datagrams && global_.tryConsume(nowNs, datagrams) &&
+               own.tryConsume(nowNs, datagrams);
+    }
+
+    size_t sources() const { return perSource_.size(); }
+
+private:
+    // Forget the sources whose budget is whole again: a new entry would say the
+    // same. Never one that has spent something, or a flood of forged sources
+    // would hand it a new budget. False if that made no room.
+    bool dropRefilled(uint64_t nowNs) {
+        return std::erase_if(perSource_, [&](auto& entry) {
+            entry.second.tryConsume(nowNs, 0);
+            return entry.second.availableTokens() == limits_.perSourceBurst;
+        }) > 0;
+    }
+
+    MoldRequestLimits                         limits_;
+    TokenBucket                               global_;
+    std::unordered_map<uint32_t, TokenBucket> perSource_;
 };
 
 class MoldRequestServer {
@@ -67,7 +134,7 @@ public:
     MoldRequestServer(MoldPacketJournal& journal, std::string session,
                       MoldRequestLimits limits = {}, size_t mtu = MOLD_DEFAULT_MTU)
         : journal_(journal), session_(std::move(session)), limits_(limits), mtu_(mtu),
-          global_(limits.globalRate, limits.globalBurst) {
+          budget_(limits, steadyNs()) {
         writeFixedAscii(sessionField_, MOLD_SESSION_BYTES, session_);
     }
 
@@ -142,29 +209,22 @@ private:
             requestsIgnored_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        if (!allow(from.sin_addr.s_addr)) {
+        // A cap of 0 answers one message: replayRange reads a count of 0 as
+        // "to the end of the journal", which would unbound the amplifier.
+        const uint16_t cap   = limits_.maxReplay ? limits_.maxReplay : uint16_t{1};
+        const uint16_t count = std::min(readU16BE(p + 18), cap);
+        if (!budget_.allow(from.sin_addr.s_addr, moldAnswerDatagrams(count, mtu_), steadyNs())) {
             requestsThrottled_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         requestsServed_.fetch_add(1, std::memory_order_relaxed);
-        // A cap of 0 answers one message: replayRange reads a count of 0 as
-        // "to the end of the journal", which would unbound the amplifier.
-        const uint16_t cap   = limits_.maxReplay ? limits_.maxReplay : uint16_t{1};
-        const uint16_t count = readU16BE(p + 18);
-        answer(from, readU64BE(p + 10), count < cap ? count : cap);
+        answer(from, readU64BE(p + 10), count);
     }
 
-    bool allow(uint32_t source) {
-        const uint64_t now = nowNs();
-        auto it = perSource_.find(source);
-        if (it == perSource_.end()) {
-            // ponytail: clear-when-full, not LRU; a flood of spoofed sources
-            // resets every source's burst, and the global bucket still holds.
-            if (perSource_.size() >= limits_.maxSources) perSource_.clear();
-            it = perSource_.emplace(source, TokenBucket(limits_.perSourceRate,
-                                                        limits_.perSourceBurst)).first;
-        }
-        return it->second.tryConsume(now) && global_.tryConsume(now);
+    static uint64_t steadyNs() {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count());
     }
 
     // What the journal holds of [start, start + count), in order, packed into
@@ -204,9 +264,7 @@ private:
     uint16_t              boundPort_{0};
     std::atomic<bool>     running_{false};
     std::thread           thread_;
-    // The server's thread only.
-    TokenBucket                              global_;
-    std::unordered_map<uint32_t, TokenBucket> perSource_;
+    MoldRequestBudget     budget_;   // the server's thread only
 
     std::atomic<uint64_t> requestsServed_{0};
     std::atomic<uint64_t> requestsIgnored_{0};

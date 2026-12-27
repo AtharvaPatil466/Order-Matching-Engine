@@ -102,6 +102,14 @@ ok "compose up: the engine is healthy and 9443 is open"
 
 # ── Order entry: TLS on 9443, and nothing else ───────────────────────────────
 "${CLIENT[@]}" trade localhost 9443 "$DIR/ca.crt" smoke "$SECRET" 100 101
+# The market-data subscriber's container reads the engine's shared-memory ring:
+# the resting sell must reach it as a level added.
+for i in $(seq 30); do
+    if "${COMPOSE[@]}" logs --no-color md-subscriber 2>&1 | grep -q "ADD ASK"; then break; fi
+    [ "$i" -lt 30 ] || fail "md-subscriber heard nothing of the order"
+    sleep 1
+done
+ok "the market-data subscriber heard the order"
 "${CLIENT[@]}" closed localhost 9001
 "${CLIENT[@]}" closed localhost 8080
 

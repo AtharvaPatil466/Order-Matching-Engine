@@ -1160,7 +1160,8 @@ lines leave one engine: they do not cover its failure (§10).
 **Which port is for what.** Subscribers take the live feed at `--itch-dest`.
 An off-the-shelf MoldUDP64 client re-requests a gap at `--itch-request-port`
 (UDP); keep it on loopback, or behind the filtering Rule 13.8 lists, because a
-spoofed request makes it send to someone else. A subscriber on another host
+spoofed request makes it send to someone else, up to 0.75 MB/s, and uses up
+that address's budget. A subscriber on another host
 re-requests at `--itch-retransmit-port` (SoupBinTCP, which also says when a
 range is gone). A subscriber that starts mid-session takes the book at
 `--itch-snapshot-port`. Boot prints each one that runs, where re-requests are
@@ -1201,7 +1202,9 @@ also `itchDatagramsSentB` and `itchSendFailuresB`),
 `--itch-store` `itchStoreFailed` (1: the disk filled and the store stopped,
 below); with `--itch-snapshot-port` `itchSnapshotsServed`; with
 `--itch-request-port` `itchRequestsServed`, `itchRequestsIgnored` (malformed or
-another session), `itchRequestsThrottled`, `itchRequestMessagesResent` and
+another session), `itchRequestsThrottled` (over the budget of bytes per source
+or in all, dropped unanswered: a subscriber far behind, or forged sources if it
+keeps climbing), `itchRequestMessagesResent` and
 `itchRequestSendFailures`. `/prometheus` carries the same names. Also on both:
 the order port's `gatewayReportsDropped`, `gatewaySnapshotsQueued` and
 `gatewayBooksAwaitingResync`: a dropped report is an event the feeds missed,
@@ -1226,8 +1229,10 @@ missing sequence, 8 bytes big-endian; the count, 2 bytes big-endian), and the
 answer comes back to the address and port you sent from, as ordinary
 downstream packets of the same session: feed them through the same sequencer
 as the live feed. At most 256 messages are answered per request (ask again
-from the first number still missing), and a source sending more than 20
-requests a second is ignored. The port is on loopback unless the operator
+from the first number still missing). A request over the server's budget (512
+datagrams a second per source address, 2048 in all) gets no answer either:
+wait a few milliseconds and ask again; all of the last 65536 messages come
+back in about 4 seconds. The port is on loopback unless the operator
 widens it (MatchingRules Rule 13.8 says what must be in place first), so a
 client on another host normally uses the SoupBinTCP port below. MoldUDP64 has
 no "unavailable" answer: if nothing comes back for a number below the feed's
@@ -2094,7 +2099,8 @@ and set `OB_ADMIN_PUBLISH` if it runs on another host. Then change
 `OB_ADMIN_TOKEN`: the old one crossed the network unencrypted.
 
 `scripts/compose_smoke.sh` runs this deployment with a throwaway certificate and
-credentials, trades through it and checks what the network can reach; CI runs
+credentials, trades through it, checks that `md-subscriber` heard the order and
+what the network can reach; CI runs
 it (the job "Docker compose end to end").
 
 ### Host tuning

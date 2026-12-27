@@ -10,7 +10,11 @@
 //      datagrams no larger than the MTU.
 //   4. Numbers the journal does not hold are not answered; a hole in the
 //      journal starts a new packet at the next number held.
-//   5. A per-source and a global token bucket drop requests over budget.
+//   5. A budget of datagrams per source and one for the whole server drop
+//      requests over them; the refill takes its clock as an argument. Forged
+//      sources cannot grow the table past its bound or win a spent source a
+//      new budget, and by default a whole 65536-message window comes back in
+//      seconds.
 //   6. Port 0 is read back; a bind address that does not parse refuses start,
 //      for the server and for the feed that runs it.
 
@@ -288,36 +292,108 @@ void test_NumbersNotHeldAreNotAnswered() {
     } END
 }
 
-void test_RateLimitsDropRequestsOverBudget() {
-    TEST(RateLimitsDropRequestsOverBudget) {
-        MoldPacketJournal journal(100);
-        fill(journal, 1, 10);
-        MoldRequestLimits perSource;
-        perSource.perSourceRate  = 1;
-        perSource.perSourceBurst = 3;
-        {
-            MoldRequestServer server(journal, "VENUE", perSource);
-            CHECK(server.start());
-            Udp client;
-            for (int i = 0; i < 10; ++i) CHECK(client.request(server.boundPort(), "VENUE", 1, 1));
-            CHECK(waitFor([&] { return server.requestsServed() + server.requestsThrottled() == 10; }));
-            // Three from the burst, at most one more if a second passed.
-            CHECK(server.requestsServed() >= 3 && server.requestsServed() <= 4);
+constexpr uint64_t kSecond = 1'000'000'000;
+constexpr uint32_t kSubscriber = 1;   // any number does: a source is only a key
+
+void test_EachSourceAndTheServerHaveABudget() {
+    TEST(EachSourceAndTheServerHaveABudget) {
+        MoldRequestLimits limits;
+        limits.perSourceRate  = 10;
+        limits.perSourceBurst = 20;
+        limits.globalRate     = 10;
+        limits.globalBurst    = 50;
+        const uint64_t t0 = kSecond;
+        MoldRequestBudget budget(limits, t0);
+        CHECK(budget.allow(1, 15, t0));
+        CHECK(!budget.allow(1, 6, t0));           // 5 left, and a refusal spends nothing:
+        CHECK(budget.allow(1, 5, t0));            // they are still there
+        CHECK(budget.allow(2, 20, t0));           // another source, another budget
+        CHECK(!budget.allow(3, 11, t0));          // 10 left for the whole server
+        CHECK(budget.allow(3, 10, t0));
+        CHECK(!budget.allow(4, 1, t0));
+        CHECK(!budget.allow(1, 1, t0 + kSecond / 20));   // half a datagram refilled
+        CHECK(budget.allow(1, 10, t0 + kSecond));        // a second's worth, for both
+        CHECK(!budget.allow(1, 1, t0 + kSecond));
+        // However long the silence, no more than the burst.
+        CHECK(!budget.allow(1, 21, t0 + 1000 * kSecond));
+        CHECK(budget.allow(1, 20, t0 + 1000 * kSecond));
+    } END
+}
+
+void test_ForgedSourcesCannotGrowOrResetTheTable() {
+    TEST(ForgedSourcesCannotGrowOrResetTheTable) {
+        MoldRequestLimits limits;
+        limits.maxSources = 64;
+        const uint64_t t0 = kSecond;
+        MoldRequestBudget budget(limits, t0);
+        CHECK(budget.allow(kSubscriber, limits.perSourceBurst, t0));
+        CHECK(!budget.allow(kSubscriber, 1, t0));
+        // Everything the server has left goes to forged sources, and then
+        // many more ask in vain.
+        for (uint32_t forged = 100; forged < 10'000; ++forged) {
+            budget.allow(forged, limits.perSourceBurst / 2, t0);
+            CHECK(budget.sources() <= limits.maxSources);
         }
-        MoldRequestLimits global;
-        global.globalRate  = 1;
-        global.globalBurst = 4;
-        {
-            MoldRequestServer server(journal, "VENUE", global);
-            CHECK(server.start());
-            // Two sources on one host share an address: the global bucket is
-            // what binds here, and it binds across sources.
-            Udp a, b;
-            for (int i = 0; i < 4; ++i) CHECK(a.request(server.boundPort(), "VENUE", 1, 1));
-            for (int i = 0; i < 4; ++i) CHECK(b.request(server.boundPort(), "VENUE", 1, 1));
-            CHECK(waitFor([&] { return server.requestsServed() + server.requestsThrottled() == 8; }));
-            CHECK(server.requestsServed() >= 4 && server.requestsServed() <= 5);
+        CHECK(!budget.allow(kSubscriber, 1, t0));
+
+        // A table full of sources that have spent something takes no new one,
+        // until one of them has its whole budget back.
+        limits.maxSources = 2;
+        MoldRequestBudget full(limits, t0);
+        CHECK(full.allow(1, 1, t0));
+        CHECK(full.allow(2, limits.perSourceBurst, t0));
+        CHECK(!full.allow(3, 1, t0));
+        CHECK(full.allow(3, 1, t0 + kSecond / 10));   // 1's is back, 2's is not
+        CHECK(full.sources() == 2);
+        CHECK(!full.allow(2, limits.perSourceBurst, t0 + kSecond / 10));
+    } END
+}
+
+void test_ByDefaultAWholeWindowComesBackInSeconds() {
+    TEST(ByDefaultAWholeWindowComesBackInSeconds) {
+        const MoldRequestLimits limits;
+        const uint64_t t0 = kSecond;
+        uint64_t now = t0;
+        MoldRequestBudget budget(limits, t0);
+        // One subscriber that lost everything the in-memory journal holds and
+        // asks again 10 ms after each request that got no answer.
+        for (uint32_t got = 0; got < 65536; got += limits.maxReplay) {
+            while (!budget.allow(kSubscriber, moldAnswerDatagrams(limits.maxReplay), now)) {
+                now += kSecond / 100;
+                CHECK(now - t0 <= 5 * kSecond);
+            }
         }
+        // And a gap of ten thousand messages without waiting at all.
+        MoldRequestBudget fresh(limits, t0);
+        for (uint32_t got = 0; got < 10'000; got += limits.maxReplay)
+            CHECK(fresh.allow(kSubscriber, moldAnswerDatagrams(limits.maxReplay), t0));
+    } END
+}
+
+void test_RequestsOverBudgetGetNoAnswer() {
+    TEST(RequestsOverBudgetGetNoAnswer) {
+        // The longest messages a journal takes: the most datagrams an answer needs.
+        MoldPacketJournal journal(256);
+        for (uint64_t s = 1; s <= 256; ++s) {
+            uint8_t msg[MOLD_STORE_MAX_PAYLOAD] = {};
+            writeU64BE(msg, s);
+            journal.record(s, msg, sizeof msg);
+        }
+        MoldRequestLimits limits;
+        limits.perSourceRate  = 0;                // no refill: what is spent is spent
+        limits.perSourceBurst = 2 * moldAnswerDatagrams(256);
+        MoldRequestServer server(journal, "VENUE", limits);
+        CHECK(server.start());
+        Udp client;
+        for (int i = 0; i < 10; ++i)
+            CHECK(client.request(server.boundPort(), "VENUE", 1, 65535));
+        CHECK(waitFor([&] { return server.requestsServed() + server.requestsThrottled() == 10; }));
+        CHECK(server.requestsServed() == 2);
+        CHECK(server.requestsThrottled() == 8);
+        CHECK(server.messagesResent() == 2 * 256);
+        // The two answers used exactly what they were charged, and no datagram
+        // left for the eight.
+        CHECK(server.packetsResent() + server.sendFailures() == limits.perSourceBurst);
     } END
 }
 
@@ -354,7 +430,10 @@ int main() {
     test_MalformedRequestsAreIgnored();
     test_AnswerIsCappedAndPackedToTheMtu();
     test_NumbersNotHeldAreNotAnswered();
-    test_RateLimitsDropRequestsOverBudget();
+    test_EachSourceAndTheServerHaveABudget();
+    test_ForgedSourcesCannotGrowOrResetTheTable();
+    test_ByDefaultAWholeWindowComesBackInSeconds();
+    test_RequestsOverBudgetGetNoAnswer();
     test_EphemeralPortAndBadBindRefuses();
     std::cout << tests_passed << " passed, " << tests_failed << " failed\n";
     return tests_failed == 0 ? 0 : 1;

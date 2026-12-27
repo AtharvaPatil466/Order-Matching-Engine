@@ -1175,7 +1175,11 @@ latest arrival take its slot, which put it ahead of everything parked after the 
 queue as they arrived. Any
 market-order remainder is cancelled after the cross rather than left resting — a market order
 is auction-only and does not get to become a limit at the clearing price. Unfilled `LOC`
-orders are cancelled likewise (`cancelLocOrders()`).
+orders are cancelled likewise (`cancelLocOrders()`), last released first: the list is drained
+from its tail, and a `LOC` that left it early had its slot taken by the then last. That order
+reaches no match, but it numbers the cancels, and it is part of what replay reproduces: a journal
+holds the cross, not the cancels it causes, so changing the order would renumber the execution
+reports a restart or a standby on another build makes again from the same journal.
 
 An `MOC` / `LOC` sent before the close waits in `onCloseOrders_` until the book enters
 `AuctionClose`. On an engine with no session end scheduled (`setSessionEndScheduled`, Rule 8.5:

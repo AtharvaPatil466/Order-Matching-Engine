@@ -2194,14 +2194,19 @@ missing" is UDP on loopback, which may drop under load, and is not judged.
 | Run | Build | Outcome |
 |---|---|---|
 | 2026-12-24, planned for 24.5 h | dde8052, Linux container on an Apple laptop, 200 requests/s | **Cut short at 17.6 h, no verdict:** the laptop shut down. Until then 12.6 million requests, no error, no loss counter above 0, and four kill -9 restarts with no acked order's report lost. The end-of-run checks never ran |
+| 2026-12-25, planned for 24.5 h | c325840, the same laptop, 100 requests/s, no session schedule | **Cut short at 11.0 h, no verdict:** the laptop's battery ran out. Until then 3.9 million requests, no error, no loss counter above 0, no ITCH gap, and two kill -9 restarts (order port ready in 0.3 and 0.4 s) with no acked order's report lost. RSS rose from 60 to 76 MB, no more than the report store's index needs (4 bytes a report). The container's clock jumped 13 h during the warm-up, and other tests on the laptop loaded it for a few minutes. The end-of-run checks never ran |
 
-After that shutdown a copy of the files was opened with `c325840`: it replayed
+No run has reached 24 hours yet.
+
+After the first shutdown a copy of the files was opened with `c325840`: it replayed
 219,690 of 219,690 journal records and held 13,968,360 reports, with nothing
 refused. That is one unplanned stop, not a power-cut test: what the clients had
-last been told was not kept, so nothing was compared with it.
+last been told was not kept, so nothing was compared with it. A copy of the
+second run's files recovered the same way: 9,376 of 9,376 records, 4,408,745
+reports held, a clean stop after.
 
 **How long a restart takes** grows with the stores, because it reads and checks
-every record in them. The files above (5.1 GB of reports, 1.0 GB of ITCH) took
+every record in them. The first run's files (5.1 GB of reports, 1.0 GB of ITCH) took
 3.1 to 3.6 s to an open order port in the same container. The run's own build
 had no CRC instructions (docs/BUILD.md) and took 53.5 s. Reading the report
 store alone takes 1.4 to 2.5 s there, so beyond this the disk's read speed

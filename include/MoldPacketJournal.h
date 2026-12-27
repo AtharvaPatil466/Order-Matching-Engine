@@ -320,11 +320,11 @@ private:
         }
 
         std::vector<Entry> range;
-        for (const auto& e : entries_) {
-            if (e.seq < startSeq) continue;
-            if (e.seq > lastWanted) break;
-            range.push_back(e);
-        }
+        // By binary search: this runs under the lock the publishing thread
+        // records through, and a request may cost no more than its answer.
+        auto it = std::lower_bound(entries_.begin(), entries_.end(), startSeq,
+                                   [](const Entry& e, uint64_t seq) { return e.seq < seq; });
+        for (; it != entries_.end() && it->seq <= lastWanted; ++it) range.push_back(*it);
         return range;
     }
 

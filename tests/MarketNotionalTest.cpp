@@ -2,10 +2,11 @@
 //
 // A Market or stop order carries no limit, so every notional cap read its price
 // as 0 and let it through at any size. It is now valued at the highest price it
-// can trade at: a buy at the collar, a sell at the touch; a stop from its trigger;
-// the reference price where there is no collar, or, for a buy, what the resting
-// asks would charge for its size if that is more. An order with no price to be
-// valued at is refused by a cap, not waved through.
+// can trade at: a buy at the collar, a sell at the touch; a stop from its trigger,
+// or as a market order if that is more and the last print already reached it; the
+// reference price where there is no collar, or, if that is more, what the resting
+// asks would charge a buy for its size and the best bid for a sell. An order with
+// no price to be valued at is refused by a cap, not waved through.
 
 #include "MatchingEngine.h"
 #include "OrderBook.h"
@@ -95,16 +96,19 @@ void restLadder(OrderBook& b) {
     (void)b.addOrder(3, kMaker, Side::Sell, 12'000, 1000, OrderType::Iceberg, 0, 100);
 }
 
-// A buy of kLots passes a cap of `value` and is refused one below it.
-void expectLadderBuyCosts(Price value, OrderType type,
-                          const std::function<void(OrderBook&)>& prepare) {
+// An order for kLots passes a cap of `value` and is refused one below it.
+void expectLotsValuedAt(Price value, OrderType type,
+                        const std::function<void(OrderBook&)>& prepare,
+                        Side side = Side::Buy, Price stopPrice = 0, Price stopLimitPrice = 0) {
+    SCOPED_TRACE(value);
     for (const Price cap : {value - 1, value}) {
         OrderBook b(kSym);
         prepare(b);
         RiskLimits limits;
         limits.maxOrderNotional = cap;
         b.setRiskLimits(kTrader, limits);
-        const AddOrderResult r = b.addOrder(9, kTrader, Side::Buy, 0, kLots, type);
+        const AddOrderResult r = b.addOrder(9, kTrader, side, 0, kLots, type, stopPrice, 0,
+                                            TimeInForce::GTC, 0, stopLimitPrice);
         EXPECT_EQ(std::holds_alternative<OrderId>(r), cap == value) << "cap " << cap;
         if (const auto* why = std::get_if<RejectReason>(&r)) {
             EXPECT_EQ(*why, RejectReason::RiskLimitBreached);
@@ -113,13 +117,13 @@ void expectLadderBuyCosts(Price value, OrderType type,
 }
 
 TEST(BookNotional, UncollaredBuyPaysForEveryAskItReaches) {
-    expectLadderBuyCosts(1090, OrderType::Market, restLadder);
+    expectLotsValuedAt(1090, OrderType::Market, restLadder);
 }
 
 TEST(BookNotional, UncollaredBuyIsNotPricedByItsOwnAsks) {
     // The trader's own 1,000 at 1.00 never fill it: under CancelResting the sweep
     // removes them and goes on to the asks behind.
-    expectLadderBuyCosts(1090, OrderType::Market, [](OrderBook& b) {
+    expectLotsValuedAt(1090, OrderType::Market, [](OrderBook& b) {
         b.setMarketProtectionPct(0.0);
         b.setSTPMode(kTrader, STPMode::CancelResting);
         (void)b.addOrder(8, kTrader, Side::Sell, kLow, kLots, OrderType::Limit);
@@ -129,7 +133,7 @@ TEST(BookNotional, UncollaredBuyIsNotPricedByItsOwnAsks) {
 
 TEST(BookNotional, UncollaredBuyIsNotPricedByAnExpiredAsk) {
     uint64_t now = 100;
-    expectLadderBuyCosts(1090, OrderType::Market, [&](OrderBook& b) {
+    expectLotsValuedAt(1090, OrderType::Market, [&](OrderBook& b) {
         now = 100;
         b.setExpiryHooks([&now] { return now; }, {});
         (void)b.addOrder(8, kMaker, Side::Sell, kLow, kLots, OrderType::Limit, 0, 0,
@@ -141,7 +145,7 @@ TEST(BookNotional, UncollaredBuyIsNotPricedByAnExpiredAsk) {
 
 TEST(BookNotional, UncollaredBuyIsNeverValuedBelowTheReference) {
     // 400 asked at 0.50 under a reference of 1.00: the 1,000 are still worth 1,000.
-    expectLadderBuyCosts(1000, OrderType::Market, [](OrderBook& b) {
+    expectLotsValuedAt(1000, OrderType::Market, [](OrderBook& b) {
         b.setMarketProtectionPct(0.0);
         b.setReferencePrice(kLow);
         (void)b.addOrder(1, kMaker, Side::Sell, kLow / 2, 400, OrderType::Limit);
@@ -150,11 +154,100 @@ TEST(BookNotional, UncollaredBuyIsNeverValuedBelowTheReference) {
 
 // A cross prints at one price, so the whole order would pay the deepest level's.
 TEST(BookNotional, UncollaredBuyForACrossPaysOnePrice) {
-    expectLadderBuyCosts(1200, OrderType::MOC, restLadder);
-    expectLadderBuyCosts(1200, OrderType::Market, [](OrderBook& b) {
+    expectLotsValuedAt(1200, OrderType::MOC, restLadder);
+    expectLotsValuedAt(1200, OrderType::Market, [](OrderBook& b) {
         restLadder(b);
         b.setTradingState(TradingState::AuctionOpen);
     });
+}
+
+// ─── Collar off: a sell can trade at the best bid ───────────────────────────
+
+TEST(BookNotional, UncollaredSellAtTheBestBidOrTheReferenceIfHigher) {
+    for (const auto& [bid, value] : {std::pair<Price, Price>{12'000, 1200}, {8'000, 1000}}) {
+        for (const OrderType type : {OrderType::Market, OrderType::MOC}) {
+            expectLotsValuedAt(value, type, [bid = bid](OrderBook& b) {
+                b.setMarketProtectionPct(0.0);
+                b.setReferencePrice(kLow);
+                (void)b.addOrder(1, kMaker, Side::Buy, bid, kLots, OrderType::Limit);
+            }, Side::Sell);
+        }
+    }
+}
+
+// ─── A stop or MIT the last print already reached ───────────────────────────
+// It is parked, and the next order through the book elects it, as a market order.
+
+void printAt(OrderBook& b, Price px) {
+    b.setCircuitBreakerThreshold(1e9);
+    (void)b.addOrder(101, kMaker, Side::Sell, px, 1, OrderType::Limit);
+    (void)b.addOrder(102, 2, Side::Buy, px, 1, OrderType::Limit);
+}
+
+void restLadderAfterAPrint(OrderBook& b) { printAt(b, kLow); restLadder(b); }
+
+void restBidAfterAPrint(OrderBook& b) {
+    printAt(b, kLow);
+    (void)b.addOrder(1, kMaker, Side::Buy, 12'000, kLots, OrderType::Limit);
+}
+
+TEST(BookNotional, StopBuyThroughItsTriggerPaysWhatTheAsksCharge) {
+    expectLotsValuedAt(1090, OrderType::Stop, restLadderAfterAPrint, Side::Buy, 1);
+    expectLotsValuedAt(1090, OrderType::Stop, restLadderAfterAPrint, Side::Buy, kLow);   // at it
+    expectLotsValuedAt(1050, OrderType::Stop, [](OrderBook& b) {   // collar on
+        printAt(b, kLow);
+        (void)b.addOrder(1, kMaker, Side::Sell, kLow, kLots, OrderType::Limit);
+    }, Side::Buy, 1);
+}
+
+TEST(BookNotional, MitBuyThroughItsTriggerPaysWhatTheAsksCharge) {
+    expectLotsValuedAt(1090, OrderType::MIT, restLadderAfterAPrint, Side::Buy, kLow);
+    // Never below its trigger, which is how replay values it.
+    expectLotsValuedAt(1300, OrderType::MIT, restLadderAfterAPrint, Side::Buy, 13'000);
+}
+
+TEST(BookNotional, SellThroughItsTriggerIsValuedAtTheBestBid) {
+    for (const bool collarOn : {true, false}) {
+        const auto prepare = [collarOn](OrderBook& b) {
+            if (!collarOn) b.setMarketProtectionPct(0.0);
+            restBidAfterAPrint(b);
+        };
+        expectLotsValuedAt(1200, OrderType::MIT, prepare, Side::Sell, 1);
+        expectLotsValuedAt(1200, OrderType::Stop, prepare, Side::Sell, kLow);
+        expectLotsValuedAt(1300, OrderType::Stop, prepare, Side::Sell, 13'000);
+    }
+}
+
+TEST(BookNotional, NotYetReachedItIsStillValuedFromItsTrigger) {
+    expectLotsValuedAt(1001, OrderType::Stop, restLadderAfterAPrint, Side::Buy, kLow + 10);
+    expectLotsValuedAt(999, OrderType::MIT, restLadderAfterAPrint, Side::Buy, kLow - 10);
+    expectLotsValuedAt(999, OrderType::Stop, restBidAfterAPrint, Side::Sell, kLow - 10);
+    expectLotsValuedAt(1001, OrderType::MIT, restBidAfterAPrint, Side::Sell, kLow + 10);
+}
+
+TEST(BookNotional, StopLimitThroughItsTriggerIsStillBoundedByItsLimit) {
+    expectLotsValuedAt(1050, OrderType::StopLimit, restLadderAfterAPrint, Side::Buy, 1, 10'500);
+}
+
+// The valuation is what the order then pays, not an estimate of its own.
+TEST(BookNotional, AStopThroughItsTriggerPaysWhatItWasValuedAt) {
+    OrderBook b(kSym);
+    restLadderAfterAPrint(b);
+    const Price unit = b.notionalPrice(kTrader, Side::Buy, OrderType::Stop, 0, kLots, 1, 0, 0);
+    struct Paid : EventListener {
+        __int128 cost = 0;
+        void onTrade(const Trade& t) override {
+            if (t.buyOrderId == 9) cost += static_cast<__int128>(t.price) * t.quantity;
+        }
+    } paid;
+    b.setEventListener(&paid);
+    ASSERT_TRUE(std::holds_alternative<OrderId>(
+        b.addOrder(9, kTrader, Side::Buy, 0, kLots, OrderType::Stop, 1)));
+    EXPECT_NE(b.getOrder(9), nullptr) << "it traded on arrival";
+    (void)b.addOrder(10, 2, Side::Buy, 1, 1, OrderType::Limit);   // prints nothing, elects it
+    EXPECT_EQ(b.getOrder(9), nullptr);
+    EXPECT_EQ(paid.cost, static_cast<__int128>(unit) * kLots);
+    b.setEventListener(nullptr);
 }
 
 TEST(BookNotional, MocIsValuedLikeAMarketOrder) {
@@ -263,6 +356,22 @@ TEST_P(EngineNotional, FatFingerCapValuesAStopFromItsTrigger) {
     expectRefused(stopBuy(2), 2, RejectReason::FatFingerReject);
 }
 
+TEST_P(EngineNotional, FatFingerCapValuesAStopThroughItsTriggerAsAMarketOrder) {
+    restSell(4);
+    ASSERT_TRUE(engine.submitOrder(kSym, 5, 2, Side::Buy, kPx, kQty, OrderType::Limit)
+                    .isAccepted());   // prints at kPx
+    restSell();
+    engine.waitForDrain();
+    engine.setFatFingerLimits(kSym, 0, 0.0, 1049);
+    expectRefused(engine.submitOrder(kSym, 2, kTrader, Side::Buy, 0, kQty, OrderType::Stop, 1), 2,
+                  RejectReason::FatFingerReject);
+    engine.setFatFingerLimits(kSym, 0, 0.0, 1050);
+    EXPECT_TRUE(engine.submitOrder(kSym, 3, kTrader, Side::Buy, 0, kQty, OrderType::Stop, 1)
+                    .isAccepted());
+    engine.waitForDrain();
+    EXPECT_NE(engine.getOrderBook(kSym)->getOrder(3), nullptr);
+}
+
 TEST_P(EngineNotional, FatFingerCapAdmitsWhatFits) {
     engine.setFatFingerLimits(kSym, 0, 0.0, 1050);
     restSell(1);
@@ -357,6 +466,67 @@ TEST(EngineNotionalReplay, AnOrderAdmittedAtTheReferencePriceReplays) {
     (void)restarted.submitOrder(kSym, 4, kMaker, Side::Sell, 3 * kLow, kLots, OrderType::Limit);
     EXPECT_EQ(restarted.submitOrder(kSym, 5, kTrader, Side::Buy, 0, kLots, OrderType::Market)
                   .rejectReason, RejectReason::RiskLimitBreached);
+    restarted.stop();
+    std::filesystem::remove(path);
+}
+
+// The same for a stop the last print had already reached, valued from its trigger
+// then, and a sell with no collar, valued at the reference. The caps are the ones
+// the old valuation passed; what the orders are worth now is more.
+TEST(EngineNotionalReplay, StopsAndSellsAdmittedAtTheirOldValueReplay) {
+    const std::string path = uniqueTempPath("stop_notional_replay") + ".wal";
+    const auto book = [](MatchingEngine& e) {
+        e.addSymbol(kSym);
+        e.getOrderBook(kSym)->setMarketProtectionPct(0.0);
+        e.getOrderBook(kSym)->setCircuitBreakerThreshold(1e9);
+    };
+    constexpr ParticipantId kStopTrader = 8;
+    const auto stopBuy = [](MatchingEngine& e, OrderId id) {
+        return e.submitOrder(kSym, id, kStopTrader, Side::Buy, 0, kLots, OrderType::Stop, 1);
+    };
+    const auto mitSell = [](MatchingEngine& e, OrderId id) {
+        return e.submitOrder(kSym, id, kStopTrader, Side::Sell, 0, kLots, OrderType::MIT, 1);
+    };
+    const auto marketSell = [](MatchingEngine& e, OrderId id) {
+        return e.submitOrder(kSym, id, kTrader, Side::Sell, 0, kLots, OrderType::Market);
+    };
+    {
+        MatchingEngine old;   // no cap, as above
+        book(old);
+        ASSERT_TRUE(old.enableJournal(path, Journal::SyncPolicy::GroupCommit));
+        old.start();
+        (void)old.submitOrder(kSym, 1, kMaker, Side::Sell, kLow, 1, OrderType::Limit);
+        (void)old.submitOrder(kSym, 2, 2, Side::Buy, kLow, 1, OrderType::Limit);
+        (void)old.submitOrder(kSym, 3, kMaker, Side::Buy, 2 * kLow, kLots, OrderType::Limit);
+        ASSERT_TRUE(marketSell(old, 4).isAccepted());
+        ASSERT_TRUE(stopBuy(old, 5).isAccepted());
+        ASSERT_TRUE(mitSell(old, 6).isAccepted());
+        old.stop();
+    }
+    MatchingEngine restarted;
+    book(restarted);
+    RiskLimits limits;
+    limits.maxOrderNotional = 1000;   // the reference's value
+    restarted.setRiskLimits(kSym, kTrader, limits);
+    limits.maxOrderNotional = 1;      // the trigger's: far below even the reference's
+    restarted.setRiskLimits(kSym, kStopTrader, limits);
+    ASSERT_TRUE(restarted.enableJournal(path, Journal::SyncPolicy::GroupCommit));
+    restarted.replayJournal();
+    EXPECT_EQ(restarted.replayRefusals(), 0u);
+    OrderBook& b = *restarted.getOrderBook(kSym);
+    EXPECT_EQ(b.getOrder(3), nullptr) << "the market sell did not replay";
+    EXPECT_NE(b.getOrder(5), nullptr) << "the stop did not replay";
+    EXPECT_NE(b.getOrder(6), nullptr) << "the MIT did not replay";
+
+    // Live again, each is refused at what it is worth.
+    restarted.start();
+    restarted.cancelOrder(kSym, 5);
+    restarted.cancelOrder(kSym, 6);
+    (void)restarted.submitOrder(kSym, 7, kMaker, Side::Buy, 2 * kLow, kLots, OrderType::Limit);
+    EXPECT_EQ(marketSell(restarted, 8).rejectReason, RejectReason::RiskLimitBreached);
+    EXPECT_EQ(mitSell(restarted, 9).rejectReason, RejectReason::RiskLimitBreached);
+    (void)restarted.submitOrder(kSym, 10, kMaker, Side::Sell, 3 * kLow, kLots, OrderType::Limit);
+    EXPECT_EQ(stopBuy(restarted, 11).rejectReason, RejectReason::RiskLimitBreached);
     restarted.stop();
     std::filesystem::remove(path);
 }

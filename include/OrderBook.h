@@ -658,7 +658,8 @@ public:
     // The price a notional cap values an order at (STP-12). A limit-priced order
     // is worth its limit; a Market or trigger order has none, so it is valued at
     // the highest price it can trade at, or, a buy with the collar off, at what
-    // the resting asks charge for `qty` (buySweepPrice). 0 if there is no price
+    // the resting asks charge for `qty` (buySweepPrice); a Stop or MIT at its
+    // trigger, or as a Market order once that is reached. 0 if there is no price
     // to value it at, which a cap refuses. Takes bookLock_ only for those orders,
     // as a sync engine's caller is not the only thread on the book.
     static constexpr bool valuedOffTheBook(OrderType t) {

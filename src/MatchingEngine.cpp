@@ -872,6 +872,8 @@ void MatchingEngine::workerLoop(size_t threadIndex) {
             }
 
             threadStats_[threadIndex].processed.fetch_add(1, std::memory_order_release);
+            // Between two requests the book is whole and nobody holds its lock.
+            if (const OrderBook* book = getOrderBook(req.symbolId)) book->letReadersIn();
             continue;
         }
 
@@ -1694,6 +1696,7 @@ AddOrderResult MatchingEngine::addOrderRecorded(OrderBook& book, const OrderRequ
 }
 
 bool MatchingEngine::cancelJournaledFirst(OrderBook& book, OrderId id, uint64_t& appendOrdinal) {
+    book.letReadersIn();   // a sweep of thousands of these is one request
     if (!journalCancel(id, book.getSymbolId(), appendOrdinal)) return false;
     book.cancelOrder(id);  // its working quantity goes back in the book
     return true;

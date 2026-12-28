@@ -547,6 +547,14 @@ gtest_discover_tests(RiskLedgerTest
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
     PROPERTIES LABELS "project\;risk")
 
+# An admin read of a book waits for its worker's request in progress and no
+# later one, and refuses if the journal halted meanwhile. No timing.
+add_executable(AdminReadHandoverTest AdminReadHandoverTest.cpp)
+target_link_libraries(AdminReadHandoverTest PRIVATE OrderMatcher)
+enable_assertions(AdminReadHandoverTest)
+add_test(NAME AdminReadHandoverTest COMMAND AdminReadHandoverTest)
+set_tests_properties(AdminReadHandoverTest PROPERTIES TIMEOUT 120 LABELS "project;integration")
+
 # AdminServer endpoint integration test (HTTP /prometheus, /health)
 add_executable(AdminServerEndpointsTest AdminServerEndpointsTest.cpp)
 target_link_libraries(AdminServerEndpointsTest PRIVATE OrderMatcher)

@@ -335,6 +335,17 @@ for your replay time.
 | `POST /controls?...` | token | Halts or resumes trading, blocks or unblocks a participant (below, "Stopping trading by hand"). Every endpoint but the two `POST`s is `GET` only |
 | `GET /chaos/order?...` | token + `X-Chaos-Token` | Submits an order. `{"enabled":false}` unless `OB_CHAOS_INJECT=1` and `OB_CHAOS_TOKEN` are set |
 
+`/book`, `/audit`, `/auction` and `/otr` take the lock of the book they read, so
+each waits for the request that book's worker is running, and for no request
+queued behind it: the worker lets a waiting read in before its next one, and
+between two cancels of a kill switch. Under `--journal-sync immediate` that
+request holds the lock across its disk sync, so a read of a busy book takes about
+one sync; an expiry sweep there syncs once per order it expires before a read
+gets in. The admin port serves one request at a time, so `/health` and `/readyz`
+wait behind a read that waits. Each read costs a busy worker the time it takes to
+wake the admin thread: poll these views, do not loop on them. A read that was
+waiting when the journal halted answers 503 like any later one.
+
 Any other path returns the endpoint list. The token goes in an
 `Authorization: Bearer <token>` header; without it every endpoint but `/health`
 and `/readyz` answers 401.

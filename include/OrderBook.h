@@ -678,7 +678,7 @@ public:
     // Takes bookLock_: the admin /otr endpoint calls this from its own thread
     // while the owning worker inserts into participantRisk_ under that lock.
     ParticipantStats getParticipantStats(ParticipantId id) const {
-        std::lock_guard<std::mutex> lock(bookLock_);
+        const auto lock = lockForRead();
         auto* state = participantRisk_.find(OTRKey(id, symbolId_));
         if (state) {
             ParticipantStats stats;
@@ -758,6 +758,22 @@ public:
         std::lock_guard<std::mutex> lock(bookLock_);
         for (const Order* o : peggedOrders_)
             if (o) fn(*o);
+    }
+
+    // The worker lets bookLock_ go for nanoseconds between two requests, so a
+    // reader asleep on it is woken too late, again and again. A reader on another
+    // thread takes the lock with lockForRead(), and the worker calls
+    // letReadersIn() where the book is whole and it holds no lock: if a read is
+    // waiting, it waits until one has the lock. At most one per call, so a
+    // stream of reads cannot hold matching up.
+    bool readerWaiting() const {
+        const uint32_t served = readsServed_.load(std::memory_order_acquire);
+        return readsAsked_.load(std::memory_order_acquire) != served;
+    }
+    void letReadersIn() const {
+        const uint32_t served = readsServed_.load(std::memory_order_acquire);
+        if (readsAsked_.load(std::memory_order_acquire) == served) [[likely]] return;
+        readsServed_.wait(served, std::memory_order_acquire);
     }
 
     // MD-9: run fn() under bookLock_, a consistent cut of the book (the
@@ -1461,6 +1477,16 @@ private:
     // serializes the (infrequent) reader against the writer, which the
     // shared_mutex already did anyway.
     mutable std::mutex bookLock_;
+    // Reads that asked for bookLock_ through lockForRead(), and that got it.
+    mutable std::atomic<uint32_t> readsAsked_{0};
+    mutable std::atomic<uint32_t> readsServed_{0};
+    std::unique_lock<std::mutex> lockForRead() const {
+        readsAsked_.fetch_add(1, std::memory_order_acq_rel);
+        std::unique_lock<std::mutex> lock(bookLock_);
+        readsServed_.fetch_add(1, std::memory_order_acq_rel);
+        readsServed_.notify_all();
+        return lock;
+    }
 
     // Bids: Descending Price (flat array, O(1) best-bid)
     FlatPriceMap bids_;

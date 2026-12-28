@@ -466,8 +466,11 @@ minute
   worker or store sync, or for its own disk writes.
 
 The other books trade on, except while a checkpoint takes its copy: a worker that
-sticks in that moment holds them all. Look at the disk (`dmesg`, `iostat`). If it does not come back,
-stop the engine: `SIGTERM`, exit code 1 after a minute as above, or `kill -9`, to the
+sticks in that moment holds them all. **A kill switch does not get past a stuck
+worker:** it cancels on every other worker's books at once, but its answer waits for
+all of them, and until it has it the order port answers nobody (with
+`POST /controls?block=N`, the admin port). Look at the disk (`dmesg`, `iostat`).
+If it does not come back, stop the engine: `SIGTERM`, exit code 1 after a minute as above, or `kill -9`, to the
 same effect. If it does, the engine goes on by itself; nothing says so but the
 answers.
 

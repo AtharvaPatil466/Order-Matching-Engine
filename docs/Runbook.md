@@ -379,6 +379,7 @@ starts, and again only after it was over:
 | `Standby` | critical | On a primary: a standby or peer has been away for 10 s. Sent again when a second peer goes |
 | `Disk` | critical | A disk it writes to is nearly full (§7) |
 | `MarketData` | critical | The ITCH feed halted, or its store stopped (§8) |
+| `Worker`, `ReportStore`, `Checkpoint` | critical | `STALLED: ...`: it has got no further for a minute (§5, "Something is stuck") |
 | `capacity_monitor` | warning | A worker's queue is nearly full |
 | `kill_switch` | warning to fatal | A halt or a block, by an operator (below) |
 
@@ -441,15 +442,34 @@ while kill -0 "$PID" 2>/dev/null; do sleep 0.2; done
 grep -F "[Engine] Shutdown complete." /var/lib/orderengine/engine.log
 ```
 
-If a worker finishes no request for 60 seconds of that drain (a disk write that
-does not return, most likely), the engine prints `[Engine] FATAL: a worker did
-not finish`, logs `gateway_stop_gave_up`, and exits with code 1 without a final
+If a worker finishes no request for 60 seconds of that drain, or one sync of the
+report store takes that long (a disk write that
+does not return, most likely), the engine prints `[Engine] FATAL: a worker or the
+report store did not finish`, logs `gateway_stop_gave_up`, and exits with code 1 without a final
 checkpoint. That is no worse than a `kill -9`: requests still waiting get no
 answer, and may or may not be in the journal; everything that was acknowledged
-is, and the next start replays it. Look at the disk first. A supervisor that waits less than that
+is, and the next start replays it and makes the reports nobody was sent. Look at
+the disk first. Not bounded: the last checkpoint's own disk writes, after that
+drain. A supervisor that waits less than that
 (Docker 10 seconds by default, Kubernetes 30) kills the process before it, to
 the same effect. A process inside a disk call the kernel cannot interrupt stays
 until that call returns, whichever way it is ended.
+
+**Something is stuck.** A running engine is never stopped for this. It prints
+`[Worker] STALLED: ...`, logs `stalled` and sends the alert (§4), once, when for a
+minute
+
+- a worker has finished no request although some wait: nothing on its books is
+  answered, and with a report store no session hears reports of later records;
+- a sync of the report store has not returned: answers go out, reports do not;
+- a checkpoint has run without ending: the journal grows. It waits for a stuck
+  worker or store sync, or for its own disk writes.
+
+The other books trade on, except while a checkpoint takes its copy: a worker that
+sticks in that moment holds them all. Look at the disk (`dmesg`, `iostat`). If it does not come back,
+stop the engine: `SIGTERM`, exit code 1 after a minute as above, or `kill -9`, to the
+same effect. If it does, the engine goes on by itself; nothing says so but the
+answers.
 
 A restart on the same journal replays it before the admin port opens, and the
 book comes back in the state it was stopped in, halted or closed included, with
@@ -613,7 +633,7 @@ There is no other way to trigger one.
 
 With `--report-store`, a checkpoint first waits until the reports of the records
 it drops are stored, since they could not be made again without them. If the
-store has failed the checkpoint is refused, `checkpoint_refused_reports_unstored`
+store has failed, or its last sync does not return at a shutdown, the checkpoint is refused, `checkpoint_refused_reports_unstored`
 in the log, and the journal keeps growing until the restart §8 asks for.
 
 ### The term file
@@ -1543,7 +1563,8 @@ record; so does a store written by a build with another report layout.
 | A client's resume answered "beyond the end of participant N's stream" | Whether the store was rotated or replaced | Streams restart at 1 after a rotation: the client resumes from 0 (§8) |
 | The primary's host is gone and there is a standby | — | §10, "Failover": make sure the old primary is dead first |
 | `/readyz` 503 `no_quorum` | Two of three nodes are gone or cut off | §10, "A lost quorum": bring one back |
-| Exit code 1 after a `SIGTERM`, `[Engine] FATAL: a worker did not finish` | The journal's disk | §5: no final checkpoint was written; fix the disk and start again, the journal is replayed |
+| Exit code 1 after a `SIGTERM`, `[Engine] FATAL: a worker or the report store did not finish` | The journal's disk, the report store's | §5: no final checkpoint was written; fix the disk and start again, the journal is replayed |
+| `[Worker] STALLED:`, `[ReportStore] STALLED:` or `[Checkpoint] STALLED:` | The disks it writes to | §5, "Something is stuck" |
 | Exit code 75 | An old primary heard of a newer one | Start it again (§10) |
 | `replicationConnected` 0, or `replicationLastAckAgeSeconds` climbing | `lastRefusal` on `GET /replication`, both ends' logs, the replication sidecars | §10, "Watching the lag" |
 | `[Replication] DEPOSED:` on stderr, `replicationHigherTermSeen` 1 | Which node was promoted | Stop this process at once: what it acknowledges is lost (§10) |

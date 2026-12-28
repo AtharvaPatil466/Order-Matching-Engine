@@ -366,12 +366,14 @@ public:
     // Answers what was read, closes every session and returns true. False when a
     // worker finished none of the requests it was given for kStopWait, or one sync
     // of the report store took that long: it is wedged, or its disk is. Requests it
-    // has not finished are then not answered, reports not stored not sent, sessions are left open, and the process should end at once
-    // without a final checkpoint (std::_Exit; as after a kill -9, the journal has
-    // every acknowledged order). MatchingEngine::stopAsync() waits for that
-    // worker without a bound. A checkpoint after stop() waits for the store no
-    // longer either: it is refused, and stop() returns false again. A later stop()
-    // tries again; the destructor does so until it succeeds, since the workers and the event thread use this object.
+    // has not finished are then not answered, reports not stored are not sent,
+    // sessions are left open, and the process should end at once without a final
+    // checkpoint (std::_Exit; as after a kill -9, the journal has every
+    // acknowledged order). MatchingEngine::stopAsync() waits for that worker
+    // without a bound. A checkpoint after stop() waits for the store no longer
+    // either: it is refused, and stop() returns false again. A later stop() tries
+    // again; the destructor does so until it succeeds, since the workers and the
+    // event thread use this object.
     bool stop();
     bool isRunning() const { return running_; }
     uint16_t port() const { return port_; }

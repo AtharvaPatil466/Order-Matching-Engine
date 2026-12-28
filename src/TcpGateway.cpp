@@ -72,6 +72,14 @@ TcpGateway::~TcpGateway() {
     while (!stop()) {}   // each try waits, and logs
     if (ordered_) engine_.setCheckpointGate(nullptr);
     if (commit_) commit_->onAdvance(nullptr);
+    if (storeSync_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(storeSyncMu_);
+            storeSyncQuit_ = true;
+        }
+        storeSyncCv_.notify_one();
+        storeSync_.join();
+    }
     for (int& fd : wakePipe_) {
         if (fd >= 0) close(fd);
         fd = -1;
@@ -104,6 +112,10 @@ bool TcpGateway::adoptReportStore(std::unique_ptr<ReportStore> store, std::strin
 uint64_t TcpGateway::reportsStored() const { return store_ ? store_->reportsStored() : 0; }
 uint64_t TcpGateway::reportStoreBytes() const { return store_ ? store_->bytes() : 0; }
 bool TcpGateway::reportStoreFailed() const { return store_ && store_->failed(); }
+uint64_t TcpGateway::reportStoreSyncInProgress() const {
+    if (!storeSyncing_ || storeSyncDone_.load(std::memory_order_acquire) != 0) return 0;
+    return store_->syncs() + 1;
+}
 
 void TcpGateway::setNonBlocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
@@ -116,6 +128,7 @@ bool TcpGateway::isIPAllowed(uint32_t ip) const {
 }
 
 bool TcpGateway::start(uint16_t port, int backlog) {
+    std::lock_guard<std::mutex> standIn(standInMu_);
     if (running_ || stopCutShort_) return false;
     if (engine_.commitPoint() && (!commit_ || !engine_.isAsync())) {
         std::cerr << "TcpGateway: a replicated engine needs its workers, a journal and a report "
@@ -183,14 +196,11 @@ bool TcpGateway::start(uint16_t port, int backlog) {
     }
     if (wakePipe_[0] >= 0) addToEventLoop(wakePipe_[0]);
 
-    std::lock_guard<std::mutex> standIn(standInMu_);
     stopped_ = false;
     loopEnded_ = false;
     running_ = true;
-    if (store_) {
-        storeSyncQuit_ = false;
+    if (store_ && !storeSync_.joinable())
         storeSync_ = std::thread(&TcpGateway::storeSyncLoop, this);
-    }
     eventThread_ = std::thread([this] {
         eventLoop();
         if (loopEnd_) loopEnd_();
@@ -200,10 +210,10 @@ bool TcpGateway::start(uint16_t port, int backlog) {
 }
 
 bool TcpGateway::stop() {
-    if (!running_ && !stopCutShort_) return true;
     // A checkpoint that needs reports stored does not stand in for the event
     // thread until that thread is gone and what it left is stored.
     std::lock_guard<std::mutex> standIn(standInMu_);
+    if (!running_ && !stopCutShort_) return true;
     running_ = false;
 
     // Wake event loop immediately via self-pipe
@@ -220,7 +230,8 @@ bool TcpGateway::stop() {
     if (stopCutShort_) return false;
     // Reports a request released in the loop's last pass are stored, so a
     // resume after the restart finds them.
-    drainReportStore();
+    stopCutShort_ = !drainReportStore();
+    if (stopCutShort_) return false;
     stopped_ = true;
 
     // Now safe to clean up — event loop is no longer running
@@ -1520,14 +1531,17 @@ bool TcpGateway::storeReportsThrough(uint64_t index) {
             // the reports alone: the market-data feed has ended its session.
             if (!stopped_) return false;
             pumpReports();
-            drainReportStore();
+            if (!drainReportStore()) {
+                stopCutShort_ = true;   // stop() is not done after all
+                return false;
+            }
         } else {
             wakeForWork();
         }
-        if (storedThrough_.load(std::memory_order_acquire) >= index) return true;
+        if (storedThrough_.load(std::memory_order_acquire) >= index) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return true;
+    return store_->fileIsThere();   // stored in a file a restart does not find is not stored
 }
 
 void TcpGateway::pumpReports() {
@@ -1860,22 +1874,21 @@ void TcpGateway::storeSyncLoop() {
     }
 }
 
-void TcpGateway::drainReportStore() {
-    if (!store_) return;
-    if (storeSync_.joinable()) {        // it finishes a begun flush before it quits
-        {
-            std::lock_guard<std::mutex> lock(storeSyncMu_);
-            storeSyncQuit_ = true;
+bool TcpGateway::drainReportStore() {
+    if (!store_) return true;
+    for (releaseReports(); storeSyncing_; releaseReports()) {
+        const auto giveUp = std::chrono::steady_clock::now() + stopWait_;
+        while (storeSyncDone_.load(std::memory_order_acquire) == 0) {
+            if (std::chrono::steady_clock::now() >= giveUp) {
+                obSink().log(obEvent("gateway_stop_gave_up", LogSeverity::Error)
+                                 .kv("waited_ms", (long long)stopWait_.count())
+                                 .kv("report_store_sync", (unsigned long long)store_->syncs() + 1));
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
-        storeSyncCv_.notify_one();
-        storeSync_.join();
     }
-    releaseReports();                   // ends that flush, sends it, begins the rest
-    if (!storeSyncing_) return;
-    if (storeSyncWindow_) [[unlikely]] storeSyncWindow_();
-    storeSyncDone_.store(store_->syncBegun() ? 1 : 2, std::memory_order_release);
-    storeSyncGo_ = false;
-    releaseReports();
+    return true;
 }
 
 void TcpGateway::indexParticipant(int fd, ParticipantId p) {

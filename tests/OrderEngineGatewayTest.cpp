@@ -22,8 +22,11 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
+#include <vector>
 
 using namespace OrderMatcher;
 using namespace gwtest;
@@ -55,14 +58,16 @@ void require(bool ok, const char* what) {
 struct Ports { uint16_t gateway; uint16_t admin; };
 
 // Boot on the first free pair of the five starting at `slot`.
-Ports boot(const char* bin, int slot, const std::string& journal, const std::string& creds) {
+Ports boot(const char* bin, int slot, const std::string& journal, const std::string& creds,
+           const std::string& journalMaxMb = "") {
     for (int i = slot; i < slot + 5; ++i) {
         const Ports p{static_cast<uint16_t>(kFirstGatewayPort + i),
                       static_cast<uint16_t>(kFirstAdminPort + i)};
-        g_engine = startEngine(bin, p.gateway,
-                               {"--journal", journal, "--port", std::to_string(p.admin),
-                                "--admin-no-auth", "--participant-credentials", creds,
-                                "--symbols", "2", "--threads", "2"});
+        std::vector<std::string> args{"--journal", journal, "--port", std::to_string(p.admin),
+                                      "--admin-no-auth", "--participant-credentials", creds,
+                                      "--symbols", "2", "--threads", "2"};
+        if (!journalMaxMb.empty()) args.insert(args.end(), {"--journal-max-mb", journalMaxMb});
+        g_engine = startEngine(bin, p.gateway, args);
         if (g_engine > 0) return p;
     }
     require(false, "OrderEngine never opened its order-entry port");
@@ -207,6 +212,37 @@ void restartAndCheck(const char* bin, const std::string& journal, const std::str
     g_engine = -1;
 }
 
+// Past --journal-max-mb the running engine checkpoints: orders placed and
+// cancelled leave a short journal, not the megabyte they wrote.
+void aSizeLimitCheckpoints(const char* bin, const std::string& journal, const std::string& creds) {
+    constexpr uintmax_t kLimit = 1024 * 1024;
+    constexpr OrderId kPairs = kLimit / sizeof(JournalEntry) / 2 + 100;
+    const Ports p = boot(bin, 10, journal, creds, "1");
+    TestClient c;
+    connected(c, p.gateway);
+    login(c);
+    std::thread writer([&] {
+        for (OrderId id = 1; id <= kPairs; ++id)
+            for (const auto type : {OrderRequest::Type::NewOrder, OrderRequest::Type::Cancel})
+                if (!c.sendOrderV2(order(type, 1000 + id, kSeller, Side::Buy, 9000, 1), id)) return;
+    });
+    OrderId acks = 0;
+    GatewayResponseV2 r{};
+    while (acks < 2 * kPairs && c.recvResponseV2(r)) acks += r.response.type == GatewayResponse::Type::Ack;
+    writer.join();
+    require(acks == 2 * kPairs, "every order and cancel is acknowledged");
+    uintmax_t size = std::filesystem::file_size(journal);
+    for (int i = 0; i < 3000 && size >= kLimit / 2; ++i) {
+        usleep(10 * 1000);
+        size = std::filesystem::file_size(journal);
+    }
+    std::printf("  %llu records under a 1 MiB limit leave %llu bytes\n",
+                static_cast<unsigned long long>(acks), static_cast<unsigned long long>(size));
+    require(size < kLimit / 2, "the journal grew past --journal-max-mb and no checkpoint came");
+    require(stopCleanly(g_engine), "OrderEngine did not exit cleanly on SIGTERM");
+    g_engine = -1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -224,6 +260,8 @@ int main(int argc, char** argv) {
 
     tradeThenKill(argv[1], journal, creds);
     restartAndCheck(argv[1], journal, creds);
+    std::remove(journal.c_str());
+    aSizeLimitCheckpoints(argv[1], journal, creds);
 
     std::remove(journal.c_str());
     std::remove(creds.c_str());

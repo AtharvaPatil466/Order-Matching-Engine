@@ -1060,7 +1060,9 @@ void MatchingEngine::checkpointLoop() {
             needed = journal_ && journal_->needsCheckpoint(checkpointThresholdEntries_,
                                                            checkpointThresholdBytes_);
         }
-        if (needed) checkpointInternal(true);
+        // Drained first: behind a worker that does not finish it then waits here,
+        // and not inside the cut, which holds every other worker.
+        if (needed) checkpointInternal(false);
     }
 }
 
@@ -3503,6 +3505,12 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
         obSink().log(obEvent("checkpoint_refused_journal_halted", LogSeverity::Error));
         return;
     }
+
+    checkpointsBegun_.fetch_add(1, std::memory_order_release);
+    struct Ended {
+        std::atomic<uint64_t>& n;
+        ~Ended() { n.fetch_add(1, std::memory_order_release); }
+    } ended{checkpointsEnded_};
 
     if (async_ && !alreadyDrained) {
         waitForDrain();

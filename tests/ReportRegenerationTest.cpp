@@ -19,6 +19,9 @@
 //               end, and number on from what they hold.
 //   checkpoint: a checkpoint waits for the reports of the records it drops; one
 //               whose store has failed is refused and the records stay.
+//   stuckstore: the shutdown's checkpoint is refused, not waited for, when the
+//               store's sync does not return.
+//   gonestore:  so is one whose store's file was removed, with no flush since.
 //   short/long: the same after a checkpoint of a few records, and of many.
 //   handover:   a report handed over after the event thread's take goes out
 //               before a later record's that it has taken.
@@ -56,6 +59,7 @@ struct TcpGatewayTestAccess {
     static void setTakenWindow(TcpGateway& g, std::function<void()> fn) {
         g.takenWindow_ = std::move(fn);
     }
+    static void setStopWait(TcpGateway& g, std::chrono::milliseconds wait) { g.stopWait_ = wait; }
 };
 }  // namespace OrderMatcher
 
@@ -529,6 +533,70 @@ void aFailedStoreRefusesTheCheckpoint() {
     std::puts("aFailedStoreRefusesTheCheckpoint passed");
 }
 
+// The shutdown's checkpoint needs the reports of a sweep that ran after stop(),
+// and the store's sync does not return: no checkpoint, and stop() says so.
+void aStoreSyncThatDoesNotReturnRefusesTheLastCheckpoint() {
+    const std::string journal = fresh("regen_stuck.wal"), store = fresh("regen_stuck.reports");
+    {
+        Venue v(journal, store);
+        Hold hold;
+        std::atomic<bool> armed{false};
+        TcpGatewayTestAccess::setStoreSyncWindow(v.gateway, [&] {
+            if (armed.exchange(false)) hold.arrive();
+        });
+        v.start();
+        {
+            Session maker(v.gateway.port(), "maker", "m");
+            OrderRequest day = order(kMaker, 1, Side::Sell, 102, 5);
+            day.tif = TimeInForce::DAY;
+            CHECK(maker.request(day).r.type == kAck, "a DAY order");
+        }
+        CHECK(v.gateway.stop(), "nothing holds the first stop");
+        TcpGatewayTestAccess::setStopWait(v.gateway, std::chrono::milliseconds(50));
+        armed = true;
+        (void)v.engine.gracefulShutdown(true);
+        const bool stopped = v.gateway.stop();
+        TcpGatewayTestAccess::setStopWait(v.gateway, std::chrono::minutes(5));
+        hold.release();
+        CHECK(snapshots(journal) == 0, "a checkpoint dropped a record whose report was not stored");
+        CHECK(!stopped, "and the caller hears that the store did not finish");
+        CHECK(v.gateway.stop(), "once the sync is back it does");
+    }
+    CHECK(rebuildInto(journal, store) == 0, "the store has every report");
+    CHECK(streamsOf(store).size() == 2, "the order's Accepted and its cancel");
+    for (const auto& f : {journal, store}) fs::remove(f);
+    std::puts("aStoreSyncThatDoesNotReturnRefusesTheLastCheckpoint passed");
+}
+
+// The store's file taken away from a running venue. A checkpoint would drop the
+// only records its reports can be made from, although each was stored; and with
+// no report since, no flush has found out.
+void aStoreWhoseFileIsGoneRefusesTheCheckpoint() {
+    const std::string journal = fresh("regen_gone.wal"), store = fresh("regen_gone.reports");
+    const std::string aside = fresh("regen_gone.aside"), again = fresh("regen_gone.again");
+    {
+        Venue v(journal, store);
+        v.start();
+        Session maker(v.gateway.port(), "maker", "m");
+        CHECK(maker.request(order(kMaker, 1, Side::Sell, 100, 5)).r.type == kAck, "order");
+        CHECK(maker.await([](const Frame& f) { return f.r.type == kUpdate; }), "stored and told");
+        fs::rename(store, aside);
+        v.engine.checkpoint();
+        CHECK(snapshots(journal) == 0, "a checkpoint dropped the records a lost store needs");
+        CHECK(v.gateway.reportStoreFailed(), "and the operator is told");
+        CHECK(maker.request(order(kMaker, 2, Side::Sell, 100, 5)).r.type == kError,
+              "an order was taken whose reports nobody could be sent");
+    }
+    CHECK(snapshots(journal) == 0, "nor does the shutdown's");
+    // Lost for good, beside a journal no checkpoint has shortened: made again.
+    CHECK(rebuildInto(journal, again) == 1, "a new store gets every report");
+    fs::rename(aside, store);
+    (void)rebuildInto(journal, store);
+    CHECK(streamsOf(store) == streamsOf(again), "and the old one, put back, holds the same");
+    for (const auto& f : {journal, store, again}) fs::remove(f);
+    std::puts("aStoreWhoseFileIsGoneRefusesTheCheckpoint passed");
+}
+
 // ── handover ───────────────────────────────────────────────────────────────
 
 // Holds the worker that accepts `watched`, once: its Accepted is handed over,
@@ -632,6 +700,8 @@ int main(int argc, char** argv) {
     if (only.empty() || only == "short") aCrashAfterACheckpoint(0);
     if (only.empty() || only == "long") aCrashAfterACheckpoint(30);
     if (only.empty() || only == "failedstore") aFailedStoreRefusesTheCheckpoint();
+    if (only.empty() || only == "stuckstore") aStoreSyncThatDoesNotReturnRefusesTheLastCheckpoint();
+    if (only.empty() || only == "gonestore") aStoreWhoseFileIsGoneRefusesTheCheckpoint();
     if (only.empty() || only == "handover") whatWasHandedOverAfterTheTakeStillComesFirst();
     if (only.empty() || only == "leg") aRefusedDuplicateKeepsTheCumulative();
     std::puts("ReportRegenerationTest passed");

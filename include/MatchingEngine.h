@@ -503,6 +503,11 @@ public:
 
     // Write full snapshot of all active orders to journal (checkpoint)
     void checkpoint();
+    // The number of the checkpoint running now, from 1, or 0. Any thread.
+    uint64_t checkpointInProgress() const {
+        const uint64_t ended = checkpointsEnded_.load(std::memory_order_acquire);
+        return checkpointsBegun_.load(std::memory_order_acquire) > ended ? ended + 1 : 0;
+    }
 
     // Auto-checkpoint thresholds: a checkpoint is requested once the journal
     // holds this many committed entries, or this many bytes. Defaults 250,000
@@ -886,6 +891,8 @@ private:
     // One checkpoint at a time: they all build the same <journal>.tmp outside
     // journalMutex_. Never held while taking a drain; see checkpointInternal.
     std::mutex checkpointMutex_;
+    std::atomic<uint64_t> checkpointsBegun_{0};
+    std::atomic<uint64_t> checkpointsEnded_{0};
 
     // Async mode (Thread Pool). Atomic: producers read it on every submit
     // while stopAsync() clears it.

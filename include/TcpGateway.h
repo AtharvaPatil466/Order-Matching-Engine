@@ -364,13 +364,14 @@ public:
 
     bool start(uint16_t port, int backlog = 128);
     // Answers what was read, closes every session and returns true. False when a
-    // worker finished none of the requests it was given for kStopWait: it is
-    // wedged, or its disk is. Requests it has not finished are then not
-    // answered, sessions are left open, and the process should end at once
+    // worker finished none of the requests it was given for kStopWait, or one sync
+    // of the report store took that long: it is wedged, or its disk is. Requests it
+    // has not finished are then not answered, reports not stored not sent, sessions are left open, and the process should end at once
     // without a final checkpoint (std::_Exit; as after a kill -9, the journal has
     // every acknowledged order). MatchingEngine::stopAsync() waits for that
-    // worker without a bound. A later stop() tries again; the destructor does so
-    // until it succeeds, since the workers and the event thread use this object.
+    // worker without a bound. A checkpoint after stop() waits for the store no
+    // longer either: it is refused, and stop() returns false again. A later stop()
+    // tries again; the destructor does so until it succeeds, since the workers and the event thread use this object.
     bool stop();
     bool isRunning() const { return running_; }
     uint16_t port() const { return port_; }
@@ -460,6 +461,8 @@ public:
     uint64_t reportsStored() const;
     uint64_t reportStoreBytes() const;
     bool reportStoreFailed() const;
+    // The number of the store sync running now, from 1, or 0. Any thread.
+    uint64_t reportStoreSyncInProgress() const;
     uint64_t resumesServed() const { return resumesServed_.load(std::memory_order_relaxed); }
     uint64_t reportsReplayed() const { return reportsReplayed_.load(std::memory_order_relaxed); }
     uint64_t dropCopySessions() const { return dropCopySessions_.load(std::memory_order_relaxed); }
@@ -665,8 +668,8 @@ private:
     // The store-sync thread: one sync per flush the event thread begins.
     void storeSyncLoop();
     // After the event thread has stopped: finish the sync in flight, then store
-    // and send what is left (44b610a).
-    void drainReportStore();
+    // and send what is left (44b610a). False: a sync took kStopWait.
+    bool drainReportStore();
     void sendReport(ParticipantId p, const GatewayResponse& resp, uint64_t streamSeq);
     // Event thread, each pass: feed catching-up sessions from the store.
     void pumpReplays();
@@ -756,7 +759,8 @@ private:
 
     // Graceful shutdown: self-pipe to wake event loop
     int shutdownPipe_[2] = {-1, -1};
-    // How long stop() lets the workers go without finishing a request. Only a disk
+    // How long stop() lets the workers go without finishing a request, or the
+    // report store without finishing a sync. Only a disk
     // sync can hold a sound worker for long: Linux gives one disk command 30 s
     // before it resets the device and tries again, so a sync that ends well can
     // take longer than that. Twice it, and under the 90 s systemd waits before it
@@ -764,7 +768,7 @@ private:
     static constexpr std::chrono::seconds kStopWait{60};
     std::chrono::milliseconds stopWait_{kStopWait};   // less only in a test
     std::atomic<bool> loopEnded_{false};
-    bool stopCutShort_{false};          // the last stop() returned false
+    bool stopCutShort_{false};          // stop() has work left; under standInMu_
     // Work for the event thread (wakeForWork): a byte here runs a pass.
     int wakePipe_[2] = {-1, -1};
     std::atomic<bool> wakePending_{false};
@@ -871,8 +875,8 @@ private:
     std::unique_ptr<ReportStore> store_;
     std::vector<Released> released_;     // released, not yet taken by a flush
     std::vector<Released> syncing_;      // taken by the flush in flight
-    bool storeSyncing_{false};           // a flush is in flight
-    std::thread storeSync_;
+    std::atomic<bool> storeSyncing_{false};   // a flush is in flight; the event thread's
+    std::thread storeSync_;              // from start() to the destructor
     std::mutex storeSyncMu_;
     std::condition_variable storeSyncCv_;
     bool storeSyncGo_{false};            // under storeSyncMu_: a flush is begun

@@ -1474,6 +1474,25 @@ numbers they would have had. The book and the journal are not affected.
 write. `gatewayReportsUndelivered` counts reports whose participant had no
 session: with the store on they wait for its resume, without it they are lost.
 
+**When its file is removed or replaced.** The store fails the same way, at the
+next report or the next checkpoint: `report_store_failed` with `"operation":"find"`,
+and every request refused. No checkpoint is written from then on, the one at
+shutdown included, so the journal keeps every record whose reports the lost file
+may be the only place for. **Do not stop the engine yet:** the open file still has
+the reports of earlier checkpoints, and only while the process lives.
+
+1. Put the file back under its name: from where it was moved to, or on Linux
+   copy `/proc/PID/fd/N` (`fd` in the log line) there. Move away whatever took its
+   place first.
+2. Restart. The boot makes the reports withheld meanwhile again from the journal,
+   each with its number.
+
+If it cannot be put back, start without a file. Beside a journal that no checkpoint
+has ever shortened (no clean stop, no size limit reached since it was new) the new
+store gets every report again, with the numbers they had. Beside any other, the
+reports stored before are gone, and the streams start at 1: each client resumes
+from 0 and takes its open orders from its own records.
+
 **After a crash.** With a journal, a stream is a function of it: a participant's
 reports in the order of the records that caused them. A refusal the engine
 decides after its Ack (post-only, FOK, a cancel of an unknown order) changes no
@@ -1494,7 +1513,7 @@ record; beside a checkpointed one (the rotation above) its streams start at 1
 from there.
 
 **What can still be lost.** The unstored reports of a crash under an older build;
-those of a store deleted after a checkpoint; and nothing notices a journal
+those of a store deleted after a checkpoint (above); and nothing notices a journal
 replaced by another that has since grown past the store's last mark. A store with
 a damaged record that has whole records after it refuses to boot, naming the
 record; so does a store written by a build with another report layout.
@@ -1520,7 +1539,7 @@ record; so does a store written by a build with another report layout.
 | Every order is refused `kill switch active` | `GET /controls` | An operator halted or blocked it: release it once the cause is gone (§4) |
 | An ITCH subscriber stays behind a gap | Its retransmission requests, `itchRequestsThrottled` | No `--itch-retransmit-port` or `--itch-request-port` means no recovery; a UDP request for a range not held gets no answer; an End of Session (`Z`) answer means the rest of the range is gone, and the books wait for their resync markers (§8, "ITCH market-data feed") |
 | `[ITCH] HALTED:` on stderr, `itchHalted` 1 on `/metrics` | The `--itch-seq-file` directory | Fix it and restart; the feed sends nothing until then (§8) |
-| Every request answered "report store failed; restart required", `gatewayReportStoreFailed` 1 | `report_store_failed` in the log, the `--report-store` disk | Free space and restart; the boot makes the reports withheld meanwhile again from the journal (§8, "Report streams") |
+| Every request answered "report store failed; restart required", `gatewayReportStoreFailed` 1 | `report_store_failed` in the log, the `--report-store` disk | `"operation":"find"`: its file was removed or replaced; do not stop the engine, put it back first (§8, "When its file is removed"). Otherwise free space and restart; the boot makes the reports withheld meanwhile again from the journal (§8, "Report streams") |
 | A client's resume answered "beyond the end of participant N's stream" | Whether the store was rotated or replaced | Streams restart at 1 after a rotation: the client resumes from 0 (§8) |
 | The primary's host is gone and there is a standby | — | §10, "Failover": make sure the old primary is dead first |
 | `/readyz` 503 `no_quorum` | Two of three nodes are gone or cut off | §10, "A lost quorum": bring one back |

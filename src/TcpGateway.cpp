@@ -1524,10 +1524,10 @@ bool TcpGateway::storeReportsThrough(uint64_t index) {
         } else {
             wakeForWork();
         }
-        if (storedThrough_.load(std::memory_order_acquire) >= index) return true;
+        if (storedThrough_.load(std::memory_order_acquire) >= index) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return true;
+    return store_->fileIsThere();   // stored in a file a restart does not find is not stored
 }
 
 void TcpGateway::pumpReports() {

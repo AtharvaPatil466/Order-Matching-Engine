@@ -1156,8 +1156,9 @@ int main(int argc, char* argv[]) {
                                   "(docs/Runbook.md §7)" : "";
     });
     failures.add(AlertLevel::Fatal, "ReportStore", [&]() -> std::string {
-        return gateway.reportStoreFailed() ? "FAILED: a write failed. No order is taken until a "
-                                             "restart (docs/Runbook.md §8)" : "";
+        return gateway.reportStoreFailed() ? "FAILED: a write failed, or its file was removed. No "
+                                             "order is taken until a restart; read docs/Runbook.md "
+                                             "§8 first" : "";
     });
     failures.add(AlertLevel::Critical, "MarketData", [&]() -> std::string {
         if (!serving.load(std::memory_order_acquire) || !itchFeed) return "";

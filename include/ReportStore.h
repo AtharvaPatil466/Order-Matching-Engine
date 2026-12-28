@@ -43,11 +43,15 @@
 // reports before its end. A report not yet through endFlush is not stored:
 // last() and read() see it only after. A write or sync that fails cuts the
 // file back to its last good record and fails the store: it appends nothing
-// more until reopened, and the gateway withholds every report from then on.
+// more until reopened, and the gateway withholds every report from then on. So
+// does a sync after which the path no longer names this file (removed, or
+// replaced): a restart would not find what it wrote. One stat a sync, on the
+// thread that syncs.
 //
 // Threads: the owner's (the gateway's event thread) does everything except
 // syncBegun(), which one other thread (the gateway's store-sync thread) may
-// run between a beginFlush() and its endFlush(). It touches only the bytes the
+// run between a beginFlush() and its endFlush(), and fileIsThere(), any thread.
+// syncBegun() touches only the bytes the
 // flush took, the file past the stored end and failed(); the handoff between
 // the two threads orders it. The counters are atomic for /metrics.
 
@@ -181,17 +185,22 @@ public:
     bool syncBegun() {
         const ssize_t n = ::pwrite(fd_, inFlight_.data(), inFlight_.size(), end_);
         const bool written = n == static_cast<ssize_t>(inFlight_.size());
-        if (written && Journal::syncFd(fd_)) return true;
+        const bool synced = written && Journal::syncFd(fd_);
+        if (synced && fileIsThere()) return true;
         const int err = (n < 0 || written) ? errno : ENOSPC;
         // A part-written record left in place would sit in front of the next
         // run's records: a corrupt store, not a torn tail.
         const bool cut = ::ftruncate(fd_, end_) == 0;
-        failed_.store(true, std::memory_order_relaxed);
-        obSink().log(obEvent("report_store_failed", LogSeverity::Error)
-                         .kv("path", path_)
-                         .kv("operation", written ? "sync" : "write")
-                         .kv("errno", std::strerror(err))
-                         .kv("cut", static_cast<long long>(cut)));
+        if (!synced) fail(written ? "sync" : "write", std::strerror(err), cut);
+        return false;
+    }
+
+    // Whether a restart would find this store under its name. If not, it has
+    // failed: before anything that only this file makes safe to drop.
+    bool fileIsThere() {
+        int err = 0;
+        if (Journal::isNamed(fd_, path_, err)) return true;
+        fail("find", err ? std::strerror(err) : "another file has its name", false);
         return false;
     }
 
@@ -275,6 +284,17 @@ private:
                         " response=" + std::to_string(kResponseBytes) + "\n";
         h.resize(kHeaderBytes, '\0');
         return h;
+    }
+
+    // Said once. `fd`: a file without a name can be copied from it (Runbook 8).
+    void fail(const char* operation, const char* why, bool cut) {
+        if (failed_.exchange(true, std::memory_order_relaxed)) return;
+        obSink().log(obEvent("report_store_failed", LogSeverity::Error)
+                         .kv("path", path_)
+                         .kv("operation", operation)
+                         .kv("errno", why)
+                         .kv("fd", static_cast<long long>(fd_))
+                         .kv("cut", static_cast<long long>(cut)));
     }
 
     static bool wholeRecord(const uint8_t* rec, uint64_t& who, uint64_t& seq) {

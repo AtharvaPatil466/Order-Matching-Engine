@@ -876,6 +876,15 @@ int main(int argc, char* argv[]) {
             for (size_t s = 0; s < numSymbols; ++s) universe.push_back(static_cast<SymbolId>(s));
             scheduler = std::make_unique<SessionScheduler>(engine, std::move(universe),
                                                            *sessionSchedule);
+#ifdef OB_TEST_FIXED_SESSION_CLOCK
+            // Only the test executable OrderEngineFixedClock is compiled with
+            // this (tests/CMakeLists.txt): noon on a Wednesday, whatever day
+            // the test runs. No flag or variable of OrderEngine moves the clock.
+            scheduler->setClock([] { return uint64_t{12} * 3600 * 1000; });
+            scheduler->setTradingDateFn([] { return uint32_t{19998}; });
+            std::cerr << "[Session] TEST BUILD, NOT FOR TRADING: the session clock is fixed "
+                         "at 2024-10-02 12:00 UTC\n";
+#endif
             scheduler->start();
             std::cout << "[Session] Scheduler on: " << sessionSpec
                       << " UTC, Monday to Friday (pre-open, open, closing auction, close)\n";

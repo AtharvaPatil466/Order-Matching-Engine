@@ -471,9 +471,9 @@ add_executable(CheckpointEquivalenceTest CheckpointEquivalenceTest.cpp)
 target_link_libraries(CheckpointEquivalenceTest PRIVATE OrderMatcher)
 enable_assertions(CheckpointEquivalenceTest)
 add_test(NAME CheckpointEquivalenceTest COMMAND CheckpointEquivalenceTest)
-# 300: it runs every seed twice (breaker off, then a tight band), and every third
-# one again on async engines.
-set_tests_properties(CheckpointEquivalenceTest PROPERTIES TIMEOUT 300 LABELS "project;recovery")
+# 600: it runs every seed three times (breaker off, a tight band, and that with a
+# dwell that ends), and every third one again on async engines; most of it is syncs.
+set_tests_properties(CheckpointEquivalenceTest PROPERTIES TIMEOUT 600 LABELS "project;recovery")
 
 # A journal entry applied live and refused on replay stops the boot.
 add_executable(ReplayRefusedEntryTest ReplayRefusedEntryTest.cpp)

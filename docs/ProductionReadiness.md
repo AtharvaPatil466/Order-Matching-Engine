@@ -51,6 +51,7 @@ This project is a low-latency matching-engine implementation for research and po
 ## Admin Endpoints
 
 - **Auth gating on `/chaos/order`**: off unless `OB_CHAOS_INJECT=1` and `OB_CHAOS_TOKEN` are set; refuses a missing or wrong `X-Chaos-Token` even with a valid bearer token (`AdminAuthTest`). <!-- claim:admin-auth -->
+- **Reading a busy book**: `/book`, `/audit`, `/auction` and `/otr` wait for the request the book's worker is running and for none queued behind it, a kill switch's cancels included; the first three refuse if the journal halted while they waited. <!-- claim:admin-read-handover -->
 - **`/readyz` k8s readiness probe**: HTTP 503 until `admin.setReady(true)` is called, which is after journal replay has finished, then 200. Auth-exempt (same as `/health`). `AdminAuthTest` covers both probes, including `/readyz` before and after ready. <!-- claim:admin-readyz -->
 - **Build-metadata endpoint**: `/version` returns `gitSha` + `buildTime` for ops.
 

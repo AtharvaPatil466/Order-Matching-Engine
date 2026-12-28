@@ -19,7 +19,8 @@
 //     loses half of each, and has nowhere to re-request from, still holds the
 //     right books.
 //   * With --session-schedule, each scheduled transition reaches the client as
-//     an 'H' Trading Action.
+//     an 'H' Trading Action (OrderEngineFixedClock: the same main.cpp, its
+//     session clock fixed on a weekday, which the shipped binary cannot be told).
 //   * When the sequence file cannot be written, the feed halts at the number it
 //     could not reserve, stderr and itchHalted say so, and orders still trade.
 //
@@ -31,7 +32,6 @@
 
 #include "OrderEngineItchSupport.h"
 
-#include <ctime>
 #include <fcntl.h>
 #include <sys/stat.h>
 
@@ -202,16 +202,9 @@ TEST(OrderEngineItchFeed, EitherLineCoversWhatTheOtherLoses) {
 TEST(OrderEngineItchFeed, ScheduledSessionTransitionsReachTheFeedAsH) {
     // A late start fires every boundary already past, in order, in the
     // scheduler's first tick: pre-open (quotation only), open (trading),
-    // closing auction (quotation only), close (halted). The scheduler reads
-    // the real UTC clock and runs Monday to Friday only, and OrderEngine has
-    // no clock seam, so there is nothing to assert on a UTC weekend, and in
-    // the first minutes of a day the boundaries are not all past yet.
-    const std::time_t now = std::time(nullptr);
-    std::tm utc{};
-    gmtime_r(&now, &utc);
-    if (utc.tm_wday == 0 || utc.tm_wday == 6 || (utc.tm_hour == 0 && utc.tm_min < 5)) {
-        GTEST_SKIP() << "UTC weekend or 00:00-00:05";  // skip-ok: the scheduler fires nothing on a UTC weekend and OrderEngine has no clock seam; TestSessionScheduler covers the timetable with a manual clock
-    }
+    // closing auction (quotation only), close (halted). The scheduler runs
+    // Monday to Friday, so this boots the same main.cpp with its session clock
+    // fixed at noon on a Wednesday.
     const std::vector<char> expected{ITCH_TRADING_STATE_QUOTATION_ONLY, ITCH_TRADING_STATE_TRADING,
                                      ITCH_TRADING_STATE_QUOTATION_ONLY, ITCH_TRADING_STATE_HALTED};
     const size_t due = expected.size();
@@ -220,6 +213,7 @@ TEST(OrderEngineItchFeed, ScheduledSessionTransitionsReachTheFeedAsH) {
     ItchFeedClient client(kSession);
     ASSERT_TRUE(client.start());
     Engine e;
+    e.binary = ORDER_ENGINE_FIXED_CLOCK_BIN;
     boot(e, files, client, 20, {"--session-schedule", "00:00,00:01,00:02,00:03"});
     ASSERT_GT(e.pid, 0);
     ASSERT_TRUE(sawEvent(client, ITCH_SE_START_OF_MESSAGES)) << "no feed from the engine";
@@ -234,6 +228,16 @@ TEST(OrderEngineItchFeed, ScheduledSessionTransitionsReachTheFeedAsH) {
     }
     EXPECT_EQ(client.error(), "");
     EXPECT_TRUE(e.stop());
+}
+
+TEST(OrderEngineItchFeed, TheShippedBinaryHasNoFixedSessionClock) {
+    const auto saysTestBuild = [](const char* binary) {
+        std::ifstream in(binary, std::ios::binary);
+        const std::string bytes(std::istreambuf_iterator<char>(in), {});
+        return bytes.find("TEST BUILD, NOT FOR TRADING") != std::string::npos;
+    };
+    EXPECT_TRUE(saysTestBuild(ORDER_ENGINE_FIXED_CLOCK_BIN)) << "the check looks for the wrong text";
+    EXPECT_FALSE(saysTestBuild(ORDER_ENGINE_BIN)) << "OrderEngine was built with a fixed session clock";
 }
 
 TEST(OrderEngineItchFeed, AFeedThatCannotWriteItsSequenceFileHaltsAndOrdersStillTrade) {

@@ -3913,7 +3913,7 @@ AuctionResult OrderBook::discoverExcluding(const std::vector<Order*>& selfCrosse
 }
 
 AuctionResult OrderBook::computeAuctionState() const {
-    std::unique_lock<std::mutex> lock(bookLock_);
+    const auto lock = lockForRead();
     return discoverUncrossPrice();
 }
 
@@ -3997,7 +3997,7 @@ MarketDataSnapshot OrderBook::getSnapshot(size_t depth) const {
     // expected to carry deep queues. It is not worth it for shallow ones, which
     // is what this deployment has had so far. /metrics and /prometheus do NOT
     // come through here.
-    std::unique_lock<std::mutex> lock(bookLock_);
+    const auto lock = lockForRead();
 
     MarketDataSnapshot snap{};
     snap.symbolId = symbolId_;

@@ -25,13 +25,20 @@ BUILD=1
 
 COMPOSE=(docker compose -p ob-compose-smoke -f docker-compose.yml)
 CLIENT=(python3 scripts/compose_smoke_client.py)
+LISTENER=ob-compose-smoke-itch-listener
+LISTENER_IMAGE=python:3.12-alpine
+ITCH_GROUP=239.1.1.1
+ITCH_PORT=26400
 SIDECAR_UID=10001
 ENGINE_UID=10002
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok()   { echo "  ok  $*"; }
+# Logs are searched as `grep -q PATTERN <(...)`, never piped into it: grep -q
+# leaves at the first match, the writer dies of the closed pipe, and pipefail
+# then reads a match as none.
 
-for name in orderengine-primary orderengine-tls orderengine-mdsub; do
+for name in orderengine-primary orderengine-tls orderengine-mdsub "$LISTENER"; do
     if docker container inspect "$name" >/dev/null 2>&1; then
         fail "a container named $name exists; this test will not touch it"
     fi
@@ -43,6 +50,7 @@ cleanup() {
     local rc=$?
     trap - EXIT
     if [ "$rc" -ne 0 ]; then "${COMPOSE[@]}" logs --no-color --tail 40 2>&1 || true; fi
+    docker rm -f "$LISTENER" >/dev/null 2>&1 || true   # it holds the network
     local images=()
     [ "$BUILD" = 1 ] && images=(--rmi local)
     "${COMPOSE[@]}" down -v --remove-orphans ${images[@]+"${images[@]}"} >/dev/null 2>&1 \
@@ -85,7 +93,13 @@ OB_ADMIN_TOKEN="$(openssl rand -hex 32)"
 export OB_ADMIN_TOKEN
 export OB_PARTICIPANT_CREDENTIALS_FILE="$DIR/participants.cred"
 export OB_TLS_CERT_DIR="$DIR/tls"
-unset OB_ENGINE_CONFIG OB_ADMIN_PUBLISH
+unset OB_ADMIN_PUBLISH
+# The shipped config with the ITCH feed on, as the Runbook says to turn it on.
+{ cat config/engine.conf.example
+  printf '%s\n' "itch_dest = $ITCH_GROUP:$ITCH_PORT" "itch_seq_file = /app/journal/itch.seq" \
+      "itch_store = /app/journal/itch.store"
+} > "$DIR/engine.conf"
+export OB_ENGINE_CONFIG="$DIR/engine.conf"
 
 # ── Up ───────────────────────────────────────────────────────────────────────
 if [ "$BUILD" = 1 ]; then "${COMPOSE[@]}" build --quiet; fi
@@ -100,23 +114,39 @@ for i in $(seq 60); do
 done
 ok "compose up: the engine is healthy and 9443 is open"
 
+# A neighbour on the compose network, in the feed's multicast group from before
+# the first order until the end.
+NETWORK="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' \
+    orderengine-primary)"
+docker run -d --name "$LISTENER" --network "$NETWORK" -v "$PWD/scripts:/s:ro" \
+    "$LISTENER_IMAGE" python3 /s/compose_itch_listener.py "$ITCH_GROUP" "$ITCH_PORT" >/dev/null
+heard() {   # heard PATTERN WHAT: a line of the listener's, within 30 s
+    for _ in $(seq 30); do
+        if grep -qE "$1" <(docker logs "$LISTENER" 2>&1); then return; fi
+        sleep 1
+    done
+    docker logs "$LISTENER" 2>&1 | tail -20
+    fail "the ITCH listener did not hear $2"
+}
+heard '^listening$' "anything: it never joined the group"
+
 # ── Order entry: TLS on 9443, and nothing else ───────────────────────────────
 "${CLIENT[@]}" trade localhost 9443 "$DIR/ca.crt" smoke "$SECRET" 100 101
 # The market-data subscriber's container reads the engine's shared-memory ring:
 # the resting sell must reach it as a level added.
 for i in $(seq 30); do
-    if "${COMPOSE[@]}" logs --no-color md-subscriber 2>&1 | grep -q "ADD ASK"; then break; fi
+    if grep -q "ADD ASK" <("${COMPOSE[@]}" logs --no-color md-subscriber 2>&1); then break; fi
     [ "$i" -lt 30 ] || fail "md-subscriber heard nothing of the order"
     sleep 1
 done
 ok "the market-data subscriber heard the order"
+heard '^[0-9]+ A ' "the order"
+ok "a neighbour in the multicast group heard the order on the ITCH feed"
 "${CLIENT[@]}" closed localhost 9001
 "${CLIENT[@]}" closed localhost 8080
 
 # From another container, on the engine's own network: what a published port
 # list does not hide.
-NETWORK="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' \
-    orderengine-primary)"
 inside() {   # inside PORT: "open" or "closed", as a neighbour sees engine-primary
     docker run --rm --network "$NETWORK" --entrypoint bash ob-compose-smoke-tls-sidecar -c \
         "(exec 3<>/dev/tcp/engine-primary/$1) 2>/dev/null && echo open || echo closed"
@@ -171,7 +201,7 @@ own_journal() {   # own_journal OWNER [FLAG]: the Runbook's one-time command
 refused() {   # refused WHAT PATTERN
     "${COMPOSE[@]}" up -d --no-build --no-deps engine-primary >/dev/null 2>&1
     for _ in $(seq 30); do
-        if "${COMPOSE[@]}" logs --no-color engine-primary 2>&1 | grep -q "$2"; then
+        if grep -q "$2" <("${COMPOSE[@]}" logs --no-color engine-primary 2>&1); then
             "${COMPOSE[@]}" stop engine-primary >/dev/null 2>&1
             ok "$1: refused, and says why"
             return
@@ -189,4 +219,12 @@ own_journal "$ENGINE_UID" -R
 "${COMPOSE[@]}" up -d --no-build
 "${CLIENT[@]}" trade localhost 9443 "$DIR/ca.crt" smoke "$SECRET" 100 101
 ok "the engine runs as uid $ENGINE_UID, and trades on an old volume after the Runbook's chown"
+
+# ── The ITCH feed over that stop and start ───────────────────────────────────
+heard '^[0-9]+ S C$' "the end of messages at the stop"
+heard '^[0-9]+ S O$' "the restarted feed's start of messages"
+if docker logs "$LISTENER" 2>&1 | grep -E '^(GAP|AGAIN)'; then
+    fail "the ITCH sequence did not continue over the restart"
+fi
+ok "the ITCH feed continued its sequence over a restart, with nothing lost or sent twice"
 echo "compose smoke passed"

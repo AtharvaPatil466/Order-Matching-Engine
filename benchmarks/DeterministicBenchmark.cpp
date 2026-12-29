@@ -2,6 +2,7 @@
 //
 // LISTENER: the engine's internal OCO observer only (every MatchingEngine book
 // carries one), so the book builds and dispatches its updates; no user listener.
+// Except --workload itch-listener, which attaches an ItchPublisher to the book.
 //
 // Roadmap Phase 5, Week 17: Deterministic Benchmark Harness
 //
@@ -11,6 +12,7 @@
 //
 // Outputs a JSON file with the full latency distribution.
 
+#include "ItchPublisher.h"
 #include "MatchingEngine.h"
 #include "Utils.h"
 #include <algorithm>
@@ -20,8 +22,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
+#include <optional>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace OrderMatcher;
@@ -125,22 +130,78 @@ struct OrderSpec {
     // time rather than at run time.
     enum class Kind : uint8_t { New, Cancel } kind = Kind::New;
     OrderId   cancelTarget = 0;
+    ParticipantId participant = 0;   // 0: 1 and 2 in turn
 };
 
 // Workload shape.
 //
 //   AddOnly      every event is a new Limit order. The original workload, and
-//                still the DEFAULT — see the note in main() about why changing
-//                the default would quietly invalidate this gate's thresholds.
-//   CancelHeavy  ~40% cancels against orders already resting in the book.
+//                still the DEFAULT.
+//   CancelHeavy  ~40% cancels against orders already resting in the book:
+//                intrusive-list removal, price-level teardown, the order-id
+//                lookup. Cancels are the largest share of real venue traffic
+//                (RealisticFlowBenchmark models them at 44%).
+//   DeepLevel    8,000 orders rest at two prices before the clock starts; the
+//                events cancel from anywhere in those queues, join their backs
+//                and fill their fronts. What an O(queue) step would show in,
+//                and the others, spread over 100,000 ticks, would not.
+//   ItchListener CancelHeavy's events with an ItchPublisher on the book: what
+//                building and dispatching updates to a listener that encodes
+//                every one costs the matching thread.
 //
-// WHY CancelHeavy EXISTS. The blocking regression gate
-// (.github/workflows/benchmark-gate.yml) runs this binary, and with AddOnly it
-// exercises only the insert path. A regression in cancel — intrusive-list
-// removal, price-level teardown, the order-id hash lookup — passes the gate
-// completely unseen, and cancel is the single largest share of real venue
-// traffic (RealisticFlowBenchmark models it at 44%).
-enum class WorkloadShape { AddOnly, CancelHeavy };
+// The blocking regression gate (.github/workflows/benchmark-gate.yml) times all
+// four, each against the same one of the merge base.
+enum class WorkloadShape { AddOnly, CancelHeavy, DeepLevel, ItchListener };
+
+constexpr std::pair<const char*, WorkloadShape> kShapes[] = {
+    {"add-only", WorkloadShape::AddOnly},
+    {"cancel-heavy", WorkloadShape::CancelHeavy},
+    {"deep-level", WorkloadShape::DeepLevel},
+    {"itch-listener", WorkloadShape::ItchListener},
+};
+
+// DeepLevel: orders resting before the clock starts, half a side.
+constexpr size_t   kDeepOrders = 8000;
+constexpr Price    kDeepBid = 100'0000, kDeepAsk = 100'0100;
+constexpr Quantity kDeepQty = 10;
+constexpr ParticipantId kDeepTaker = 3;   // rests nothing
+
+// The first kDeepOrders specs are the resting queues, not timed.
+std::vector<OrderSpec> generateDeepLevel(uint64_t seed, size_t count) {
+    std::mt19937_64 rng(seed);
+    std::uniform_int_distribution<int> kindDist(0, 99);
+    std::vector<OrderSpec> orders;
+    std::vector<OrderId>   live;
+    orders.reserve(kDeepOrders + count);
+    const auto join = [&](Side side) {
+        orders.push_back({side, side == Side::Buy ? kDeepBid : kDeepAsk, kDeepQty,
+                          OrderType::Limit});
+        live.push_back(static_cast<OrderId>(orders.size()));   // ids are 1-based positions
+    };
+    // Sides in pairs, so each side's queue alternates between the participants.
+    for (size_t i = 0; i < kDeepOrders; ++i) join(i / 2 % 2 == 0 ? Side::Buy : Side::Sell);
+    for (size_t i = 0; i < count; ++i) {
+        const int  kind = kindDist(rng);
+        const Side side = rng() % 2 == 0 ? Side::Buy : Side::Sell;
+        if (kind < 45) {
+            const size_t idx = rng() % live.size();
+            OrderSpec cancel{};
+            cancel.kind = OrderSpec::Kind::Cancel;
+            cancel.cancelTarget = live[idx];
+            live[idx] = live.back();
+            live.pop_back();
+            orders.push_back(cancel);
+        } else if (kind < 90) {
+            join(side);
+        } else {   // takes the front of the other queue, and rests nothing
+            OrderSpec taker{side, side == Side::Buy ? kDeepAsk : kDeepBid, kDeepQty,
+                            OrderType::Limit};
+            taker.participant = kDeepTaker;   // or self-trade prevention stops half of them
+            orders.push_back(taker);
+        }
+    }
+    return orders;
+}
 
 std::vector<OrderSpec> generateWorkload(uint64_t seed, size_t count,
                                         WorkloadShape shape) {
@@ -173,7 +234,7 @@ std::vector<OrderSpec> generateWorkload(uint64_t seed, size_t count,
         // the resting pool and the benchmark ends up timing an empty book at
         // cancel-shaped labels. RealisticFlowBenchmark's header records exactly
         // that bug in an earlier version of itself.
-        const bool wantCancel = shape == WorkloadShape::CancelHeavy &&
+        const bool wantCancel = shape != WorkloadShape::AddOnly &&
                                 kindDist(rng) < 40 && !live.empty();
 
         if (wantCancel) {
@@ -255,14 +316,10 @@ int main(int argc, char* argv[]) {
     std::string outputPath = "benchmark_results.json";
     std::string mode = "full";
 
-    // DEFAULT IS AddOnly, AND CHANGING THAT DEFAULT WOULD BE A BREAKING CHANGE
-    // TO A BLOCKING GATE. scripts/check_benchmark_regression.py gates on
-    // p50 +10% / p99 +25%, and those numbers are not round guesses — its header
-    // records them as derived from 40 runs of THIS binary on THIS workload,
-    // reduced to min-of-5 groups, taking the worst false delta between two
-    // byte-identical builds. A different workload has a different noise floor,
-    // so silently switching the default would leave the gate enforcing limits
-    // that were never measured for what it is now measuring.
+    // The gate's thresholds (scripts/check_benchmark_regression.py) were
+    // measured per workload: changing what a name runs, or these defaults, means
+    // measuring its noise again.
+    const char* workloadName = "add-only";
     WorkloadShape shape = WorkloadShape::AddOnly;
 
     for (int i = 1; i < argc; ++i) {
@@ -278,24 +335,22 @@ int main(int argc, char* argv[]) {
             mode = "lean";
         } else if (std::strcmp(argv[i], "--workload") == 0 && i + 1 < argc) {
             const char* w = argv[++i];
-            if (std::strcmp(w, "add-only") == 0) {
-                shape = WorkloadShape::AddOnly;
-            } else if (std::strcmp(w, "cancel-heavy") == 0) {
-                shape = WorkloadShape::CancelHeavy;
-            } else {
-                std::fprintf(stderr,
-                    "--workload takes add-only or cancel-heavy (got \"%s\")\n", w);
+            const auto* known = std::find_if(std::begin(kShapes), std::end(kShapes),
+                [w](const auto& k) { return std::strcmp(k.first, w) == 0; });
+            if (known == std::end(kShapes)) {
+                std::fprintf(stderr, "unknown --workload \"%s\" (try --help)\n", w);
                 return 2;
             }
+            workloadName = known->first;
+            shape = known->second;
         } else if (std::strcmp(argv[i], "--help") == 0) {
             std::printf("Usage: DeterministicBenchmark [--seed S] [--iterations N]\n"
                         "         [--orders N] [--output PATH] [--lean]\n"
-                        "         [--workload add-only|cancel-heavy]\n\n"
-                        "  --workload  add-only (default) is new Limit orders only.\n"
-                        "              cancel-heavy adds ~40%% cancels against\n"
-                        "              resting orders, so the cancel path is\n"
-                        "              measured too. The blocking regression gate\n"
-                        "              uses add-only; see the note in main().\n");
+                        "         [--workload NAME]\n\n"
+                        "  add-only (default)  new Limit orders\n"
+                        "  cancel-heavy        ~40%% cancels of resting orders\n"
+                        "  deep-level          8,000 orders at two prices: cancels, joins, fills\n"
+                        "  itch-listener       cancel-heavy with an ITCH publisher on the book\n");
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: \"%s\" (try --help)\n", argv[i]);
@@ -315,16 +370,26 @@ int main(int argc, char* argv[]) {
     std::printf("TSC ratio: %.4f ns/tick\n\n", tscNsRatio);
     
     // Generate deterministic workload
-    auto workload = generateWorkload(seed, ordersPerIteration, shape);
+    const bool   deep = shape == WorkloadShape::DeepLevel;
+    const auto   workload = deep ? generateDeepLevel(seed, ordersPerIteration)
+                                 : generateWorkload(seed, ordersPerIteration, shape);
+    const size_t untimed = deep ? kDeepOrders : 0;
+    uint64_t     itchBytes = 0;   // read at the end, so no publish can be optimized away
     
     // Collect all latencies across all iterations
     std::vector<double> allLatencies;
     allLatencies.reserve(static_cast<size_t>(iterations) * ordersPerIteration);
     
     for (int iter = 0; iter < iterations; ++iter) {
+        std::optional<ItchPublisher> itch;   // outlives the engine that calls it
         MatchingEngine engine;
         engine.addSymbol(1);
         engine.start();
+        if (shape == WorkloadShape::ItchListener) {
+            OrderBook& book = *engine.getOrderBook(1);
+            itch.emplace(book, [&itchBytes](std::string_view frame) { itchBytes += frame.size(); });
+            book.setEventListener(&*itch);
+        }
         
         // Set up risk limits if in full mode
         if (mode == "full") {
@@ -334,6 +399,7 @@ int main(int argc, char* argv[]) {
             limits.maxPositionSize = 10000;
             engine.setRiskLimits(1, 1, limits);
             engine.setRiskLimits(1, 2, limits);
+            engine.setRiskLimits(1, kDeepTaker, limits);
             
             if (auto* book = engine.getOrderBook(1)) {
                 book->setCircuitBreakerThreshold(0.10);
@@ -350,11 +416,12 @@ int main(int argc, char* argv[]) {
                 engine.cancelOrder(1, spec.cancelTarget);
             } else {
                 engine.processOrder(1, static_cast<OrderId>(i + 1),
-                                   (i % 2) + 1,  // Alternate participants
+                                   spec.participant != 0 ? spec.participant : (i % 2) + 1,
                                    spec.side, spec.price, spec.qty, spec.type);
             }
 
             uint64_t tscEnd = hwTimestamp();
+            if (i < untimed) continue;
             double latencyNs = static_cast<double>(tscEnd - tscStart) * tscNsRatio;
             allLatencies.push_back(latencyNs);
         }
@@ -366,6 +433,11 @@ int main(int argc, char* argv[]) {
         }
     }
     
+    if (shape == WorkloadShape::ItchListener && itchBytes == 0) {
+        std::fprintf(stderr, "itch-listener: the publisher sent nothing\n");
+        return 1;
+    }
+
     // Compute distribution
     auto dist = computeDistribution(allLatencies);
     
@@ -384,8 +456,6 @@ int main(int argc, char* argv[]) {
     // Write JSON. A failure here is fatal: the CI gate's entire input is this
     // file, so reporting success without producing it is how a partial run
     // silently shrinks the sample set one side is reduced over.
-    const std::string workloadName =
-        shape == WorkloadShape::CancelHeavy ? "cancel-heavy" : "add-only";
     if (!writeJsonReport(outputPath, dist, seed, iterations, tscNsRatio, mode,
                          workloadName)) {
         return 1;

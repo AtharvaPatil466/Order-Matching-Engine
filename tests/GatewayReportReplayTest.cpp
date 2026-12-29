@@ -181,8 +181,10 @@ void restartKeepsTheStream() {
 
 // A session reaped for not reading gets everything it missed when it comes
 // back, paced: its backlog is bigger than what got it reaped.
-void reapedSessionCatchesUp() {
-    const std::string store = freshStore("replay_reaped.reports");
+// A session owed more reports than its output holds is sent the rest from the
+// store as it reads, and so is one that comes back to a long backlog.
+void burstIsPaced() {
+    const std::string store = freshStore("replay_burst.reports");
     Venue v(store);
     TestClient slow;
     CHECK(slow.connect(v.port(), /*rcvBuf=*/4096), "connect");
@@ -195,13 +197,14 @@ void reapedSessionCatchesUp() {
               f.r.type == kAck,
           "resume refused");
     CHECK(slow.sendOrderV2(limit(kMaker, 1, Side::Sell, 100, 1'000'000), 3), "rest");
-    while (readFrame(slow.fd(), f) && !f.isAnswer()) {}
+    uint64_t next[3] = {0, 1, 1};   // the next number of each participant's stream
+    while (readFrame(slow.fd(), f) && !f.isAnswer()) ++next[f.stream.participant];
     CHECK(f.r.type == kAck, "rest refused");
     // From here `slow` reads nothing; every IOC is a fill it is told of. The
-    // taker pipelines them, so a pass runs many and syncs the store once.
+    // taker pipelines them and does not wait for its reports, so on a slow disk
+    // it is owed thousands at once itself.
     Session taker(v.port(), "taker", "t-secret");
     int fills = 0;
-    size_t takerReports = 0;   // `slow` is sent these too
     const auto burst = [&] {
         constexpr int kBurst = 200;
         for (int i = 0; i < kBurst; ++i)
@@ -210,40 +213,28 @@ void reapedSessionCatchesUp() {
                   "send IOC");
         for (int i = 0; i < kBurst; ++i) CHECK(taker.answer().r.type == kAck, "IOC");
         fills += kBurst;
-        // Answers do not wait for the store's sync, reports do. Without this wait a
-        // slow disk lets the taker run thousands of fills ahead, and their reports,
-        // released at once, get it reaped too.
-        CHECK(taker.await([&](const Frame& f) { return f.r.orderId == static_cast<OrderId>(fills); }),
-              "the burst's last fill");
-        takerReports += taker.reports.size();
-        taker.reports.clear();
     };
-    // A Linux kernel can buffer tens of MB for a socket that is not read
-    // (48,600 fills' worth in one ASan run), so the wait is capped: past it
-    // the session leaves on its own, and the resume below is the same.
-    constexpr int kMaxFills = 16000;
-    while (v.gateway.clientCount() == 2 && fills < kMaxFills / 2) burst();
-    const bool reaped = v.gateway.clientCount() == 1;
-    const int beforeReap = fills;
-    // What a session that does not read is sent before it is reaped: the
-    // gateway's 1 MiB plus whatever this kernel buffers for the socket.
-    const size_t reapFrames = static_cast<size_t>(beforeReap) + takerReports;
-    // And more while it is away: enough that the maker's backlog alone, sent
-    // to a session that is not reading, would get it reaped unless paced.
-    const size_t paceFrames = reapFrames + reapFrames / 4;
-    for (int i = 0; i < 5 || (reaped && static_cast<size_t>(fills) < paceFrames && fills < kMaxFills);
-         ++i)
-        burst();
-    const bool paceTested = reaped && static_cast<size_t>(fills) >= paceFrames;
-    std::printf("  %s after %zu frames (%d fills); %d in all; pacing %s\n",
-                reaped ? "reaped" : "not reaped: left", reapFrames, beforeReap, fills,
-                paceTested ? "tested" : "not tested: kernel buffers too big");
+    // Four times what fills the gateway's 1 MiB and a Mac's socket buffers. A
+    // Linux kernel can buffer tens of MB for a socket that is not read; there
+    // nothing may be left to pace, and the line printed below says so.
+    while (fills < 4800) burst();
     // Every fill is stored once the taker hears of a report released after
     // its last one: the store syncs in release order, one batch at a time, off
     // the event thread, and a batch can end inside one request's reports.
     constexpr OrderId kMarker = 900'000;   // rests below the maker's sell
     CHECK(taker.request(limit(kTaker, kMarker, Side::Buy, 99, 1)).r.type == kAck, "marker");
     CHECK(taker.await([&](const Frame& f) { return f.r.orderId == kMarker; }), "marker's report");
+    CHECK(v.gateway.clientCount() == 2, "a burst of reports got the session cut off");
+
+    // Now it reads: every report of both streams, once and in order.
+    size_t frames = 0;
+    for (; next[kMaker] <= static_cast<uint64_t>(1 + fills); ++frames) {
+        CHECK(readFrame(slow.fd(), f), "the reports stopped");
+        CHECK(f.tagged && f.stream.streamSeq == next[f.stream.participant]++,
+              "a gap, a repeat or a reorder in the reports");
+    }
+    std::printf("  %zu frames read late, %llu reports paced from the store\n", frames,
+                static_cast<unsigned long long>(v.gateway.reportsReplayed()));
     slow.disconnect();
     v.awaitClients(1);
 
@@ -273,7 +264,7 @@ void reapedSessionCatchesUp() {
           "IOC");
     CHECK(back.await(streamSeq(kMaker, expect)), "no live fill after the replay");
     std::filesystem::remove(store);
-    std::puts("reapedSessionCatchesUp passed");
+    std::puts("burstIsPaced passed");
 }
 
 // A drop copy hears every report of the participants it covers, tagged with
@@ -387,6 +378,39 @@ void quietDropCopyStays() {
     std::puts("quietDropCopyStays passed");
 }
 
+// Pacing does not keep a session that reads nothing: one that takes no byte of
+// what it is owed for the idle timeout is cut, a drop copy too.
+void unreadSessionIsCut() {
+    const std::string store = freshStore("replay_unread.reports");
+    Venue v(store, true, /*idleSeconds=*/2);
+    Session listening(v.port(), "dc-maker", "d-secret");
+    Session unread(v.port(), "dc-all", "a-secret", /*rcvBuf=*/4096);
+    Session taker(v.port(), "taker", "t-secret");
+    // Far more than any kernel buffers here is not certain, so ask for it in
+    // rounds, and give up on the case where the kernel takes everything.
+    OrderId id = 1;
+    for (int round = 0; round < 60 && v.gateway.clientCount() == 3; ++round) {
+        for (int i = 0; i < 200; ++i)
+            CHECK(taker.c.sendOrderV2(limit(kTaker, id++, Side::Buy, 100, 1, OrderType::IOC),
+                                      taker.nextRequestId++), "send IOC");
+        for (int i = 0; i < 200; ++i) CHECK(taker.answer().r.type == kAck, "IOC");
+        CHECK(taker.await([&](const Frame& f) { return f.r.orderId == id - 1; }), "last report");
+        taker.reports.clear();
+        usleep(100 * 1000);
+    }
+    const bool cut = v.gateway.clientCount() == 2;
+    std::printf("  a session that reads nothing: %s\n", cut ? "cut" : "not tested, the kernel took it all");
+#ifdef __APPLE__
+    CHECK(cut, "a session that reads nothing was kept");
+#endif
+    Session maker(v.port(), "maker", "m-secret");
+    CHECK(maker.request(limit(kMaker, 1, Side::Sell, 100, 10)).r.type == kAck, "rest");
+    CHECK(listening.await([](const Frame& f) { return f.stream.participant == kMaker; }),
+          "a drop copy with nothing to read was cut");
+    std::filesystem::remove(store);
+    std::puts("unreadSessionIsCut passed");
+}
+
 // What a client can see go wrong, the connection staying up each time.
 void resumeRefusals() {
     const std::string store = freshStore("replay_refusals.reports");
@@ -487,10 +511,11 @@ int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     if (only.empty() || only == "reconnect") reconnectReplaysWhatWasMissed();
     if (only.empty() || only == "restart") restartKeepsTheStream();
-    if (only.empty() || only == "reaped") reapedSessionCatchesUp();
+    if (only.empty() || only == "burst") burstIsPaced();
     if (only.empty() || only == "dropcopy") dropCopySeesCoveredParticipants();
     if (only.empty() || only == "routing") routingFollowsLogins();
     if (only.empty() || only == "idle") quietDropCopyStays();
+    if (only.empty() || only == "unread") unreadSessionIsCut();
     if (only.empty() || only == "refusals") resumeRefusals();
     if (only.empty() || only == "storefull") fullStoreWithholdsAndRefuses();
     std::puts("GatewayReportReplayTest passed");

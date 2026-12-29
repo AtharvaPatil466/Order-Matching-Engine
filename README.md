@@ -362,7 +362,8 @@ stop's election, reported once as `Triggered` (`OrderStatus` value 7, not
 terminal and not an execution) before any fill it makes. They reach every session that may act
 for the order's participant; one with no session is not told later. A session
 that stops reading is disconnected once its queued output reaches the
-per-session ceiling (`TcpGateway::kMaxWriteBufBytes`). A cancel, modify or
+per-session ceiling (`TcpGateway::kMaxWriteBufBytes`) or, with `--report-store`,
+once it has taken nothing it is owed for 60 s. A cancel, modify or
 replace is answered Ack once it has run; whether it took effect follows as an
 `OrderUpdateNotification`: the order restated with its new leaves (a replace is
 restated before any fill its new price makes, so those fills count down from

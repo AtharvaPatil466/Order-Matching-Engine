@@ -790,9 +790,10 @@ outcome of each cancel, modify and replace (MatchingRules Rule 2.6). They leave
 only after the journal entry behind them is synced. A stop's election is
 reported once, as `Triggered` (status value 7), before any fill it makes. A report for a participant with no live session is
 counted (`gateway_reports_undelivered_total`) and, without `--report-store`,
-lost; a session that stops reading is disconnected at 1 MiB of queued output.
-With `--report-store` both get what they missed when they resume ("Report
-streams", below). Order ids are scoped by
+lost. A session that takes no byte of what it is owed for 60 s is disconnected
+(`gateway_reader_stalled` in the log), and one without `--report-store` also at
+1 MiB of queued output. With `--report-store` both get what they missed when
+they resume ("Report streams", below). Order ids are scoped by
 participant: a cancel, modify or replace names the participant that entered
 the order.
 
@@ -1425,10 +1426,11 @@ meanwhile it is dropped at once; a client that only ended its sending side keeps
 its session, and its answers, until it is read again.
 
 Answers do not wait for the report store, reports do. A client that sends
-thousands of orders without waiting for their reports can, when the store's disk
-is slow, be owed more than 1 MiB of them at once, and is then disconnected
-although it was reading. Nothing is lost: it logs in again and resumes. Wait for
-reports now and then, or resume on every disconnect.
+thousands of orders without waiting for their reports, or kills thousands at
+once, can be owed more of them than a session's output holds. Past 512 KiB
+queued it is sent the rest from the store as it reads, in order, as after a
+resume, and those count in `gatewayReportsReplayed`. Without `--report-store`
+it is disconnected at 1 MiB.
 
 `benchmarks/ReportStoreBenchmark DIR OrderEngine [-- extra flags]` measures it
 on your disk. What it printed on two (2026-12-22; IOCs against a resting sell,

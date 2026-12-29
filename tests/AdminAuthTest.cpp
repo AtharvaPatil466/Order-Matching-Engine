@@ -92,6 +92,7 @@ std::string httpGet(uint16_t port, const std::string& path,
 }  // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);   // a stall shows where it stopped
     MatchingEngine engine;
     engine.addSymbol(0);
     engine.startAsync(1, 256);

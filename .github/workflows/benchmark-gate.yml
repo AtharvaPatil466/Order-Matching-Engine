@@ -255,15 +255,15 @@ jobs:
               --workload "${workload}" --output /tmp/probe.json >/dev/null 2>&1 || rc=$?
             if [ "${rc}" -eq 2 ] && [ "${workload}" != add-only ]; then
               echo "::notice::${workload} is new in this PR: run on head, compared with nothing"
-              run_once "${GITHUB_WORKSPACE}" head 1
+              run_once "${GITHUB_WORKSPACE}" head 1 "${workload}"
               continue
             elif [ "${rc}" -ne 0 ]; then
               echo "The merge base's benchmark failed on ${workload} (exit ${rc})."
               exit 1
             fi
             for run in $(seq 1 "${BENCH_RUNS}"); do
-              run_once "${GITHUB_WORKSPACE}" head "${run}"
-              run_once /tmp/base base "${run}"
+              run_once "${GITHUB_WORKSPACE}" head "${run}" "${workload}"
+              run_once /tmp/base base "${run}" "${workload}"
             done
 
             # Both sides must have produced exactly BENCH_RUNS files. The binary

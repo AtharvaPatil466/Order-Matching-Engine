@@ -3002,9 +3002,15 @@ uint64_t OrderBook::cancelAllForParticipant(ParticipantId participantId) {
 // ─── Time-based expiry ───────────────────────────────────────────────────────
 
 void OrderBook::expireOrders(uint64_t currentTime, const ExpireFn& onExpire) {
-    std::unique_lock<std::mutex> lock(bookLock_);
     bool refused = false;
-    (void)expireDueLocked(currentTime, onExpire, refused);
+    size_t expired = 0;
+    do {   // a batch at a time, and between two a waiting read gets in
+        std::unique_lock<std::mutex> lock(bookLock_);
+        if (currentTime < earliestExpiry_) return;   // nothing is due: no walk
+        expired = expireDueLocked(currentTime, onExpire, refused);
+        lock.unlock();
+        letReadersIn();
+    } while (expired == kMaxExpiryBatch && !refused);
 }
 
 // Precondition: bookLock_ held. See the declaration.

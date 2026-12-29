@@ -62,6 +62,43 @@ void run(MatchingEngine& e, const char* mode) {
     std::printf("  %s: GTD/DAY with no expiry and no session end rejected\n", mode);
 }
 
+// More than one batch (4096) due at once: one sweep takes them all, where the
+// rest used to wait, still displayed, for the next interval. A sweep with nothing
+// due skips the walk on the book's earliest expiry, so that bound must follow an
+// order that arrives with an earlier one.
+void aSweepLeavesNothingDue() {
+    constexpr OrderId kCohort = 9'000;
+    OrderBook book(kSym, MatchAlgorithm::PriceTime, 20'000);
+    const auto rest = [&](OrderId id, uint64_t expiry) {
+        book.addOrder(id, 1, Side::Buy, 10'000 - static_cast<Price>(id % 100), 5, OrderType::Limit, 0,
+                      0, TimeInForce::GTD, expiry);
+        assert(book.getOrder(id));
+    };
+    for (OrderId id = 1; id <= kCohort; ++id) rest(id, 5'000);
+    rest(kCohort + 1, 9'000);
+    size_t recorded = 0;
+    const OrderBook::ExpireFn record = [&](OrderId) { return ++recorded != 0; };
+    book.expireOrders(4'999, record);
+    assert(recorded == 0);
+    book.expireOrders(5'000, record);
+    assert(recorded == kCohort && "part of a cohort waited for another sweep");
+    assert(book.getOrder(kCohort + 1));
+
+    book.expireOrders(6'000, record);   // nothing due: the bound is 9000
+    rest(kCohort + 2, 7'000);
+    book.expireOrders(7'000, record);
+    assert(recorded == kCohort + 1 && !book.getOrder(kCohort + 2) && book.getOrder(kCohort + 1));
+
+    // A refused record ends the sweep, whatever is left.
+    for (OrderId id = kCohort + 3; id <= 2 * kCohort; ++id) rest(id, 8'000);
+    size_t asked = 0;
+    book.expireOrders(8'000, [&](OrderId) { return ++asked < 10; });
+    assert(asked == 10);
+    book.expireOrders(9'000, record);
+    assert(!book.getOrder(2 * kCohort) && !book.getOrder(kCohort + 1));
+    std::puts("  a sweep expires every order due, however many, and none that is not");
+}
+
 }  // namespace
 
 int main() {
@@ -93,6 +130,7 @@ int main() {
         e.stop();
         std::puts("  with a SessionScheduler: DAY with no expiry admitted, ended by the session");
     }
+    aSweepLeavesNothingDue();
     std::puts("ExpiryAdmissionTest passed");
     return 0;
 }

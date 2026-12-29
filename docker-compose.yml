@@ -29,10 +29,6 @@ services:
       # Fail-closed, like the admin token: no credentials file, no engine.
       - ${OB_PARTICIPANT_CREDENTIALS_FILE:?set OB_PARTICIPANT_CREDENTIALS_FILE — a file of user:secret:id[,id...] lines}:/app/config/participants.cred:ro
     environment:
-      # The image binds the admin port to 0.0.0.0 for a published port or a
-      # probe from outside the container. Here only the sidecar and the health
-      # check below use it, and both are inside.
-      - OB_ADMIN_BIND=127.0.0.1
       - OB_PARTICIPANT_CREDENTIALS=/app/config/participants.cred
       - OB_JOURNAL_PATH=/app/journal/primary.wal
       # Alone unless the three below are set, all or none (docs/Runbook.md §10,
@@ -151,7 +147,6 @@ services:
       - ${OB_ENGINE_CONFIG:-./config/engine.conf.example}:/app/config/engine.conf:ro
       - ${OB_PARTICIPANT_CREDENTIALS_FILE:?set OB_PARTICIPANT_CREDENTIALS_FILE — a file of user:secret:id[,id...] lines}:/app/config/participants.cred:ro
     environment:
-      - OB_ADMIN_BIND=127.0.0.1
       - OB_PARTICIPANT_CREDENTIALS=/app/config/participants.cred
       - OB_JOURNAL_PATH=/app/journal/standby.wal
       - OB_CLUSTER_ID=${OB_CLUSTER_ID:-}

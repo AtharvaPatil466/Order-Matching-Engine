@@ -2125,6 +2125,12 @@ stay on `127.0.0.1` in plaintext, unpublished:
 | 9443, every interface | Order entry (§8, "TLS on the order port") | `127.0.0.1:9001` |
 | 8443, the host's `127.0.0.1` | Admin HTTP (§4) | `127.0.0.1:8080` |
 
+The ITCH feed (§8) is off. To turn it on, point `OB_ENGINE_CONFIG` at a copy of the
+example with `itch_dest` set and `itch_seq_file` and `itch_store` under `/app/journal`, the
+volume. A multicast `itch_dest` reaches the containers on the compose network; Docker's
+bridge does not route it further, so a subscriber on another host needs a unicast
+`itch_dest`, or an engine that runs on the host's own network.
+
 It requires `OB_ADMIN_TOKEN`, `OB_PARTICIPANT_CREDENTIALS_FILE` and
 `OB_TLS_CERT_DIR`: a directory with `server.crt` and `server.key`, the key
 owned by uid 10001 (§8, "Who owns the key"). Every participant id in the credentials file

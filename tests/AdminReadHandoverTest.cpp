@@ -15,6 +15,8 @@
 //   * A kill switch hands the book over between two of its cancels.
 //   * A read that waited while the journal halted answers journal_halted, not
 //     the order the halt left without a record on disk.
+//   * /health and /readyz answer while a read waits; what else is asked queues
+//     behind it, and past kMaxQueued is refused at once.
 
 #include "AdminServer.h"
 #include "GatewayProcess.h"
@@ -27,6 +29,7 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace OrderMatcher;
 
@@ -167,12 +170,44 @@ void aReadThatWaitedOutAHaltRefuses() {
     std::remove(path.c_str());
 }
 
+void probesDoNotWaitForARead() {
+    Venue v(Side::Buy);
+    v.admin.setReady(true);
+    v.start();
+    v.gate.armed.store(true);
+    v.submit(1, kBuyer, Side::Buy, 1);
+    until([&] { return v.gate.held.load(); });
+    std::thread reader([&] { (void)gwtest::httpGet(v.admin.port(), "/book?symbolId=0"); });
+    until([&] { return v.engine.getOrderBook(kSym)->readerWaiting(); });
+
+    // Were they to wait for the read, this would hang: the gate is shut.
+    assert(gwtest::httpGet(v.admin.port(), "/health").find("\"ok\"") != std::string::npos);
+    assert(gwtest::httpGet(v.admin.port(), "/readyz").find("\"ready\"") != std::string::npos);
+
+    constexpr int kTooMany = 3;
+    std::atomic<int> refused{0}, served{0};
+    std::vector<std::thread> others;
+    for (size_t i = 0; i < AdminServer::kMaxQueued + kTooMany; ++i)
+        others.emplace_back([&] {
+            const std::string body = gwtest::httpGet(v.admin.port(), "/version");
+            (body.find("busy") != std::string::npos ? refused : served).fetch_add(1);
+        });
+    until([&] { return refused.load() == kTooMany; });
+    assert(served.load() == 0);
+    assert(gwtest::httpGet(v.admin.port(), "/health").find("\"ok\"") != std::string::npos);
+    v.gate.open.store(true);
+    reader.join();
+    for (auto& t : others) t.join();
+    assert(served.load() == static_cast<int>(AdminServer::kMaxQueued) && refused.load() == kTooMany);
+}
+
 }  // namespace
 
 int main() {
     aReadWaitsForOneRequest();
     aKillSwitchHandsOverBetweenCancels();
     aReadThatWaitedOutAHaltRefuses();
+    probesDoNotWaitForARead();
     std::puts("AdminReadHandoverTest passed");
     return 0;
 }

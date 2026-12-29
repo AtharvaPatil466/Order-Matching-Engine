@@ -14,9 +14,10 @@
 //               the rest, then live reports, with no gap and no duplicate.
 //   everycut:   the store cut at every record, whole and torn, is brought back
 //               to the same streams, and a second restart adds nothing.
-//   strangers:  an old store, a replaced journal, another journal's reports and a
-//               new store beside a checkpoint are each marked at the journal's
-//               end, and number on from what they hold.
+//   strangers:  an old store, a journal replaced by an empty or a longer one,
+//               another journal's reports and a new store beside a checkpoint are
+//               each marked at the journal's end, and number on from what they
+//               hold. Files from before journals had a number still belong together.
 //   checkpoint: a checkpoint waits for the reports of the records it drops; one
 //               whose store has failed is refused and the records stay.
 //   stuckstore: the shutdown's checkpoint is refused, not waited for, when the
@@ -375,6 +376,44 @@ void aStoreAndAJournalThatDoNotBelongTogether() {
         CHECK(s.append(kMaker, r) != 0 && s.flush(), "a stray report");
     }
     goesOn(other, copy, "a stray report after the mark");
+    // Another journal, longer than the store's: its index alone would pass.
+    fs::remove(other);
+    fs::remove(copy);
+    {
+        Venue v(other, copy);
+        v.start();
+        someTrading(v, 1, 12);
+    }
+    fs::copy_file(store, copy, fs::copy_options::overwrite_existing);
+    goesOn(other, copy, "another journal that is longer");
+    // Files from before journals had a number: nothing to compare, so the reports
+    // a crash kept from the store are made again as they were then.
+    {
+        const Streams whole = streamsOf(store);
+        for (const bool journalToo : {true, false}) {
+            fs::copy_file(journal, other, fs::copy_options::overwrite_existing);
+            copyTo(store, copy, ReportStore::kHeaderBytes + 5 * ReportStore::kRecordBytes);
+            if (journalToo) {
+                std::fstream f(other, std::ios::in | std::ios::out | std::ios::binary);
+                f.seekp(offsetof(JournalFileHeader, fileId));
+                f.write("\0\0\0\0", 4);
+                CHECK(f.good(), "a journal without a number");
+            } else {   // and a store whose marks name none: cut at one, and say it so again
+                for (uint64_t records = 5;; ++records) {
+                    copyTo(store, copy, ReportStore::kHeaderBytes + records * ReportStore::kRecordBytes);
+                    ReportStore s;
+                    std::string err;
+                    CHECK(s.open(copy, err), err.c_str());
+                    if (s.reportsAfterMark() != 0) continue;
+                    CHECK(s.mark(s.markedThrough()) && s.markedJournal() == 0, "a mark without a number");
+                    break;
+                }
+            }
+            const uint64_t had = streamsOf(copy).size();
+            CHECK(had < whole.size() && rebuildInto(other, copy) == whole.size() - had &&
+                      streamsOf(copy) == whole, "files without a number");
+        }
+    }
     // A new store beside a checkpointed journal.
     fs::remove(other);
     fs::copy_file(journal, other);

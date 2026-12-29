@@ -22,7 +22,9 @@
 //
 // Marks. A store that follows a journal ends every flush with one more record,
 // whose participant is kMarkParticipant and whose response's sequenceId is a
-// journal index X: every report of the records through X is stored. A restart
+// journal index X: every report of the records through X is stored. Its orderId
+// is the journal's number (JournalFileHeader::fileId; 0: not known), since an
+// index alone fits any journal that is long enough. A restart
 // makes again the reports after the last mark, less the ones that follow it
 // (a flush cut short), and stores the rest (ReportRebuild.h). A mark is an
 // ordinary record of a stream nobody can ask for, so a build from before marks
@@ -154,6 +156,12 @@ public:
         inFlight_.swap(buffered_);
         return true;
     }
+
+    // The number of the journal this store follows, for its marks to name.
+    void setJournal(uint32_t fileId) { journal_ = fileId; }
+    uint32_t journal() const { return journal_; }
+    // The one the last stored mark names. 0: none, or a mark from before numbers.
+    uint64_t markedJournal() const { return markedJournal_; }
 
     // Store a mark now, with whatever is buffered before it.
     bool mark(uint64_t through) {
@@ -308,6 +316,7 @@ private:
     void appendMark(uint64_t through) {
         GatewayResponse m{};
         m.sequenceId = through;
+        m.orderId = journal_;
         (void)append(kMarkParticipant, m);
     }
 
@@ -320,6 +329,8 @@ private:
         }
         std::memcpy(&markedThrough_, rec + kPrefixBytes + offsetof(GatewayResponse, sequenceId),
                     sizeof markedThrough_);
+        std::memcpy(&markedJournal_, rec + kPrefixBytes + offsetof(GatewayResponse, orderId),
+                    sizeof markedJournal_);
         marked_ = true;
         afterMark_ = 0;
     }
@@ -414,6 +425,8 @@ private:
     std::unordered_map<ParticipantId, Stream> streams_;
     bool marked_{false};                             // any mark stored
     uint64_t markedThrough_{0};
+    uint64_t markedJournal_{0};      // and the journal it names
+    uint32_t journal_{0};            // see setJournal()
     uint64_t afterMark_{0};                          // reports stored since it
     std::atomic<bool> failed_{false};
     std::atomic<uint64_t> stored_{0};

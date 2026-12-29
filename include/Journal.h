@@ -17,6 +17,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <utility>
@@ -107,7 +108,10 @@ struct JournalFileHeader {
     uint64_t coveredIndex;   // log index this file's checkpoint covers; 0: none
     uint64_t coveredTerm;    // and the term of the record at that index
     uint32_t headerCrc;      // CRC32-C of everything before it
-    uint32_t reserved;       // 0; keeps the header a multiple of 8
+    // Drawn once, when the journal is new, and kept by every checkpoint: what a
+    // report store's marks name it by (ReportStore.h). 0: written before this.
+    // After the CRC, which older builds check over what is before it.
+    uint32_t fileId;
 };
 #pragma pack(pop)
 
@@ -997,6 +1001,7 @@ public:
             // the synthetic orders into a file marked trusted, and the next boot
             // replayed them with no flag and no refusal.
             temp.contentEpoch_ = contentEpoch_;
+            if (fileId_ != 0) temp.fileId_ = fileId_;   // else it keeps its own new one
             // Its entry only matters once renamed, and the rename syncs it.
             temp.dirSyncPending_ = false;
             // The checkpoint's own records are not in the log.
@@ -1391,6 +1396,9 @@ public:
     // acted on: the records frame correctly, so this is not a read error, and
     // whether to refuse or override is the boot path's call.
     uint64_t contentEpoch() const { return contentEpoch_; }
+
+    // Which journal this is, whatever its name (JournalFileHeader). 0: not known.
+    uint32_t fileId() const { return fileId_; }
 
     // How many entries form the longest CRC-valid CONTIGUOUS prefix of the file
     // as it was opened — what recovery can legitimately replay. Exposed so the
@@ -2158,6 +2166,7 @@ private:
         h.coveredIndex  = covered_.index;
         h.coveredTerm   = covered_.term;
         h.headerCrc     = computeCRC32(&h, offsetof(JournalFileHeader, headerCrc));
+        h.fileId        = fileId_;
         return h;
     }
 
@@ -2169,6 +2178,7 @@ private:
         dataOffset_ = sizeof(JournalFileHeader);
         isV3_ = false;
         headerIsOld_ = false;
+        while (fileId_ == 0) fileId_ = std::random_device{}();   // truncate() keeps the one it had
         startAfter({});
     }
 
@@ -2500,6 +2510,7 @@ private:
 
         dataOffset_ = f.headerBytes;
         contentEpoch_ = h.contentEpoch;
+        fileId_ = isV3_ ? 0 : h.fileId;
         headerIsOld_ = h.formatVersion < JOURNAL_FORMAT_V3;
         if (h.formatVersion < JOURNAL_FORMAT_V1 || h.formatVersion > JOURNAL_FORMAT_CURRENT ||
             h.recordSize != recordBytes()) {
@@ -2784,6 +2795,7 @@ private:
     // waiting for the deferred header to be written. The read path overwrites it
     // for any file that already existed.
     uint64_t contentEpoch_{JOURNAL_EPOCH_NO_SEEDING};
+    uint32_t fileId_{0};
     // Bytes before the first record: header size, or 0 for a pre-header file.
     size_t dataOffset_{0};
     // A header is owed to this file but not yet written. See establishHeader().

@@ -1568,14 +1568,20 @@ Keep a store with its journal, and archive or restore them together. Where they
 do not belong together the boot does not guess: it logs
 `report_store_marked_at_journal_end` with the reason, adds nothing, and numbers
 on from what the store holds. That happens once for a store written before this
-build (`the store has no mark`), and for a journal that ends before its store.
+build (`the store has no mark`), and for a journal that was replaced: one that ends
+before its store, or that is not the one the store followed (`the store's reports
+are another journal's`). A journal gets a number of its own when it is new, keeps it
+through every checkpoint and copy, and the store names it. If the wrong journal was
+put there by mistake, stop, and put back both files from before that boot.
 A new, empty store beside a whole journal gets every report from the first
 record; beside a checkpointed one (the rotation above) its streams start at 1
 from there.
 
 **What can still be lost.** The unstored reports of a crash under an older build;
 those of a store deleted after a checkpoint (above); and nothing notices a journal
-replaced by another that has since grown past the store's last mark. A store with
+replaced by a copy of itself that went on by itself, or by one that no checkpoint
+has rewritten since a build from before journals had numbers, once it has grown past
+the store's last mark. A store with
 a damaged record that has whole records after it refuses to boot, naming the
 record; so does a store written by a build with another report layout.
 

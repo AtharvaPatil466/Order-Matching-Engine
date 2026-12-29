@@ -818,7 +818,10 @@ private:
     // between two requests while the books are copied, so the copy is exactly
     // the journal's entries up to that moment. Workers test cutRequested_ once
     // per loop and wait in holdForCut().
-    void pauseWorkersForCut();
+    // False when a worker has not come within kCutWait: it is stuck in a
+    // request, and until resumeWorkersAfterCut() the others wait for nothing.
+    static constexpr std::chrono::seconds kCutWait{5};
+    bool pauseWorkersForCut(bool giveUp);
     void resumeWorkersAfterCut();
     void holdForCut();
     std::atomic<bool>       cutRequested_{false};

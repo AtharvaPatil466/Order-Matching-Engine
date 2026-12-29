@@ -286,7 +286,7 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 | Project_Overview.md:380,436 | 60 s | CODE | `TcpGateway::idleTimeout_` |
 | Project_Overview.md:124,412 | 5 s · 5 s · 256 MiB | CODE | `ReplicationShipperOptions::checkpointWait`, `checkpointHoldBytes` |
 | Project_Overview.md:435 | 5 s | CODE | `MatchingEngine::commitWait_` |
-| Project_Overview.md:494 | 60 seconds | CODE | `TcpGateway::kStopWait` |
+| Project_Overview.md:494 | 60 seconds · 5 seconds | CODE | `TcpGateway::kStopWait`; `MatchingEngine::kCutWait` |
 | Project_Overview.md:499 | 0.75 MB/s · 3 MB/s | CODE, ARITH | `MoldRequestLimits` × 1472 bytes a datagram |
 
 ### docs/CapacityPlanning.md

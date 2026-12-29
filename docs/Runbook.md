@@ -478,8 +478,9 @@ minute
 - a checkpoint has run without ending: the journal grows. It waits for a stuck
   worker or store sync, or for its own disk writes.
 
-The other books trade on, except while a checkpoint takes its copy: a worker that
-sticks in that moment holds them all. **A kill switch does not get past a stuck
+The other books trade on. A worker that sticks just as a checkpoint takes its copy
+holds them for 5 seconds: the checkpoint then gives up (`checkpoint_gave_up_on_worker`)
+and is tried again. **A kill switch does not get past a stuck
 worker:** it cancels on every other worker's books at once, but its answer waits for
 all of them, and until it has it the order port answers nobody (with
 `POST /controls?block=N`, the admin port). Look at the disk (`dmesg`, `iostat`).

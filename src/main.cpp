@@ -1162,17 +1162,24 @@ int main(int argc, char* argv[]) {
     // somebody acts. Each has its own line on stderr too.
     constexpr std::chrono::seconds kLinkGrace{10};   // a link that dropped is mostly back sooner
     FailureWatch failures;
+    bool journalThere = true;
     failures.add(AlertLevel::Fatal, "Journal", [&]() -> std::string {
         const Journal* j = engine.getJournal();
         if (j && j->halted())
             return "HALTED: a write failed. No order is taken until a restart (docs/Runbook.md §7)";
-        // The next commit halts on it, but an idle engine has none. Only that no
-        // file is there: a checkpoint puts another one in its place.
-        struct stat st {};
-        const bool gone = j && !journalFile.empty() && ::stat(journalFile.c_str(), &st) != 0 &&
-                          errno == ENOENT;
-        return gone ? "its file is GONE: the next order halts it. Do not stop the engine; put the "
-                      "file back first (docs/Runbook.md §7)" : "";
+        // The next commit halts on it, but an idle engine has none. A standby
+        // may be putting the primary's file in place of its own: there, only
+        // that no file is there.
+        if (serving.load(std::memory_order_acquire)) {
+            journalThere = engine.journalFileIsThere().value_or(journalThere);
+        } else {
+            struct stat st {};
+            journalThere = !j || journalFile.empty() || ::stat(journalFile.c_str(), &st) == 0 ||
+                           errno != ENOENT;
+        }
+        return journalThere ? "" : "its file is GONE (removed or replaced): the next order halts "
+                                   "it. Do not stop the engine; put the file back first "
+                                   "(docs/Runbook.md §7)";
     });
     failures.add(AlertLevel::Fatal, "ReportStore", [&]() -> std::string {
         if (!serving.load(std::memory_order_acquire)) return "";   // a promotion may be opening it

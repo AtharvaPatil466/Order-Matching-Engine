@@ -418,6 +418,13 @@ public:
 
     // Access the underlying Journal (null if enableJournal not called).
     Journal* getJournal() { return journal_.get(); }
+    // Whether a restart would find the journal's file under its name; nothing
+    // when the journal is in use just now (its next commit looks too). Any thread.
+    std::optional<bool> journalFileIsThere() const {
+        std::unique_lock<std::mutex> lock(journalMutex_, std::try_to_lock);
+        if (!lock) return std::nullopt;
+        return !journal_ || journal_->fileIsThere();
+    }
 
     // ── C4: durable client acknowledgements ─────────────────────────────────
     //

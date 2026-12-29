@@ -1196,6 +1196,13 @@ public:
     // brings the journal back. Readable from any thread.
     bool halted() const { return halted_.load(std::memory_order_acquire); }
 
+    // Whether the path still names the file that is open (haltIfFileGone). With
+    // the caller's append lock held: a checkpoint swaps both.
+    bool fileIsThere() const {
+        int err = 0;
+        return !file_ || isNamed(fileno(file_), filePath_, err);
+    }
+
     // Group commit is bounded in TIME as well as count (roadmap 1.4-D3, JRN-3):
     // an append commits the batch once its oldest entry has waited this long.
     // A count bound alone left a quiet book's acked orders in batch_ for as

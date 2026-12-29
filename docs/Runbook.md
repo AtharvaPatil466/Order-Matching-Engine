@@ -386,7 +386,7 @@ starts, and again only after it was over:
 
 | Source | Level | When |
 |---|---|---|
-| `Journal` | fatal | The journal halted: no order is taken until a restart (§7). Or its file is gone, seen within a second: the next order halts it (§7, "Write failures") |
+| `Journal` | fatal | The journal halted: no order is taken until a restart (§7). Or its file was removed or replaced, seen within a second: the next order halts it (§7, "Write failures") |
 | `ReportStore` | fatal | The report store failed: the same (§8). A removed or replaced file is seen within a second |
 | `Replication` | fatal | On a standby or replica: it has had no primary for 10 s, so perhaps nobody trades. On the primary of a pair: another node was promoted, stop this one (§10) |
 | `Standby` | critical | On a primary: a standby or peer has been away for 10 s. Sent again when a second peer goes |
@@ -759,10 +759,12 @@ the next request, which is refused: `finding its file under its name ... failed`
 Do not stop the engine yet. A restart would not find what it acknowledged, but
 the open file still holds it: on Linux copy `/proc/PID/fd/N` (the message names
 both) to the journal's path, then restart. On macOS there is no such path, so
-look for where the file was moved to. An idle engine sends the `Journal` alert
-(§4) within a second of the file's removal; put back before the next order, it
-halts nothing and needs no restart. A file replaced by another is noticed only at
-the next request. Never rotate or clean up the journal by
+look for where the file was moved to. Before it halts, `ls -l /proc/PID/fd` shows
+N: the journal's path, marked `(deleted)` if it was removed. An idle engine sends the `Journal` alert
+(§4) within a second. The same file moved back before the next order halts
+nothing and needs no restart; a copy put there does, since the engine goes on
+writing into the old one. On a standby only a removal is noticed so early, not a
+replacement. Never rotate or clean up the journal by
 hand; checkpoints keep it small.
 
 **If you ran an earlier build:** before `851a1ae` (2026-12-24) an engine whose

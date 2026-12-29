@@ -25,12 +25,14 @@
 //   2. gracefulShutdown does NOT skip: it waits for the in-flight checkpoint and
 //      then runs its own, so the file on disk when it returns is its snapshot.
 //   3. The in-flight checkpoint commits, and a restart restores every order.
+//   4. A worker stuck at the cut holds the other workers for a bounded time only.
 
 #include "MatchingEngine.h"
 #include "TempPath.h"
 #include "StructuredLog.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -98,6 +100,16 @@ size_t countOrders(const OrderBook& book) {
     size_t n = 0;
     book.forEachOrder([&](const Order&) { ++n; });
     return n;
+}
+
+template <typename Cond>
+bool waitUntil(Cond cond) {
+    const auto giveUp = std::chrono::steady_clock::now() + 3 * kWait;
+    while (!cond()) {
+        if (std::chrono::steady_clock::now() >= giveUp) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
 }
 
 bool exists(const std::string& path) { return ::access(path.c_str(), F_OK) == 0; }
@@ -268,9 +280,73 @@ void testSizeCheckpointRunsOffTheMatchingThread() {
     std::cout << "testSizeCheckpointRunsOffTheMatchingThread PASSED" << std::endl;
 }
 
+// A worker that sticks after the checkpoint's drain and before its copy holds the
+// others only for a bounded time: the checkpoint gives up, they trade on, and the
+// next one is taken once it is back. It used to hold them for as long as it stuck.
+void testAStuckWorkerDoesNotHoldTheOthers() {
+    const std::string path = uniqueTempPath("ob_ckpt_stuck_worker.wal");
+    std::remove(path.c_str());
+    {
+        MatchingEngine engine;
+        engine.addSymbol(1);
+        engine.addSymbol(2);
+        engine.enableJournal(path);
+        std::array<std::atomic<bool>, 2> hold{true, true};
+        std::array<std::atomic<bool>, 2> in{false, false};
+        engine.setStepEndHook([&](size_t w) {
+            in[w] = true;
+            hold[w].wait(true);
+        });
+        engine.startAsync(2);
+        const size_t late = engine.workerOf(1), stuck = engine.workerOf(2);
+        assert(late != stuck);
+        const auto send = [&](SymbolId s, OrderId id) {
+            (void)engine.submitOrder(s, id, 1, Side::Buy, 10000, 10, OrderType::Limit);
+        };
+        send(1, 1);   // the drain waits for this one
+        assert(waitUntil([&] { return in[late].load(); }));
+        std::thread checkpointer([&] { engine.checkpoint(); });
+        assert(waitUntil([&] { return engine.checkpointInProgress() != 0; }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));   // and knows its targets
+        send(2, 2);   // not for this one, which sticks
+        assert(waitUntil([&] { return in[stuck].load(); }));
+        hold[late] = false;
+        hold[late].notify_all();
+        send(1, 3);
+        const uint64_t want = engine.requestsQueued(late);
+        const bool tradedOn = waitUntil([&] {
+            return engine.checkpointInProgress() == 0 && engine.requestsDone(late) >= want;
+        });
+        const bool stillStuck = engine.requestsDone(stuck) == 0;
+        hold[stuck] = false;
+        hold[stuck].notify_all();
+        checkpointer.join();
+        assert(tradedOn && stillStuck && "a stuck worker held the others through a checkpoint");
+        const uint64_t before = engine.getJournal()->bytesOnDisk();
+        for (OrderId id = 10; id < 60; ++id) {
+            send(1, id);
+            (void)engine.submitCancel(1, id, 1);
+        }
+        engine.waitForDrain();
+        engine.checkpoint();
+        assert(engine.getJournal()->bytesOnDisk() <= before + 40 * sizeof(JournalEntry) &&
+               "no checkpoint was taken once the worker was back");
+        engine.stopAsync();
+    }
+    MatchingEngine restarted;
+    restarted.addSymbol(1);
+    restarted.addSymbol(2);
+    restarted.enableJournal(path);
+    (void)restarted.replayJournal();
+    assert(countOrders(*restarted.getOrderBook(1)) == 2 && countOrders(*restarted.getOrderBook(2)) == 1);
+    std::remove(path.c_str());
+    std::cout << "testAStuckWorkerDoesNotHoldTheOthers PASSED" << std::endl;
+}
+
 }  // namespace
 
 int main() {
+    testAStuckWorkerDoesNotHoldTheOthers();
     testOneCheckpointAtATimeAndShutdownWaits();
     testSizeCheckpointRunsOffTheMatchingThread();
     std::cout << "All CheckpointConcurrencyTest tests passed." << std::endl;

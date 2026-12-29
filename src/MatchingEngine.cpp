@@ -1080,7 +1080,7 @@ void MatchingEngine::checkpointLoop() {
 
 // The cut. Workers never take bookMutex_, so a checkpoint holding it can wait
 // for them here; anything else holding bookMutex_ is waited out before this.
-void MatchingEngine::pauseWorkersForCut() {
+bool MatchingEngine::pauseWorkersForCut(bool giveUp) {
     std::unique_lock<std::mutex> lk(cutMutex_);
     cutRequested_.store(true, std::memory_order_release);
     for (size_t i = 0; i < numThreads_; ++i) {
@@ -1094,7 +1094,10 @@ void MatchingEngine::pauseWorkersForCut() {
             if (threadStats_[i].exited.load(std::memory_order_acquire)) ++gone;
         return workersAtCut_ + gone >= numThreads_;
     };
-    while (!cutCv_.wait_for(lk, std::chrono::milliseconds(1), allHere)) {}
+    const auto end = std::chrono::steady_clock::now() + kCutWait;
+    while (!cutCv_.wait_for(lk, std::chrono::milliseconds(1), allHere))
+        if (giveUp && std::chrono::steady_clock::now() >= end) return false;
+    return true;
 }
 
 void MatchingEngine::resumeWorkersAfterCut() {
@@ -3640,8 +3643,13 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
         std::vector<SymbolId> switchHalted;
         {
             std::lock_guard<std::mutex> booksLock(bookMutex_);
-            if (cut) pauseWorkersForCut();
             const CutGuard resume{*this, cut};
+            // The last one, at a stop, has nobody to hold up and no later one.
+            if (cut && !pauseWorkersForCut(/*giveUp=*/!waitIfBusy)) {
+                obSink().log(obEvent("checkpoint_gave_up_on_worker", LogSeverity::Error)
+                                 .kv("waited_ms", (long long)std::chrono::milliseconds(kCutWait).count()));
+                return;   // asked for again by the next record
+            }
             {
                 std::lock_guard<std::mutex> lock(journalMutex_);
                 if (!journal_) {

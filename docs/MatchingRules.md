@@ -1390,7 +1390,8 @@ The mechanism end to end:
    used to sweep every book on the caller's thread, under the workers (pinned by
    `tests/DaySweepWorkerTest.cpp`).
    > `src/MatchingEngine.cpp:500-519`, `src/MatchingEngine.cpp:947-968`, `src/MatchingEngine.cpp:2023-2046`
-3. Each book takes its **exclusive** `bookLock_` and calls `orderLookup_.forEach` — which walks
+3. Each book takes its **exclusive** `bookLock_`. If its earliest expiry (Rule 8.2) has not come,
+   the sweep ends there. Otherwise it calls `orderLookup_.forEach` — which walks
    **every slot of the hash table's capacity**, live or empty, testing each live order's
    `timeInForce` and `expiryTime`.
    > `src/OrderBook.cpp:2201-2221`, `include/FlatHashMap.h:222-237`
@@ -1416,8 +1417,9 @@ made exact by any walk that sees every order; only when an order may be due does
 table as the sweep does. Without a journal nothing of this runs. A pegged order does it before
 it is priced, so it is admitted against the best orders its record finds, as in replay.
 
-**It costs the hot path per sweep.** The sweep takes the same exclusive `bookLock_` that
-`addOrder` takes, so once per interval, matching stalls for the duration of a full hash-table
+**It costs the hot path per sweep that finds an order due.** One that finds none compares two
+numbers under the lock. Otherwise the sweep takes the same exclusive `bookLock_` that
+`addOrder` takes, so then matching stalls for the duration of a full hash-table
 walk plus the cancels. With the example configuration's `order_pool_capacity = 10000`
 (`config/engine.conf.example:23`) the table capacity is the next power of two above that at
 the configured load factor, so the walk is on the order of 16k–32k slot reads — cheap in
@@ -1455,16 +1457,14 @@ same operation (an elected stop), because nothing past the operation's record re
 FOK, breaker, uncross, replay with a clock that disagrees); `tests/JournalWriteAheadTest.cpp`
 (a new order and a replace that meet an expired maker, replayed).
 
-### Rule 8.4 — At most 4096 orders expire per sweep
+### Rule 8.4 — A sweep expires every order due, 4096 at a time
 
 The stack buffer is fixed at 4096. Once full, the scan keeps running but collects nothing
-more; the overflow waits for the **next** interval rather than triggering an immediate second
-pass.
+more; the sweep then walks the table again for the rest, until none is due or the journal
+refuses a record. It lets the book's lock go between two passes, so an admin read waits for at
+most one. The overflow used to wait for the next interval, still displayed.
 
-> `src/OrderBook.cpp:2206`, `src/OrderBook.cpp:2210`
-
-With the example pool capacity of 10,000 this is reachable — a session-end cohort of 5,000 DAY
-orders takes two sweeps, i.e. an extra second, to clear.
+**Status: Deliberate — pinned.** `tests/ExpiryAdmissionTest.cpp` (9,000 orders due at once).
 
 ### Rule 8.5 — DAY is treated exactly as GTD, plus a separate session-end sweep
 
@@ -1835,17 +1835,14 @@ exposed through `getLULDManager()`, and never driven, so its `Normal`/`Paused`/`
 state machine and dwell timer described a volatility pause the engine did not have. The real
 behaviour is Rules 7.4 and 7.5.
 
-### B9 — The expiry sweep's 4096 cap does not trigger an immediate second pass
+### B9 — The expiry sweep's 4096 cap does not trigger an immediate second pass (fixed)
 
-When more than 4096 orders expire in one interval, the sweep collects 4096, keeps scanning the
-rest of the table doing nothing (the guard `return`s from the lambda, not the loop), and the
-overflow waits a **full interval** rather than being swept again immediately.
+When more than 4096 orders expired in one interval, the sweep took 4096 and the overflow
+waited a **full interval**, still displayed. The sweep now goes on until none is due (Rule 8.4;
+`tests/ExpiryAdmissionTest.cpp`).
 
-> `src/OrderBook.cpp:2206-2216`
-
-**Severity: low.** It only shows up at session boundaries with large DAY cohorts, and the
-consequence is a bounded delay rather than an incorrect fill. Listed because Rule 8.4 would
-otherwise read as if the cap were free.
+**Severity: low.** It only showed up with large cohorts, and the consequence was a bounded
+delay, never an incorrect fill.
 
 ---
 

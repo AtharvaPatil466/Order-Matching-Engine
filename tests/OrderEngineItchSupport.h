@@ -65,6 +65,7 @@ enum Service : unsigned { kRetransmit = 1, kRequest = 2, kSnapshot = 4 };
 struct Engine {
     pid_t pid = -1;
     Ports ports;
+    const char* binary = ORDER_ENGINE_BIN;
     ~Engine() { kill9(); }
     void kill9() {
         if (pid <= 0) return;
@@ -158,7 +159,7 @@ void boot(Engine& e, const Files& files, uint16_t feedPort, const Layout& layout
         if (services & kSnapshot)
             args.insert(args.end(), {"--itch-snapshot-port", std::to_string(p.snapshot)});
         args.insert(args.end(), extra.begin(), extra.end());
-        e.pid = gwtest::startEngine(ORDER_ENGINE_BIN, p.gateway, args);
+        e.pid = gwtest::startEngine(e.binary, p.gateway, args);
         if (e.pid > 0) {
             e.ports = p;
             return;

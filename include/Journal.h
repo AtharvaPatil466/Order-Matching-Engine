@@ -16,6 +16,7 @@
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -1274,11 +1275,13 @@ public:
         return syncRunning_;
     }
 
-    // Which sync is running, read under the lock; then, without it, wait for
-    // that one to end. Its caller settles it.
-    uint64_t runningSync() const {
+    // Which sync is running, or none, read under the lock; then, without it, wait
+    // for that one to end. Its caller settles it. One question, not two: a sync
+    // that ended after syncRunning() said true was taken for the next one, which
+    // may never come.
+    std::optional<uint64_t> runningSync() const {
         std::lock_guard<std::mutex> lk(syncMu_);
-        return syncsRun_;
+        return syncRunning_ ? std::optional(syncsRun_) : std::nullopt;
     }
     void awaitSync(uint64_t running) const {
         std::unique_lock<std::mutex> lk(syncMu_);
@@ -2122,11 +2125,8 @@ private:
     // stat a commit, next to a disk sync.
     void haltIfFileGone() {
         if (!file_ || halted()) return;
-        struct stat open {}, named {};
-        if (::fstat(fileno(file_), &open) != 0) return;   // the write will say
-        const bool there = ::stat(filePath_.c_str(), &named) == 0;
-        const int err = there ? 0 : errno;
-        if (there && named.st_dev == open.st_dev && named.st_ino == open.st_ino) return;
+        int err = 0;
+        if (isNamed(fileno(file_), filePath_, err)) return;
         halt("finding its file under its name (removed or replaced while in use)", err);
         std::fprintf(stderr,
             "          DO NOT stop this process yet: a restart would not find what was\n"
@@ -2392,6 +2392,16 @@ public:
 #else
         return ::fdatasync(fd) == 0;
 #endif
+    }
+
+    // Whether `path` still names the file open as `fd`. If not, `err` is why it
+    // cannot be found, or 0 when another file is there.
+    static bool isNamed(int fd, const std::string& path, int& err) {
+        struct stat open {}, named {};
+        if (::fstat(fd, &open) != 0) return true;   // the next write will say
+        const bool there = ::stat(path.c_str(), &named) == 0;
+        err = there ? 0 : errno;
+        return there && named.st_dev == open.st_dev && named.st_ino == open.st_ino;
     }
 
     // Make a new directory entry next to `path` durable. False, errno set, when

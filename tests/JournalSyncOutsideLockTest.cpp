@@ -52,13 +52,15 @@ void appendsJoinTheNextSync(const std::string& path) {
         j.commitOnlyWhenAsked(true);
         for (OrderId id = 1; id <= 5; ++id) add(j, id);
         assert(j.pendingEntries() == 5 && j.durableIndex() == 0 && "an append committed unasked");
-        assert(j.beginSync() && j.syncRunning());
+        assert(!j.runningSync());
+        assert(j.beginSync() && j.syncRunning() && j.runningSync());
         assert(!j.beginSync() && "two syncs at once");
         add(j, 6);
         add(j, 7);
         assert(j.lastIndex() == 7 && "a record being synced was counted twice");
         assert(j.durableIndex() == 0 && !j.commitDue());
         j.runSync();
+        assert(!j.runningSync() && "an ended sync, or the next one, would be waited for");
         assert(j.durableIndex() == 0 && "durable before it was settled under the lock");
         j.settleSync();
         assert(j.durableIndex() == 5 && j.lastIndex() == 7 && j.pendingEntries() == 2);

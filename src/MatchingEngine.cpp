@@ -664,13 +664,25 @@ void MatchingEngine::startExpiryTimer(uint64_t intervalMs) {
     expiryIntervalMs_ = intervalMs;
     expiryRunning_ = true;
     expiryThread_ = std::thread([this]() {
+        std::vector<uint64_t> asked;   // each worker's queue just after its last sweep joined it
         while (expiryRunning_.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(expiryIntervalMs_));
             if (!expiryRunning_.load(std::memory_order_acquire)) {
                 break;
             }
-
-            expireOrdersFromClock();
+            if (!async_) {
+                expireOrdersFromClock();
+                continue;
+            }
+            // Not to a worker that has yet to finish the last one: where a sweep
+            // takes longer than the interval, they would only pile up, ahead of
+            // whatever waits for the queue.
+            asked.resize(numThreads_);
+            for (size_t i = 0; i < numThreads_; ++i) {
+                if (requestsDone(i) < asked[i]) continue;
+                queueExpiry(i, expiryNow());
+                asked[i] = requestsQueued(i);
+            }
         }
     });
 }
@@ -872,6 +884,8 @@ void MatchingEngine::workerLoop(size_t threadIndex) {
             }
 
             threadStats_[threadIndex].processed.fetch_add(1, std::memory_order_release);
+            // Between two requests the book is whole and nobody holds its lock.
+            if (const OrderBook* book = getOrderBook(req.symbolId)) book->letReadersIn();
             continue;
         }
 
@@ -1058,7 +1072,9 @@ void MatchingEngine::checkpointLoop() {
             needed = journal_ && journal_->needsCheckpoint(checkpointThresholdEntries_,
                                                            checkpointThresholdBytes_);
         }
-        if (needed) checkpointInternal(true);
+        // Drained first: behind a worker that does not finish it then waits here,
+        // and not inside the cut, which holds every other worker.
+        if (needed) checkpointInternal(false);
     }
 }
 
@@ -1158,10 +1174,9 @@ bool MatchingEngine::syncDurableIndex() {
     // them then syncs for all that was appended in between.
     const uint64_t mine = journal_->lastIndex();
     while (journal_->durableIndex() < mine) {
-        if (journal_->syncRunning()) {
-            const uint64_t running = journal_->runningSync();
+        if (const auto running = journal_->runningSync()) {
             lock.unlock();
-            journal_->awaitSync(running);
+            journal_->awaitSync(*running);
         } else if (journal_->beginSync()) {
             lock.unlock();
             journal_->runSync();
@@ -1694,6 +1709,7 @@ AddOrderResult MatchingEngine::addOrderRecorded(OrderBook& book, const OrderRequ
 }
 
 bool MatchingEngine::cancelJournaledFirst(OrderBook& book, OrderId id, uint64_t& appendOrdinal) {
+    book.letReadersIn();   // a sweep of thousands of these is one request
     if (!journalCancel(id, book.getSymbolId(), appendOrdinal)) return false;
     book.cancelOrder(id);  // its working quantity goes back in the book
     return true;
@@ -3000,16 +3016,20 @@ size_t MatchingEngine::resumeVolatilityAuctions() {
     return resumed;
 }
 
+void MatchingEngine::queueExpiry(size_t worker, uint64_t currentTime) {
+    OrderRequest req{};
+    req.type = OrderRequest::Type::ExpireCheck;
+    req.expiryTime = currentTime;
+    enqueueControl(worker, req);
+}
+
 void MatchingEngine::expireOrders(uint64_t currentTime) {
     if (async_) {
         // Each worker expires its own books (ExpireCheck): in async mode only
         // the owning worker mutates a book. Queued, not awaited, as the timer
         // has always done. C5: control plane — an expiry sweep that is
         // silently dropped leaves expired GTD/DAY orders live and tradeable.
-        OrderRequest req{};
-        req.type = OrderRequest::Type::ExpireCheck;
-        req.expiryTime = currentTime;
-        for (size_t i = 0; i < numThreads_; ++i) enqueueControl(i, req);
+        for (size_t i = 0; i < numThreads_; ++i) queueExpiry(i, currentTime);
         return;
     }
     // Sync-mode expiry path. Iterates symbolIds_, so hold bookMutex_ to stay
@@ -3500,6 +3520,12 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
         obSink().log(obEvent("checkpoint_refused_journal_halted", LogSeverity::Error));
         return;
     }
+
+    checkpointsBegun_.fetch_add(1, std::memory_order_release);
+    struct Ended {
+        std::atomic<uint64_t>& n;
+        ~Ended() { n.fetch_add(1, std::memory_order_release); }
+    } ended{checkpointsEnded_};
 
     if (async_ && !alreadyDrained) {
         waitForDrain();

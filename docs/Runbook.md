@@ -335,6 +335,17 @@ for your replay time.
 | `POST /controls?...` | token | Halts or resumes trading, blocks or unblocks a participant (below, "Stopping trading by hand"). Every endpoint but the two `POST`s is `GET` only |
 | `GET /chaos/order?...` | token + `X-Chaos-Token` | Submits an order. `{"enabled":false}` unless `OB_CHAOS_INJECT=1` and `OB_CHAOS_TOKEN` are set |
 
+`/book`, `/audit`, `/auction` and `/otr` take the lock of the book they read, so
+each waits for the request that book's worker is running, and for no request
+queued behind it: the worker lets a waiting read in before its next one, and
+between two cancels of a kill switch. Under `--journal-sync immediate` that
+request holds the lock across its disk sync, so a read of a busy book takes about
+one sync; an expiry sweep there syncs once per order it expires before a read
+gets in. The admin port serves one request at a time, so `/health` and `/readyz`
+wait behind a read that waits. Each read costs a busy worker the time it takes to
+wake the admin thread: poll these views, do not loop on them. A read that was
+waiting when the journal halted answers 503 like any later one.
+
 Any other path returns the endpoint list. The token goes in an
 `Authorization: Bearer <token>` header; without it every endpoint but `/health`
 and `/readyz` answers 401.
@@ -379,6 +390,7 @@ starts, and again only after it was over:
 | `Standby` | critical | On a primary: a standby or peer has been away for 10 s. Sent again when a second peer goes |
 | `Disk` | critical | A disk it writes to is nearly full (§7) |
 | `MarketData` | critical | The ITCH feed halted, or its store stopped (§8) |
+| `Worker`, `ReportStore`, `Checkpoint` | critical | `STALLED: ...`: it has got no further for a minute (§5, "Something is stuck") |
 | `capacity_monitor` | warning | A worker's queue is nearly full |
 | `kill_switch` | warning to fatal | A halt or a block, by an operator (below) |
 
@@ -441,15 +453,37 @@ while kill -0 "$PID" 2>/dev/null; do sleep 0.2; done
 grep -F "[Engine] Shutdown complete." /var/lib/orderengine/engine.log
 ```
 
-If a worker finishes no request for 60 seconds of that drain (a disk write that
-does not return, most likely), the engine prints `[Engine] FATAL: a worker did
-not finish`, logs `gateway_stop_gave_up`, and exits with code 1 without a final
+If a worker finishes no request for 60 seconds of that drain, or one sync of the
+report store takes that long (a disk write that
+does not return, most likely), the engine prints `[Engine] FATAL: a worker or the
+report store did not finish`, logs `gateway_stop_gave_up`, and exits with code 1 without a final
 checkpoint. That is no worse than a `kill -9`: requests still waiting get no
 answer, and may or may not be in the journal; everything that was acknowledged
-is, and the next start replays it. Look at the disk first. A supervisor that waits less than that
+is, and the next start replays it and makes the reports nobody was sent. Look at
+the disk first. Not bounded: the last checkpoint's own disk writes, after that
+drain. A supervisor that waits less than that
 (Docker 10 seconds by default, Kubernetes 30) kills the process before it, to
 the same effect. A process inside a disk call the kernel cannot interrupt stays
 until that call returns, whichever way it is ended.
+
+**Something is stuck.** A running engine is never stopped for this. It prints
+`[Worker] STALLED: ...`, logs `stalled` and sends the alert (§4), once, when for a
+minute
+
+- a worker has finished no request although some wait: nothing on its books is
+  answered, and with a report store no session hears reports of later records;
+- a sync of the report store has not returned: answers go out, reports do not;
+- a checkpoint has run without ending: the journal grows. It waits for a stuck
+  worker or store sync, or for its own disk writes.
+
+The other books trade on, except while a checkpoint takes its copy: a worker that
+sticks in that moment holds them all. **A kill switch does not get past a stuck
+worker:** it cancels on every other worker's books at once, but its answer waits for
+all of them, and until it has it the order port answers nobody (with
+`POST /controls?block=N`, the admin port). Look at the disk (`dmesg`, `iostat`).
+If it does not come back, stop the engine: `SIGTERM`, exit code 1 after a minute as above, or `kill -9`, to the
+same effect. If it does, the engine goes on by itself; nothing says so but the
+answers.
 
 A restart on the same journal replays it before the admin port opens, and the
 book comes back in the state it was stopped in, halted or closed included, with
@@ -613,7 +647,7 @@ There is no other way to trigger one.
 
 With `--report-store`, a checkpoint first waits until the reports of the records
 it drops are stored, since they could not be made again without them. If the
-store has failed the checkpoint is refused, `checkpoint_refused_reports_unstored`
+store has failed, or its last sync does not return at a shutdown, the checkpoint is refused, `checkpoint_refused_reports_unstored`
 in the log, and the journal keeps growing until the restart §8 asks for.
 
 ### The term file
@@ -1419,6 +1453,20 @@ all the same, spent in the event thread's wait per request, which was not
 traced further. The container shared the Mac with other work (another lane's
 soak), so read its figures as ratios. Run it on the disk you deploy to.
 
+Since then the journal's sync runs outside the journal's mutex. Measured on
+2026-12-28 in the same kind of container, orders/s in all, three interleaved
+rounds, before is `c325840` and after `aae0156`:
+
+| | before | after |
+|---|---|---|
+| 4 sessions lockstep, store | 1,001 · 796 · 992 | 1,447 · 1,549 · 1,428 |
+| 4 sessions lockstep, journal only | 1,417 · 1,353 · 1,760 | 2,124 · 2,459 · 2,313 |
+| one pipelined session, journal only | 31,000 · 31,000 · 77,000 | 25,000 · 25,000 · 21,000 |
+
+With the store, the four sessions' p99 fell from 27-36 ms to about 6 ms. One
+lockstep session showed no clear change. One pipelined session was slower after
+in every round, with a spread before too wide to say by how much.
+
 Numbering in journal order (lane reports) did not move these figures beyond the
 spread of three interleaved runs before and after it on the Mac, which was not
 idle: lockstep with the store 4,900-5,680 before and 4,760-5,510 after; 200 in
@@ -1474,6 +1522,25 @@ numbers they would have had. The book and the journal are not affected.
 write. `gatewayReportsUndelivered` counts reports whose participant had no
 session: with the store on they wait for its resume, without it they are lost.
 
+**When its file is removed or replaced.** The store fails the same way, at the
+next report or the next checkpoint: `report_store_failed` with `"operation":"find"`,
+and every request refused. No checkpoint is written from then on, the one at
+shutdown included, so the journal keeps every record whose reports the lost file
+may be the only place for. **Do not stop the engine yet:** the open file still has
+the reports of earlier checkpoints, and only while the process lives.
+
+1. Put the file back under its name: from where it was moved to, or on Linux
+   copy `/proc/PID/fd/N` (`fd` in the log line) there. Move away whatever took its
+   place first.
+2. Restart. The boot makes the reports withheld meanwhile again from the journal,
+   each with its number.
+
+If it cannot be put back, start without a file. Beside a journal that no checkpoint
+has ever shortened (no clean stop, no size limit reached since it was new) the new
+store gets every report again, with the numbers they had. Beside any other, the
+reports stored before are gone, and the streams start at 1: each client resumes
+from 0 and takes its open orders from its own records.
+
 **After a crash.** With a journal, a stream is a function of it: a participant's
 reports in the order of the records that caused them. A refusal the engine
 decides after its Ack (post-only, FOK, a cancel of an unknown order) changes no
@@ -1494,7 +1561,7 @@ record; beside a checkpointed one (the rotation above) its streams start at 1
 from there.
 
 **What can still be lost.** The unstored reports of a crash under an older build;
-those of a store deleted after a checkpoint; and nothing notices a journal
+those of a store deleted after a checkpoint (above); and nothing notices a journal
 replaced by another that has since grown past the store's last mark. A store with
 a damaged record that has whole records after it refuses to boot, naming the
 record; so does a store written by a build with another report layout.
@@ -1520,11 +1587,12 @@ record; so does a store written by a build with another report layout.
 | Every order is refused `kill switch active` | `GET /controls` | An operator halted or blocked it: release it once the cause is gone (§4) |
 | An ITCH subscriber stays behind a gap | Its retransmission requests, `itchRequestsThrottled` | No `--itch-retransmit-port` or `--itch-request-port` means no recovery; a UDP request for a range not held gets no answer; an End of Session (`Z`) answer means the rest of the range is gone, and the books wait for their resync markers (§8, "ITCH market-data feed") |
 | `[ITCH] HALTED:` on stderr, `itchHalted` 1 on `/metrics` | The `--itch-seq-file` directory | Fix it and restart; the feed sends nothing until then (§8) |
-| Every request answered "report store failed; restart required", `gatewayReportStoreFailed` 1 | `report_store_failed` in the log, the `--report-store` disk | Free space and restart; the boot makes the reports withheld meanwhile again from the journal (§8, "Report streams") |
+| Every request answered "report store failed; restart required", `gatewayReportStoreFailed` 1 | `report_store_failed` in the log, the `--report-store` disk | `"operation":"find"`: its file was removed or replaced; do not stop the engine, put it back first (§8, "When its file is removed"). Otherwise free space and restart; the boot makes the reports withheld meanwhile again from the journal (§8, "Report streams") |
 | A client's resume answered "beyond the end of participant N's stream" | Whether the store was rotated or replaced | Streams restart at 1 after a rotation: the client resumes from 0 (§8) |
 | The primary's host is gone and there is a standby | — | §10, "Failover": make sure the old primary is dead first |
 | `/readyz` 503 `no_quorum` | Two of three nodes are gone or cut off | §10, "A lost quorum": bring one back |
-| Exit code 1 after a `SIGTERM`, `[Engine] FATAL: a worker did not finish` | The journal's disk | §5: no final checkpoint was written; fix the disk and start again, the journal is replayed |
+| Exit code 1 after a `SIGTERM`, `[Engine] FATAL: a worker or the report store did not finish` | The journal's disk, the report store's | §5: no final checkpoint was written; fix the disk and start again, the journal is replayed |
+| `[Worker] STALLED:`, `[ReportStore] STALLED:` or `[Checkpoint] STALLED:` | The disks it writes to | §5, "Something is stuck" |
 | Exit code 75 | An old primary heard of a newer one | Start it again (§10) |
 | `replicationConnected` 0, or `replicationLastAckAgeSeconds` climbing | `lastRefusal` on `GET /replication`, both ends' logs, the replication sidecars | §10, "Watching the lag" |
 | `[Replication] DEPOSED:` on stderr, `replicationHigherTermSeen` 1 | Which node was promoted | Stop this process at once: what it acknowledges is lost (§10) |
@@ -2236,6 +2304,7 @@ missing" is UDP on loopback, which may drop under load, and is not judged.
 |---|---|---|
 | 2026-12-24, planned for 24.5 h | dde8052, Linux container on an Apple laptop, 200 requests/s | **Cut short at 17.6 h, no verdict:** the laptop shut down. Until then 12.6 million requests, no error, no loss counter above 0, and four kill -9 restarts with no acked order's report lost. The end-of-run checks never ran |
 | 2026-12-25, planned for 24.5 h | c325840, the same laptop, 100 requests/s, no session schedule | **Cut short at 11.0 h, no verdict:** the laptop's battery ran out. Until then 3.9 million requests, no error, no loss counter above 0, no ITCH gap, and two kill -9 restarts (order port ready in 0.3 and 0.4 s) with no acked order's report lost. RSS rose from 60 to 76 MB, no more than the report store's index needs (4 bytes a report). The container's clock jumped 13 h during the warm-up, and other tests on the laptop loaded it for a few minutes. The end-of-run checks never ran |
+| 2026-12-28, planned for 24.5 h | 2e06b1d, the same laptop, 100 requests/s, no session schedule | **Cut short at 8.1 h, no verdict:** the container host was shut down, in order, for a reason not found. Until then 2.9 million requests, no error, and two kill -9 restarts (order port ready in 0.2 and 0.4 s) with no acked order's report lost. RSS rose from 58 to 70 MB. The end-of-run checks never ran |
 
 No run has reached 24 hours yet.
 

@@ -378,6 +378,21 @@ void AdminServer::handleConnection(int clientSocket) {
         return;
     }
 
+    // Rule 2.7: a halted engine's books may hold the one request whose
+    // record the disk refused, which a restart will not have. The views
+    // of the book refuse rather than show it; the journal is the truth.
+    // Answers the client when it refuses.
+    const auto refusedView = [&] {
+        if (path != "/book" && path != "/auction" && path != "/audit") return false;
+        const char* status = nullptr;
+        if (engine_.getJournal() && engine_.getJournal()->halted()) status = "journal_halted";
+        else if (deposedCheck_ && deposedCheck_()) status = "deposed";
+        if (!status) return false;
+        const std::string resp = serviceUnavailable(std::string("{\"status\":\"") + status + "\"}");
+        ::send(clientSocket, resp.c_str(), resp.size(), MSG_NOSIGNAL);
+        return true;
+    };
+
     std::string body;
     const char* contentType = "application/json";
 
@@ -410,18 +425,7 @@ void AdminServer::handleConnection(int clientSocket) {
     } else if (path == "/otr") {
         ParticipantId pid = parseQueryUInt<ParticipantId>(query, "participantId");
         body = generateOtrResponse(pid);
-    } else if ((path == "/book" || path == "/auction" || path == "/audit") &&
-               engine_.getJournal() && engine_.getJournal()->halted()) [[unlikely]] {
-        // Rule 2.7: a halted engine's books may hold the one request whose
-        // record the disk refused, which a restart will not have. The views
-        // of the book refuse rather than show it; the journal is the truth.
-        const std::string resp = serviceUnavailable("{\"status\":\"journal_halted\"}");
-        ::send(clientSocket, resp.c_str(), resp.size(), MSG_NOSIGNAL);
-        return;
-    } else if ((path == "/book" || path == "/auction" || path == "/audit") && deposedCheck_ &&
-               deposedCheck_()) {
-        const std::string resp = serviceUnavailable("{\"status\":\"deposed\"}");
-        ::send(clientSocket, resp.c_str(), resp.size(), MSG_NOSIGNAL);
+    } else if (refusedView()) {
         return;
     } else if (path == "/book") {
         SymbolId sym = parseQueryUInt<SymbolId>(query, "symbolId");
@@ -455,6 +459,8 @@ void AdminServer::handleConnection(int clientSocket) {
                "\"/journal/head\",\"/controls\",\"/replication\",\"/version\"]}";
     }
 
+    // Asked again: the read may have waited for the request that halted it.
+    if (refusedView()) return;
     std::string resp = buildHttpResponse(body, contentType);
     ::send(clientSocket, resp.c_str(), resp.size(), MSG_NOSIGNAL);
 }

@@ -190,6 +190,30 @@ void marksAreNotIndexed(const std::string& path) {
     }
 }
 
+// Its file removed, or another put in its place, under an open store: nothing is
+// said to be stored from then on, since the next start would not find it.
+void aFileGoneFailsTheStore(const std::string& path) {
+    const std::string aside = path + ".aside";
+    for (const bool replaced : {false, true}) {
+        std::string err;
+        {
+            ReportStore s;
+            CHECK(s.open(path, err), err.c_str());
+            CHECK(s.append(7, report(1)) == 1 && s.flush(), "stored under its name");
+            std::filesystem::rename(path, aside);
+            if (replaced) ::close(::open(path.c_str(), O_WRONLY | O_CREAT, 0644));
+            CHECK(s.append(7, report(2)) == 2, "buffered");
+            CHECK(!s.flush() && s.failed(), "a report was stored where no restart finds it");
+            CHECK(s.last(7) == 1 && s.append(7, report(3)) == 0, "and it takes no more");
+        }
+        std::filesystem::rename(aside, path);
+        ReportStore s;
+        CHECK(s.open(path, err), err.c_str());
+        CHECK((idsOf(s, 7, 1) == std::vector<OrderId>{1}), "put back, it has what was stored");
+        std::filesystem::remove(path);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -203,6 +227,7 @@ int main() {
     std::filesystem::remove(path);
     marksAreNotIndexed(path);
     std::filesystem::remove(path);
+    aFileGoneFailsTheStore(path);
     foreignFileIsRefused();
     std::puts("ReportStoreTest passed");
     return 0;

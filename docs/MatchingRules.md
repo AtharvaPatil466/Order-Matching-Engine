@@ -62,16 +62,23 @@ cap rather than failing it.
 
 An order with no limit is valued at the highest price it can trade at (STP-12): a `Market` or
 `MOC` buy at the collar (Rule 9.5), a sell at the opposite touch; a `Stop` or `MIT` from its
-trigger the same way; a `StopLimit` at its limit; a `TrailingStop` at its trigger as parked.
+trigger the same way; a `StopLimit` at its limit; a `TrailingStop` at its trigger as parked,
+which is always a trail away from the last print. A `Stop` or `MIT` whose trigger the last print
+already reached is parked like any other, and the next order the book takes in continuous
+trading elects it at whatever the market then is, so it is valued as a market order when that is
+more.
 With the collar off, or nothing on the opposite side, a market order is valued at the reference
 price (the nearest quote before the first print), except that a buy with the collar off is
 valued at what the resting asks charge for its quantity when that is more: each level it reaches
 at its own price, hidden size and iceberg reserve included, its own and expired asks left out,
 rounded up per unit; in a call period, and for an `MOC`, all of it at the deepest price it
-needs, since a cross prints at one price. A `Stop` or `MIT` is still valued from its trigger,
-not from the asks it will meet. Replay runs a participant's cap on journaled orders again, and
-there keeps the reference price, so a journal written before the asks were counted replays as it
-did. The engine's fat-finger cap falls back to its own reference (`setReferencePrice` or the
+needs, since a cross prints at one price. A sell with the collar off is valued at the best bid
+when that is above the reference. The value is taken once, at admission: a `Stop` or `MIT`
+elected later is not valued again, and can cost more than a cap by then. Replay runs a
+participant's cap on journaled orders again, and there keeps the reference price and the trigger,
+which are never above the live value, so a journal written before the book was counted replays as
+it did. Orders past their expiry are cancelled before the order is valued, as they are ahead of
+its record, so replay values it from the same book. The engine's fat-finger cap falls back to its own reference (`setReferencePrice` or the
 last trade). An order with no price at all is refused by a notional cap rather than valued at 0,
 which is what every cap used to read for it. The engine's fat-finger cap for these orders runs
 on the book's thread, so on the async path the order is acknowledged and then rejected by the
@@ -1264,8 +1271,9 @@ mid-sweep that would drop its in-band fills. Journals written that way still rep
 A checkpoint carries when the dwell started (in the book's `Counters` record), so a restart
 from one keeps the dwell's clock and reopens when the live book would have (JOURNAL-7). The
 plain journal does not carry it, because the start is the first expiry tick, which is not
-journaled: after a restart from a journal with no checkpoint since the trip, the dwell starts
-again.
+journaled: after a restart from a journal with no checkpoint since that tick, the dwell starts
+again, at the first tick after the restart. `tests/CheckpointEquivalenceTest.cpp` holds restarted
+books to both.
 
 **A checkpoint carries the reference and the last trade price** (the per-book `Counters`
 record: `price` is the last trade, `newPrice` the reference, `newQty` the last trade's
@@ -1376,7 +1384,8 @@ The mechanism end to end:
    runs orders); its owner calls `expireOrdersFromClock()` from that thread instead. `expiryTime` is **Unix-epoch nanoseconds, wall clock** (`system_clock`).
    > `include/MatchingEngine.h:194`, `src/MatchingEngine.cpp:462-485`
 2. In async mode the sweep is posted as an `ExpireCheck` control message to every worker; in
-   sync mode it runs inline. The public `expireOrders(t)` does the same: on an async engine it
+   sync mode it runs inline. The timer skips a worker that has not finished its last sweep, so
+   they do not pile up behind a slow one (pinned by `tests/EngineLifecycleTest.cpp`). The public `expireOrders(t)` does the same: on an async engine it
    used to sweep every book on the caller's thread, under the workers (pinned by
    `tests/DaySweepWorkerTest.cpp`).
    > `src/MatchingEngine.cpp:500-519`, `src/MatchingEngine.cpp:947-968`, `src/MatchingEngine.cpp:2023-2046`

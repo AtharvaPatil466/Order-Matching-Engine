@@ -38,6 +38,12 @@
 //            whether it waits for the worker itself or for an event thread
 //            that a kill switch has waiting for it. The unfinished request is
 //            not answered; a later stop() finishes the job.
+//   storewedged: the same with a report-store sync that does not return: what
+//            was acknowledged stays acknowledged, the unsynced report is told to
+//            nobody, and a later stop() stores and sends it.
+//   checkpoint: a checkpoint falls due while a worker does not finish: the other
+//            worker goes on trading, the stall is reported once, and the
+//            checkpoint is taken when the worker is back.
 //   gone:    a session that is not being read (256 answers waiting) and resets
 //            its connection is seen to leave at once; one that only ends its
 //            sending side stays and gets its answers.
@@ -46,6 +52,7 @@
 #include "GatewayStreamClient.h"
 #include "MatchingEngine.h"
 #include "ParticipantAuth.h"
+#include "StallWatch.h"
 #include "TempPath.h"
 
 #include <atomic>
@@ -561,6 +568,91 @@ void aStopGivesUpOnAWedgedWorker(bool killWaits) {
     std::printf("PASS aStopGivesUpOnAWedgedWorker (%s)\n", killWaits ? "kill switch" : "drain");
 }
 
+// What a StallWatch says of `v`, a minute after the check before.
+std::vector<std::string> stalledFor(FailureWatch& watch, std::chrono::seconds since) {
+    static const auto start = FailureWatch::Clock::now();
+    std::vector<std::string> sources;
+    watch.check([&](AlertLevel, const std::string& source, const std::string&) {
+        sources.push_back(source);
+    }, start + since);
+    return sources;
+}
+
+void aStopGivesUpOnAStoreSyncThatDoesNotReturn() {
+    using std::chrono::seconds;
+    Venue v(/*withStore=*/true, Journal::SyncPolicy::GroupCommit);
+    Hold hold;
+    std::atomic<bool> armed{true};
+    TcpGatewayTestAccess::setStoreSyncWindow(v.gateway, [&] {
+        if (armed.exchange(false)) hold.arrive();
+    });
+    v.start();
+    FailureWatch watch;
+    watchStalls(watch, v.engine, v.gateway, 2, [] { return true; });
+    Plain a(v.gateway.port());
+    GatewayResponse r{};
+    CHECK(a.c.sendOrder(restingBuy(1, 0, 1)) && a.answer(r) && r.type == kAck, "acknowledged");
+    hold.awaitArrival();
+    CHECK(stalledFor(watch, seconds(0)).empty(), "a sync that has just begun is no stall");
+    const auto said = stalledFor(watch, seconds(61));
+    TcpGatewayTestAccess::setStopWait(v.gateway, std::chrono::milliseconds(50));
+    const bool finished = v.gateway.stop();
+    const bool quiet = a.quiet();
+    TcpGatewayTestAccess::setStopWait(v.gateway, std::chrono::minutes(5));
+    hold.release();
+    CHECK(said == std::vector<std::string>{"ReportStore"}, "an operator is told of the sync");
+    CHECK(!finished, "stop() says the store did not finish");
+    CHECK(quiet, "and nobody was told a report that is not stored");
+    CHECK(v.gateway.stop(), "once the sync is back a second stop() finishes");
+    CHECK(a.awaitAccepted(1), "and sends the report, now stored");
+    CHECK(v.gateway.reportsStored() == 1, "once");
+    CHECK(stalledFor(watch, seconds(200)).empty(), "and nothing is stalled");
+    std::puts("PASS aStopGivesUpOnAStoreSyncThatDoesNotReturn");
+}
+
+void aCheckpointBehindAWedgedWorkerStopsNobodyElse() {
+    using std::chrono::seconds;
+    constexpr size_t kBytes = 4096;
+    constexpr OrderId kOrders = 100;
+    Venue v(/*withStore=*/true, Journal::SyncPolicy::GroupCommit);
+    v.engine.limitCheckpointBytes(kBytes);
+    Hold hold;
+    std::atomic<bool> armed{true};
+    const size_t held = v.engine.workerOf(0);
+    TcpGatewayTestAccess::setStepEndWindow(v.gateway, [&](size_t w) {
+        if (w == held && armed.exchange(false)) hold.arrive();
+    });
+    v.start();
+    FailureWatch watch;
+    watchStalls(watch, v.engine, v.gateway, 2, [] { return true; });
+    Plain a(v.gateway.port()), b(v.gateway.port());
+    CHECK(a.c.sendOrder(restingBuy(1, 0, 1)), "send a");
+    hold.awaitArrival();
+    CHECK(stalledFor(watch, seconds(300)).empty(), "a request that has just begun is no stall");
+    GatewayResponse r{};
+    bool served = true;
+    for (OrderId id = 1; id <= kOrders && served; ++id)
+        served = b.c.sendOrder(restingBuy(2, 1, id)) && b.answer(r) && r.type == kAck;
+    const size_t grown = std::filesystem::file_size(v.journal);
+    if (served) awaitTrue([&] { return v.engine.checkpointInProgress() != 0; }, "a checkpoint is due");
+    CHECK(!served || stalledFor(watch, seconds(301)).empty(), "nor is a checkpoint that has");
+    const auto said = stalledFor(watch, seconds(362));
+    const bool again = !stalledFor(watch, seconds(500)).empty();
+    hold.release();
+    CHECK(served, "the other worker trades while a checkpoint waits for the wedged one");
+    CHECK(grown > kBytes, "past the size at which one is due");
+    CHECK((said == std::vector<std::string>{"Worker", "Checkpoint"}), "an operator is told of both");
+    CHECK(!again, "once");
+    CHECK(a.answer(r) && r.type == kAck, "the held request is answered");
+    awaitTrue([&] {
+        size_t orders = 0;
+        for (const auto& e : Journal(v.journal).readAll())
+            orders += e.entryType == JournalEntry::Type::Snapshot;
+        return orders >= kOrders;
+    }, "and the checkpoint taken");
+    std::puts("PASS aCheckpointBehindAWedgedWorkerStopsNobodyElse");
+}
+
 // 300 requests on a held worker: the 256th stops the reading of the session.
 void aSessionNotBeingReadIsSeenToLeave(bool halfClose) {
     constexpr OrderId kSent = 300;
@@ -667,6 +759,8 @@ int main(int argc, char** argv) {
              aStopGivesUpOnAWedgedWorker(/*killWaits=*/false);
              aStopGivesUpOnAWedgedWorker(/*killWaits=*/true);
          }},
+        {"storewedged", aStopGivesUpOnAStoreSyncThatDoesNotReturn},
+        {"checkpoint", aCheckpointBehindAWedgedWorkerStopsNobodyElse},
         {"gone", [] {
              aSessionNotBeingReadIsSeenToLeave(/*halfClose=*/false);
              aSessionNotBeingReadIsSeenToLeave(/*halfClose=*/true);

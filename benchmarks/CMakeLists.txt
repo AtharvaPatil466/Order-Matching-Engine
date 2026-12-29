@@ -59,6 +59,11 @@ target_link_libraries(ScalingBenchmark PRIVATE OrderMatcher)
 add_executable(SnapshotContentionBenchmark SnapshotContentionBenchmark.cpp)
 target_link_libraries(SnapshotContentionBenchmark PRIVATE OrderMatcher)
 
+# An admin read of a book against its worker, idle and saturated: the read's
+# wait and the worker's rate
+add_executable(AdminReadBenchmark AdminReadBenchmark.cpp)
+target_link_libraries(AdminReadBenchmark PRIVATE OrderMatcher)
+
 # Lane dropcopy: the report store's write policy (one pwrite + sync per pass of
 # the report pump), alone and through the order port with and without a store.
 add_executable(ReportStoreBenchmark ReportStoreBenchmark.cpp)

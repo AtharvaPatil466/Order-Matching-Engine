@@ -18,6 +18,7 @@
 #include "ReportRebuild.h"
 #include "SessionScheduler.h"
 #include "QuorumGate.h"
+#include "StallWatch.h"
 #include "Standby.h"
 #include "WitnessJournal.h"
 #include "TcpGateway.h"
@@ -30,7 +31,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -108,13 +108,14 @@ bool loadParticipantAuth(const std::string& credPath, bool authDisabled, Partici
     return false;
 }
 
-// A worker that does not finish would hang the engine's own stop as well, and a
-// final checkpoint must not be written around it. So the process ends here, as a
-// kill -9 would end it: the journal has every order that was acknowledged.
+// A worker or a report-store sync that does not finish would hang the engine's own
+// stop as well, and a final checkpoint must not be written around it. So the process
+// ends here, as a kill -9 would end it: the journal has every order that was
+// acknowledged.
 void stopOrderPortOrExit(TcpGateway& gateway) {
     if (gateway.stop()) return;
-    std::cerr << "[Engine] FATAL: a worker did not finish, most likely stuck in a disk write. Exiting "
-                 "without a final checkpoint;\n"
+    std::cerr << "[Engine] FATAL: a worker or the report store did not finish, most likely stuck in a "
+                 "disk write. Exiting without a final checkpoint;\n"
                  "         the next start replays the journal (docs/Runbook.md §5)." << std::endl;
     std::_Exit(1);
 }
@@ -615,8 +616,9 @@ int main(int argc, char* argv[]) {
 
     const std::string maxSizeStr = flagOrEnv(argc, argv, "--journal-max-mb", "OB_JOURNAL_MAX_SIZE_MB");
     const size_t journalMaxMb = maxSizeStr.empty() ? 0 : std::stoul(maxSizeStr);
-    // A standby checkpoints between two batches, not from the loop below.
-    if (isStandby && journalMaxMb > 0) engine.limitCheckpointBytes(journalMaxMb * 1024 * 1024);
+    // The engine's own checkpoint thread takes it (a standby: between two batches),
+    // never the loop below, which must go on hearing signals and sending alerts.
+    if (journalMaxMb > 0) engine.limitCheckpointBytes(journalMaxMb * 1024 * 1024);
 
     // ── Alerting (config-driven) ──────────────────────────────────────
     //
@@ -876,6 +878,15 @@ int main(int argc, char* argv[]) {
             for (size_t s = 0; s < numSymbols; ++s) universe.push_back(static_cast<SymbolId>(s));
             scheduler = std::make_unique<SessionScheduler>(engine, std::move(universe),
                                                            *sessionSchedule);
+#ifdef OB_TEST_FIXED_SESSION_CLOCK
+            // Only the test executable OrderEngineFixedClock is compiled with
+            // this (tests/CMakeLists.txt): noon on a Wednesday, whatever day
+            // the test runs. No flag or variable of OrderEngine moves the clock.
+            scheduler->setClock([] { return uint64_t{12} * 3600 * 1000; });
+            scheduler->setTradingDateFn([] { return uint32_t{19998}; });
+            std::cerr << "[Session] TEST BUILD, NOT FOR TRADING: the session clock is fixed "
+                         "at 2024-10-02 12:00 UTC\n";
+#endif
             scheduler->start();
             std::cout << "[Session] Scheduler on: " << sessionSpec
                       << " UTC, Monday to Friday (pre-open, open, closing auction, close)\n";
@@ -1156,8 +1167,9 @@ int main(int argc, char* argv[]) {
                                   "(docs/Runbook.md §7)" : "";
     });
     failures.add(AlertLevel::Fatal, "ReportStore", [&]() -> std::string {
-        return gateway.reportStoreFailed() ? "FAILED: a write failed. No order is taken until a "
-                                             "restart (docs/Runbook.md §8)" : "";
+        return gateway.reportStoreFailed() ? "FAILED: a write failed, or its file was removed. No "
+                                             "order is taken until a restart; read docs/Runbook.md "
+                                             "§8 first" : "";
     });
     failures.add(AlertLevel::Critical, "MarketData", [&]() -> std::string {
         if (!serving.load(std::memory_order_acquire) || !itchFeed) return "";
@@ -1190,6 +1202,10 @@ int main(int argc, char* argv[]) {
                                        ". Without either of them no order is acknowledged";
     }, kLinkGrace);
 
+    FailureWatch stalls;
+    watchStalls(stalls, engine, gateway, numThreads > 0 ? numThreads : 1,
+                [&] { return serving.load(std::memory_order_acquire); });
+
     // Block until SIGINT/SIGTERM
     bool itchHaltReported = false;
     bool deposedReported = false;
@@ -1210,6 +1226,11 @@ int main(int argc, char* argv[]) {
         });
         failures.check([](AlertLevel level, const std::string& source, const std::string& what) {
             alerts.fire(level, source, what);
+        });
+        stalls.check([](AlertLevel level, const std::string& source, const std::string& what) {
+            std::cerr << "[" << source << "] STALLED: " << what << "\n";
+            obSink().log(obEvent("stalled", LogSeverity::Error).kv("source", source).kv("what", what));
+            alerts.fire(level, source, "STALLED: " + what);
         });
         // A feed whose sequence reservation could not be made durable sends
         // nothing more until a restart. Say so where an operator looks.
@@ -1256,15 +1277,6 @@ int main(int argc, char* argv[]) {
                 std::cout << "[Config] Reload applied\n";
             }
         }
-        if (isServing && journalMaxMb > 0) {
-            if (auto* j = engine.getJournal()) {
-                if (j->needsCheckpoint(std::numeric_limits<size_t>::max(), journalMaxMb * 1024 * 1024)) {
-                    std::cout << "[Journal] Size limit reached — checkpointing...\n";
-                    engine.checkpoint();
-                    std::cout << "[Journal] Checkpoint complete.\n";
-                }
-            }
-        }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 
@@ -1299,6 +1311,7 @@ int main(int argc, char* argv[]) {
     admin.stop();
     if (scheduler) scheduler->stop();  // no session transition during the drain
     const auto shutdownReport = engine.gracefulShutdown();
+    stopOrderPortOrExit(gateway);   // its checkpoint asked the store for a sync that hung
     std::cout << "[Engine] Queues drained. DAY orders cancelled: "
               << shutdownReport.dayOrdersCancelled
               << ", persisted for restore: " << shutdownReport.ordersPersisted

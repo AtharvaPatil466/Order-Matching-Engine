@@ -86,12 +86,15 @@ def main(home):
     until("the engine is up", log, lambda: healthy(url))
     orders = [0]
 
+    # Hundreds of orders fill the file: several a round, or until()'s pause after
+    # each is most of the wait and a slow machine runs out of it.
     def halted():
-        orders[0] += 1
-        q = "orderId=%d&participantId=1&symbolId=0&side=0&price=100&qty=1" % orders[0]
-        r = urllib.request.Request("%s/chaos/order?%s" % (url, q),
-                                   headers={"Authorization": "Bearer " + TOKEN, "X-Chaos-Token": TOKEN})
-        urllib.request.urlopen(r, timeout=20).read()
+        for _ in range(20):
+            orders[0] += 1
+            q = "orderId=%d&participantId=1&symbolId=0&side=0&price=100&qty=1" % orders[0]
+            r = urllib.request.Request("%s/chaos/order?%s" % (url, q),
+                                       headers={"Authorization": "Bearer " + TOKEN, "X-Chaos-Token": TOKEN})
+            urllib.request.urlopen(r, timeout=20).read()
         return of("Journal")
 
     until("an alert that the journal halted", log, halted)

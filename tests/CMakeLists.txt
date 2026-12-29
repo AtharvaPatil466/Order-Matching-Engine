@@ -471,9 +471,9 @@ add_executable(CheckpointEquivalenceTest CheckpointEquivalenceTest.cpp)
 target_link_libraries(CheckpointEquivalenceTest PRIVATE OrderMatcher)
 enable_assertions(CheckpointEquivalenceTest)
 add_test(NAME CheckpointEquivalenceTest COMMAND CheckpointEquivalenceTest)
-# 300: it runs every seed twice (breaker off, then a tight band), and every third
-# one again on async engines.
-set_tests_properties(CheckpointEquivalenceTest PROPERTIES TIMEOUT 300 LABELS "project;recovery")
+# 600: it runs every seed three times (breaker off, a tight band, and that with a
+# dwell that ends), and every third one again on async engines; most of it is syncs.
+set_tests_properties(CheckpointEquivalenceTest PROPERTIES TIMEOUT 600 LABELS "project;recovery")
 
 # A journal entry applied live and refused on replay stops the boot.
 add_executable(ReplayRefusedEntryTest ReplayRefusedEntryTest.cpp)
@@ -546,6 +546,14 @@ gtest_discover_tests(RiskLedgerTest
     DISCOVERY_TIMEOUT 60
     XML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/test-results
     PROPERTIES LABELS "project\;risk")
+
+# An admin read of a book waits for its worker's request in progress and no
+# later one, and refuses if the journal halted meanwhile. No timing.
+add_executable(AdminReadHandoverTest AdminReadHandoverTest.cpp)
+target_link_libraries(AdminReadHandoverTest PRIVATE OrderMatcher)
+enable_assertions(AdminReadHandoverTest)
+add_test(NAME AdminReadHandoverTest COMMAND AdminReadHandoverTest)
+set_tests_properties(AdminReadHandoverTest PROPERTIES TIMEOUT 120 LABELS "project;integration")
 
 # AdminServer endpoint integration test (HTTP /prometheus, /health)
 add_executable(AdminServerEndpointsTest AdminServerEndpointsTest.cpp)
@@ -2207,11 +2215,17 @@ gtest_discover_tests(FailoverClientsTest
 # rebuilds the book from the start-of-day snapshot, lost datagrams are recovered
 # over SoupBinTCP, scheduled transitions arrive as 'H', /metrics carries the
 # feed's counters. Ports 32300-32399.
+# OrderEngineFixedClock is OrderEngine with its session clock fixed on a weekday,
+# for the scheduled transitions. A test executable: never installed or shipped.
+add_executable(OrderEngineFixedClock ${CMAKE_SOURCE_DIR}/src/main.cpp)
+target_link_libraries(OrderEngineFixedClock PRIVATE OrderMatcher)
+target_compile_definitions(OrderEngineFixedClock PRIVATE OB_TEST_FIXED_SESSION_CLOCK)
 add_executable(OrderEngineItchFeedTest OrderEngineItchFeedTest.cpp)
 target_link_libraries(OrderEngineItchFeedTest PRIVATE OrderMatcher gtest_main)
 target_compile_definitions(OrderEngineItchFeedTest PRIVATE
-    ORDER_ENGINE_BIN="$<TARGET_FILE:OrderEngine>")
-add_dependencies(OrderEngineItchFeedTest OrderEngine)
+    ORDER_ENGINE_BIN="$<TARGET_FILE:OrderEngine>"
+    ORDER_ENGINE_FIXED_CLOCK_BIN="$<TARGET_FILE:OrderEngineFixedClock>")
+add_dependencies(OrderEngineItchFeedTest OrderEngine OrderEngineFixedClock)
 enable_assertions(OrderEngineItchFeedTest)
 gtest_discover_tests(OrderEngineItchFeedTest
     DISCOVERY_TIMEOUT 60

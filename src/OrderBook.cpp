@@ -366,10 +366,21 @@ void OrderBook::setRiskLimits(ParticipantId participantId, const RiskLimits& lim
     state.maxPositionSize = limits.maxPositionSize;
 }
 
+// Whether prints from `low` to `high` elect a Stop, StopLimit or MIT. A sell stop
+// and a buy MIT trigger at or below their level, so on the lowest print; a buy stop
+// and a sell MIT at or above it, so on the highest.
+static bool reachesTrigger(OrderType type, Side side, Price stopPrice, Price low, Price high) {
+    const bool triggersBelow = (type == OrderType::MIT) == (side == Side::Buy);
+    return triggersBelow ? low <= stopPrice : high >= stopPrice;
+}
+
 // A buy is valued at the collar, the top of what it can reach; a sell at the
 // touch, since the collar only takes it lower. A stop or MIT elects a Market
 // order about where the print meets its trigger, so its trigger stands in for the
-// touch. A trailing stop elects a limit at its trigger, which starts here and
+// touch, unless the last print already reached it: the next order elects it, at
+// whatever the market is, so it is worth what a Market order is if that is more. A
+// StopLimit keeps its limit wherever it elects. A trailing stop elects a limit
+// at its trigger, which starts here, a trail away from the last print, and
 // ratchets: a sell's can rise later, and this does not see that (ponytail:
 // valued as parked; re-check at election if a venue needs it bounded).
 // Called before validation on the engine's path, so garbage fields value at 0.
@@ -382,9 +393,16 @@ Price OrderBook::notionalPriceLocked(ParticipantId participantId, Side side, Ord
     case OrderType::StopLimit:
         return std::max<Price>(stopLimitPrice, 0);
     case OrderType::Stop:
-    case OrderType::MIT:
+    case OrderType::MIT: {
         if (stopPrice <= 0) return 0;
-        return isBuy && collarOn ? collarAbove(stopPrice) : stopPrice;
+        const Price fromTrigger = isBuy && collarOn ? collarAbove(stopPrice) : stopPrice;
+        // Not in replay, and never lowered, for the reason given below.
+        if (replayMode_ || lastTradePrice_ <= 0 ||
+            !reachesTrigger(type, side, stopPrice, lastTradePrice_, lastTradePrice_))
+            return fromTrigger;
+        return std::max(fromTrigger, notionalPriceLocked(participantId, side, OrderType::Market, 0,
+                                                         qty, 0, 0, 0));
+    }
     case OrderType::TrailingStop: {
         const Price reference = lastTradePrice_ > 0 ? lastTradePrice_ : price;  // as parked
         if (trailAmount <= 0 || trailAmount >= reference) return 0;
@@ -401,11 +419,14 @@ Price OrderBook::notionalPriceLocked(ParticipantId participantId, Side side, Ord
             const Price reference = referencePrice_ > 0 ? referencePrice_
                                   : !opposite.empty()   ? opposite.bestPrice()
                                   : same.empty()        ? 0 : same.bestPrice();
-            // Nothing bounds an uncollared buy but the asks themselves. Not in
-            // replay, which runs a participant's cap on journaled orders again:
-            // one admitted before the asks were counted must still be admitted.
-            // This only raises the value, so one admitted since is as well.
-            if (!isBuy || replayMode_) return reference;
+            // Nothing bounds an uncollared buy but the asks themselves; a sell
+            // trades no higher than the best bid. Not in replay, which runs a
+            // participant's cap on journaled orders again: one admitted before
+            // the book was counted must still be admitted. This only raises the
+            // value, so one admitted since is as well.
+            if (replayMode_) return reference;
+            if (!isBuy) return opposite.empty() ? reference
+                                                : std::max(reference, opposite.bestPrice());
             return std::max(reference, buySweepPrice(participantId, type, qty));
         }
         return isBuy ? marketCollar(opposite, true) : opposite.bestPrice();
@@ -1325,6 +1346,10 @@ AddOrderResult OrderBook::addOrderLocked(OrderId orderId, ParticipantId particip
 
     // --- Pre-trade risk checks ---
 #ifndef OB_LEAN_MODE
+    // Valued off the book, which may hold orders past their expiry: those leave
+    // first, as they will in replay, whose cap has to pass the order as well.
+    if (record && valuedOffTheBook(type) && !expireBeforeRecord(orderId)) [[unlikely]]
+        return rejectOrder(orderId, participantId, qty, RejectReason::JournalHalted);
     const Price riskPrice = valuedOffTheBook(type) ? notionalPriceLocked(
                                                          participantId, side, type, price, qty,
                                                          stopPrice, stopLimitPrice, trailAmount)
@@ -3084,14 +3109,9 @@ void OrderBook::checkStopOrders(Price lowPrint, Price highPrint) {
         // back, or the bound would silently cancel it instead of deferring it.
         bool triggered = order->isStopTriggered;
 
-        if (!triggered) {
-            // A sell stop and a buy MIT trigger at or below their level, so on
-            // the sweep's lowest print; a buy stop and a sell MIT at or above
-            // it, so on its highest.
-            const bool triggersBelow = (order->type == OrderType::MIT) == (order->side == Side::Buy);
-            triggered = triggersBelow ? lowPrint <= order->stopPrice
-                                      : highPrint >= order->stopPrice;
-        }
+        if (!triggered)
+            triggered = reachesTrigger(order->type, order->side, order->stopPrice,
+                                       lowPrint, highPrint);
 
         if (triggered) {
             // Latch the election before deciding whether there is budget to act
@@ -3897,7 +3917,7 @@ AuctionResult OrderBook::discoverExcluding(const std::vector<Order*>& selfCrosse
 }
 
 AuctionResult OrderBook::computeAuctionState() const {
-    std::unique_lock<std::mutex> lock(bookLock_);
+    const auto lock = lockForRead();
     return discoverUncrossPrice();
 }
 
@@ -3981,7 +4001,7 @@ MarketDataSnapshot OrderBook::getSnapshot(size_t depth) const {
     // expected to carry deep queues. It is not worth it for shallow ones, which
     // is what this deployment has had so far. /metrics and /prometheus do NOT
     // come through here.
-    std::unique_lock<std::mutex> lock(bookLock_);
+    const auto lock = lockForRead();
 
     MarketDataSnapshot snap{};
     snap.symbolId = symbolId_;

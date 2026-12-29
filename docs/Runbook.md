@@ -206,7 +206,7 @@ grep -F "Order Gateway listening on 127.0.0.1:9001" /var/lib/orderengine/engine.
 | `--threads N` | — | 4 | Worker threads |
 | `--symbols S` | — | 4 | Symbols 0..S-1 |
 | `--port P` | — | 8080 | Admin HTTP port |
-| `--admin-bind ADDR` | `OB_ADMIN_BIND` | 127.0.0.1 | Admin listen address (IPv4). The Docker image sets 0.0.0.0. |
+| `--admin-bind ADDR` | `OB_ADMIN_BIND` | 127.0.0.1 | Admin listen address (IPv4). The port is plain HTTP |
 | `--admin-token TOKEN` | `OB_ADMIN_TOKEN` | — | Bearer token for every endpoint except `/health` and `/readyz` |
 | `--admin-no-auth` | `OB_ADMIN_NO_AUTH=1` | off | Run the admin port without a token, on purpose |
 | `--gateway-port P` | `OB_GATEWAY_PORT` | 9001 | Order-entry port (§8); 0 picks a free one. Also `gateway_port` in the config file |
@@ -546,7 +546,7 @@ file. Keys `OrderEngine` reads:
 | `worker_cores` | startup | The CPU each async worker pins itself to, in worker order, numbered as `taskset -c` numbers them (`2,3,4,5`). Unset, worker i takes the i-th CPU the process may run on (its `taskset`, systemd `CPUAffinity=` or cpuset mask), which is CPU i when every CPU is allowed. The `engine_start` log line names each worker's CPU (`worker_cores`, `-` = unpinned). A non-number, a repeat, a CPU outside the process's mask, fewer entries than `--threads`, or any list on macOS (no affinity mask) is fatal |
 | `order_pool_capacity`, `trade_history_capacity` | book creation | Book sizing. Read from the file named by `OB_CONFIG_PATH` and from `OB_<KEY>`, **not** from `--config` |
 
-Nothing else in `config/engine.conf.example` is read.
+`config/engine.conf.example` holds these keys and no others.
 
 `SIGHUP` re-reads the `--config` file and applies only the rate limit. A file
 that no longer loads, or a bad rate, is logged as `[Config] ERROR` and changes
@@ -871,7 +871,7 @@ Which ports carry what:
 | Port | Carries | TLS |
 |---|---|---|
 | Order entry (`--gateway-port`, 9001) | Logins (user and secret) and orders | Required: loopback behind this sidecar, or `--gateway-allow-plaintext` on purpose |
-| Admin (`--port`, 8080) | The bearer token, the book, risk state | Loopback by default. Compose serves it as TLS on 8443, on the host's loopback unless `OB_ADMIN_PUBLISH` widens it (§11). The Docker image alone binds it to every interface, in plaintext, for probes: put TLS in front before exposing it beyond the host |
+| Admin (`--port`, 8080) | The bearer token, the book, risk state | Loopback by default. Compose serves it as TLS on 8443, on the host's loopback unless `OB_ADMIN_PUBLISH` widens it (§11). The Docker image keeps it on the container's loopback; `OB_ADMIN_BIND=0.0.0.0` widens it, in plaintext, for a probe from outside: keep that inside a network you trust |
 | ITCH retransmission and snapshots (SoupBinTCP) | Public market data. The login's password field is not checked, so a client need not send one | None needed; loopback by default |
 | ITCH feed and re-requests (MoldUDP64, UDP) | Public market data, no credentials | Not encrypted, by choice: it is what a venue multicasts to every subscriber |
 
@@ -1228,7 +1228,10 @@ never shows a trade the journal could still refuse. An engine life starts with
 (Trading Action, its state) and an `A` for every displayed order (bids then
 asks, best price first, in time priority). Each trading-state change is an `H`:
 `T` continuous, `Q` pre-open and the auctions, `H` halted and after the close.
-There are no venue-wide `S` `Q`/`M`/`E` for the session's phases. An orderly
+The venue's day is `S` at locate 0 (MatchingRules Rule 13.14): code `S` when the
+first symbol enters its pre-open, `Q` when the first one opens, `M` then `E` when
+the last one closes. A start sends the one of `S`, `Q`, `E` that holds, after the
+books, so a subscriber sees it again after every restart. An orderly
 shutdown ends with `S` code `C`; events the order port had not yet sent when it
 stopped are not sent, and the next start of day resyncs every symbol.
 
@@ -2105,10 +2108,13 @@ WantedBy=multi-user.target
 ### Docker
 
 The image (`Dockerfile`) runs `OrderEngine --threads 4 --port 8080 --symbols 4`
-and sets `OB_ADMIN_BIND=0.0.0.0`, `OB_CONFIG_PATH=/app/config/engine.conf` (a
+and sets `OB_CONFIG_PATH=/app/config/engine.conf` (a
 copy of `config/engine.conf.example`: bands for symbols 0-3, position limits for
 participants 100 and 101) and `OB_JOURNAL_PATH=/app/journal/engine.wal` on a
-volume. `docker-compose.yml` uses `/app/journal/primary.wal`, mounts
+volume. Run by itself it serves neither port outside the container, both being plaintext:
+`docker exec NAME curl -s localhost:8080/health` answers, a published 8080 does not unless
+`OB_ADMIN_BIND=0.0.0.0` is set, as a k8s `httpGet` probe needs. Images before 2026-12-30 set it
+themselves. `docker-compose.yml` uses `/app/journal/primary.wal`, mounts
 `OB_ENGINE_CONFIG` (default `config/engine.conf.example`) over the image's
 config, and publishes two ports, both TLS. Its `tls-sidecar` service runs
 `deploy/tls` in the engine's network namespace, where the engine's own ports

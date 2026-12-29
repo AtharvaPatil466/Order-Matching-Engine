@@ -48,7 +48,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 | Pro-rata matching, LMM/DMM roles | Library | `ProRataLevelTest`, `LmmDmmTest` · `src/OrderBook.cpp` |
 | OCO links | Library: no gateway message or admin route registers one | `OcoScopeTest` · `include/ContingencyManager.h` |
 | Hierarchical risk, fees, CAT trail, queue backpressure | Library; their admin endpoints were deleted because they always answered zero | `include/HierarchicalRiskManager.h`, `include/FeeEngine.h`, `include/CatReporter.h` |
-| ITCH 5.0 over MoldUDP64, SoupBinTCP retransmission | Yes, with `--itch-dest` (retransmission with `--itch-retransmit-port`); published from the order port's event thread after durability, counters on `/metrics` and `/prometheus` <!-- claim:itch-feed-binary --> With `--itch-dest-b`, a second copy of every datagram on a line of its own <!-- claim:itch-two-lines --> | `OrderEngineItchFeedTest`, `OrderEngineItchFlagsTest`, `ItchVenueFeedTest` · `include/ItchVenueFeed.h`, `src/main.cpp` |
+| ITCH 5.0 over MoldUDP64, SoupBinTCP retransmission | Yes, with `--itch-dest` (retransmission with `--itch-retransmit-port`); published from the order port's event thread after durability, counters on `/metrics` and `/prometheus` <!-- claim:itch-feed-binary --> The venue's day is announced by system events (`S`, `Q`, `M`, `E`), worked out from the books' own state changes (MatchingRules Rule 13.14). With `--itch-dest-b`, a second copy of every datagram on a line of its own <!-- claim:itch-two-lines --> | `OrderEngineItchFeedTest`, `OrderEngineItchFlagsTest`, `ItchVenueFeedTest` · `include/ItchVenueFeed.h`, `src/main.cpp` |
 | ITCH tier 2: store, UDP re-request, snapshots, batching, heartbeats | Yes: `--itch-store` (re-requests across restarts), `--itch-request-port` (standard MoldUDP64 request over UDP), `--itch-snapshot-port` (late joiners), `--itch-heartbeat-ms`; messages share datagrams <!-- claim:itch-tier2-binary --> | `OrderEngineItchTier2Test`, `MoldStoreTest`, `MoldRequestServerTest`, `ItchSnapshotTest`, `ItchVenueFeedBatchTest` · `include/MoldPacketJournal.h`, `include/MoldRequestServer.h`, `include/ItchSnapshotService.h` |
 | Replication, FIX, OUCH, SBE, DPDK, `GatewayServer` | Deleted | `EngineRefusesReplicationRoleTest` (a role refuses to boot) |
 
@@ -498,13 +498,12 @@ Open on this commit.
 - No conflated (top-of-book) feed.
 - The UDP re-request server answers whatever source address a request carries, so on a routable address it is an amplifier unless the network filters spoofed sources (MatchingRules Rule 13.8). What it sends is budgeted, 0.75 MB/s to one address and 3 MB/s in all, but a forger can use up a subscriber's budget or everybody's. It binds loopback by default. It has no "unavailable" answer: a range it does not hold gets nothing.
 - Without `--itch-store` the re-request window is the last 65536 messages of the engine life, in memory; with it the store is never trimmed (it grows with every message; Runbook §8) and starting a new session means removing it with the sequence file.
-- No venue-wide `S` `Q`/`M`/`E` for the session's phases; each symbol gets an `H`.
 - Both lines of the feed leave from one thread, A then B: a network card that makes the kernel hold a send on one holds the other, and the order port, with it. Two lines have run on loopback only, never on two real networks.
 - `/orderbook_md` republishes a book only after the gateway dropped one of its reports: a reader lapped by the ring has no snapshot to ask for, and a republished snapshot carries no last trade.
 - The scheduled-transition case of `OrderEngineItchFeedTest` runs on a test-only build of the same `main.cpp` with a fixed session clock; the shipped binary's own clock is not exercised end to end.
 
 **Transport security (lane tls)**
-- The engine's admin port is plain HTTP. Compose puts TLS in front of it; the Docker image run by itself still sets `OB_ADMIN_BIND=0.0.0.0`, so publishing its 8080 sends the bearer token unencrypted.
+- The engine's admin port is plain HTTP, on loopback unless `--admin-bind` widens it, in the Docker image too. Compose puts TLS in front of it. A k8s `httpGet` probe needs it widened, and then whoever reads the pod network's traffic can read the bearer token of a request sent there.
 - Between the sidecar and the engine the order flow is plaintext on the host's loopback: anyone who can read the host's loopback traffic (root, or a process in the container's namespace) can read logins and orders.
 - The SoupBinTCP ports take a binding off loopback without an opt-out (public data, no password checked); a client that fills the login's password field anyway sends it in the clear.
 - Revoking a certificate shuts out new connections; a session already open stays until the sidecar restarts. The revocation list is renewed by hand, and past its date everyone is refused.
@@ -514,7 +513,6 @@ Open on this commit.
 
 **Configuration and deployment**
 - Per-instrument tick and lot sizes are not supported (fixed 0.0001 tick).
-- `config/engine.conf.example` still carries keys nothing reads, labelled as such.
 - CI's compose job checks that the market-data subscriber hears an order, but not the ITCH feed through compose.
 
 **Performance and measurement**

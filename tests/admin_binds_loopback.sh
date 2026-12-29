@@ -6,9 +6,7 @@
 # cleartext HTTP, and — under --admin-no-auth, which local runs use — the full
 # book, participant risk state and, with OB_CHAOS_INJECT, order injection, to
 # anyone who could route to the box. Now it binds 127.0.0.1 unless --admin-bind
-# / OB_ADMIN_BIND widens it. The Docker image sets OB_ADMIN_BIND=0.0.0.0: a
-# published port or a k8s probe arrives on the container's own interface, never
-# on its loopback.
+# / OB_ADMIN_BIND widens it, in the Docker image too (CI's image job checks that).
 #
 # HOW. This connects the way another host would, to one of this machine's
 # non-loopback addresses. Asking the socket what it bound would only restate

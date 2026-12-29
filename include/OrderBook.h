@@ -204,6 +204,9 @@ struct BookSnapshotEvent {
     TradingState       state = TradingState::Continuous;
     uint64_t           timestamp = 0;
     std::vector<Entry> orders;
+    // Where the book's session stands: `state`, or for a halted book the state
+    // it was halted from. None before the book's first session begins.
+    std::optional<TradingState> session{};
 };
 
 // Auction indicative / imbalance snapshot (NASDAQ NOII analogue).

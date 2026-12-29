@@ -18,6 +18,7 @@
 //   'S' resync     at a security's locate clears that locate's orders (its 'R'
 //                  and 'H' stay; what follows the marker rebuilds the orders)
 //   'S' 'O'        at locate 0 (start of messages) clears every locate
+//   'S' other      at locate 0: the last one is kept, where the day stands
 // An order whose shares reach zero leaves the displayed book at once; the 'D'
 // the feed sends after it then finds nothing, which is not an error. Within a
 // price level, the relative order of the kept orders is time priority, so
@@ -64,6 +65,7 @@ public:
     };
     struct Image {
         uint64_t                 nextSeq = 1;  // first live sequence not in the image
+        std::string              day;          // last venue-wide 'S' since 'S' 'O', verbatim
         std::vector<LocateImage> locates;      // ascending locate
     };
 
@@ -72,6 +74,7 @@ public:
     void reset(uint64_t nextSeq) {
         const std::lock_guard<std::mutex> lock(mu_);
         books_.clear();
+        day_.clear();
         next_ = nextSeq;
     }
 
@@ -85,7 +88,10 @@ public:
         case ITCH_MT_SYSTEM_EVENT:
             if (locate == 0 && p[11] == static_cast<uint8_t>(ITCH_SE_START_OF_MESSAGES)) {
                 books_.clear();
-            } else if (locate != 0 && p[11] == static_cast<uint8_t>(ITCH_SE_RESYNC)) {
+                day_.clear();
+            } else if (locate == 0) {
+                day_.assign(reinterpret_cast<const char*>(p), ITCH_SIZE_SYSTEM_EVENT);
+            } else if (p[11] == static_cast<uint8_t>(ITCH_SE_RESYNC)) {
                 Book& b = books_[locate];
                 b.orders.clear();
                 b.byRef.clear();
@@ -127,6 +133,7 @@ public:
         const std::lock_guard<std::mutex> lock(mu_);
         Image img;
         img.nextSeq = next_;
+        img.day = day_;
         img.locates.reserve(books_.size());
         for (const auto& [locate, b] : books_) {
             img.locates.push_back({locate, b.directory, b.state,
@@ -204,6 +211,7 @@ private:
 
     mutable std::mutex       mu_;
     uint64_t                 next_ = 1;
+    std::string              day_;
     std::map<uint16_t, Book> books_;
 };
 

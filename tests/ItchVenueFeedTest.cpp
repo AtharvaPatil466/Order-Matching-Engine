@@ -663,8 +663,109 @@ void test_SequenceReservedInBlocks() {
     } END
 }
 
+// Rule 13.14: the venue's own 'S' codes follow the books through the day.
+void test_TheDaysSystemEvents() {
+    TEST(TheDaysSystemEvents) {
+        Received rx;
+        ItchUdpSubscriber sub;
+        rx.attach(sub);
+        CHECK(sub.start("127.0.0.1", 0));
+        MatchingEngine engine;
+        for (SymbolId s : {1, 2}) engine.addSymbol(s);
+        engine.start();
+        OrderBook& a = *engine.getOrderBook(1);
+        OrderBook& b = *engine.getOrderBook(2);
+        std::string err;
+        // The venue-wide codes, and the 'H's as lower-case letters, in order.
+        const auto wire = [&](ItchVenueFeed& feed) {
+            feed.tick();   // sends the open datagram
+            CHECK(waitFor([&] { return rx.size() == feed.messagesSent(); }));
+            std::string out;
+            for (const std::string& m : rx.inOrder()) {
+                if (m[0] == ITCH_MT_SYSTEM_EVENT && locate(m) == 0) out += m[11];
+                if (m[0] == ITCH_MT_TRADING_ACTION) out += static_cast<char>(m[19] | 0x20);
+            }
+            return out;
+        };
+        const auto both = [&](TradingState st) { a.setTradingState(st); b.setTradingState(st); };
+        const auto attach = [&](ItchVenueFeed& feed) {
+            feed.addBook(a);
+            feed.addBook(b);
+            CHECK(feed.start(err));
+            CHECK(feed.publishStartOfDay({a.displayedSnapshot(), b.displayedSnapshot()}, err));
+            a.setEventListener(&feed.listener(1));
+            b.setEventListener(&feed.listener(2));
+        };
+        {
+            ItchVenueFeed feed(configFor(sub.boundPort()));
+            attach(feed);
+            std::string want = "Ott";
+            CHECK(wire(feed) == want);          // no session has begun: no code
+            both(TradingState::VolatilityAuction);
+            both(TradingState::Continuous);
+            want += "qqtt";
+            CHECK(wire(feed) == want);          // nor is a reopening one
+            a.beginSession(100);
+            b.beginSession(100);
+            want += "qSq";                      // the first book begins it
+            CHECK(wire(feed) == want);
+            b.setTradingState(TradingState::Halted);
+            both(TradingState::Continuous);     // b, halted, resumes only to its pre-open
+            want += "htQ";                      // a halted book does not hold the open
+            CHECK(wire(feed) == want);
+            b.setTradingState(TradingState::PreOpen);
+            b.setTradingState(TradingState::Continuous);
+            both(TradingState::AuctionClose);
+            a.setTradingState(TradingState::PostClose);
+            want += "qtqqh";
+            CHECK(wire(feed) == want);          // one book is still open
+            b.setTradingState(TradingState::PostClose);
+            want += "hME";
+            CHECK(wire(feed) == want);
+            a.beginSession(101);
+            b.beginSession(101);
+            both(TradingState::Continuous);
+            want += "qSqtQt";
+            CHECK(wire(feed) == want);          // the next day
+            a.setTradingState(TradingState::PostClose);
+            a.beginSession(102);                // b never closed: still a new day
+            want += "hqS";
+            CHECK(wire(feed) == want);
+            a.setTradingState(TradingState::Continuous);
+            CHECK(wire(feed) == want + "tQ");
+            a.setEventListener(nullptr);
+            b.setEventListener(nullptr);
+        }
+        // A start says where the day stands, once, after the books.
+        const auto startOver = [&] {
+            sub.stop();
+            {
+                std::lock_guard<std::mutex> lk(rx.mu);
+                rx.bySeq.clear();
+            }
+            ItchUdpSubscriber fresh;
+            rx.attach(fresh);
+            CHECK(fresh.start("127.0.0.1", 0));
+            ItchVenueFeed feed(configFor(fresh.boundPort()));
+            attach(feed);
+            const std::string got = wire(feed);
+            a.setEventListener(nullptr);
+            b.setEventListener(nullptr);
+            return got;
+        };
+        CHECK(startOver() == "OttQ");
+        both(TradingState::Halted);
+        CHECK(startOver() == "OhhQ");           // halted, in the market's hours
+        both(TradingState::PostClose);
+        CHECK(startOver() == "OhhE");
+        a.beginSession(103);
+        CHECK(startOver() == "OqhS");
+    } END
+}
+
 int main() {
     std::cout << "Running ItchVenueFeedTest\n";
+    test_TheDaysSystemEvents();
     test_OneSequenceForEveryBook();
     test_PublishThreadHandOff();
     test_AddBookRefusesLocateCollisions();

@@ -22,6 +22,10 @@
 // 'O', publishSystemEvent) carry it and no security does, so a book's locate
 // is its symbol id + 1 (symbol 0 is locate 1) and symbol ids stop at 65534.
 //
+// The day's own system events ('S' 'S', 'Q', 'M', 'E') are worked out from the
+// state changes the books' listeners hear (noteState, Rule 13.14), so each
+// follows the messages of the change that caused it.
+//
 // The sequence survives a restart (P3-3, MD-7). With seqFile set, the file
 // holds a reservation R: no number at or above R has been sent. Before the
 // feed sends number R it makes R + seqReserveBlock durable (write, fsync,
@@ -148,8 +152,7 @@ public:
         if (books_.count(symbol))
             throw std::invalid_argument("ITCH feed: symbol " + std::to_string(symbol) +
                                         " added twice");
-        books_.emplace(symbol, std::make_unique<ItchPublisher>(
-                                   book, [this](std::string_view f) { publishFrame(f); }));
+        books_.emplace(symbol, std::make_unique<BookPublisher>(*this, book));
     }
 
     bool start(std::string& error) {
@@ -219,6 +222,8 @@ public:
 
     // 'S' 'O' (start of messages), then per snapshot, in the given order: 'R'
     // directory, 'H' with the snapshot's state, and an 'A' per snapshot entry.
+    // Last, if a session has begun, the one code that says where the day
+    // stands: 'S', 'Q' or 'E'.
     // When start() continued an existing sequence (a restart), each symbol's
     // 'R' is followed by that symbol's MD-9 resync instead — 'S' resync, a 'D'
     // for nothing (the feed has announced nothing yet), 'H', the 'A's — so a
@@ -237,9 +242,10 @@ public:
             return false;
         }
         if (!checkStartOfDay(snapshots, error)) return false;
+        const char dayCode = seedDay(snapshots);
         publishSystemEvent(ITCH_SE_START_OF_MESSAGES);
         for (const BookSnapshotEvent& s : snapshots) {
-            ItchPublisher& pub = *books_.at(s.symbolId);
+            BookPublisher& pub = *books_.at(s.symbolId);
             pub.publishStockDirectory();
             if (resumed_) {
                 pub.onBookSnapshot(s);
@@ -251,6 +257,7 @@ public:
                                    o.price, o.displayed, s.timestamp, 0});
             }
         }
+        if (dayCode) publishSystemEvent(dayCode);
         udp_.flush();   // the start of day is on the wire before anything else runs
         return true;
     }
@@ -351,6 +358,86 @@ public:
     const std::string& haltReason() const { return haltReason_; }
 
 private:
+    // One book's publisher, which also tells the feed where the book's session
+    // stands, after the messages that say so.
+    class BookPublisher final : public ItchPublisher {
+    public:
+        BookPublisher(ItchVenueFeed& feed, OrderBook& book)
+            : ItchPublisher(book, [&feed](std::string_view f) { feed.publishFrame(f); }), feed_(feed) {}
+        void onTradingState(const TradingStateUpdate& u) override {
+            ItchPublisher::onTradingState(u);
+            feed_.noteState(*this, u.state);
+        }
+        void onBookSnapshot(const BookSnapshotEvent& s) override {
+            ItchPublisher::onBookSnapshot(s);
+            if (s.session) feed_.noteState(*this, *s.session);
+        }
+        bool closed = false;   // its session has ended and no later one begun
+
+    private:
+        ItchVenueFeed& feed_;
+    };
+
+    // The venue's day (Rule 13.14): it begins with the first book to enter its
+    // pre-open, the market opens with the first book to leave it, and both end
+    // with the last book to close. First and last, so a book that is halted
+    // over the open delays nothing.
+    enum class Day : uint8_t { None, System, Market, Closed };
+
+    void noteState(BookPublisher& book, TradingState state) {
+        const bool wasClosed = book.closed;
+        switch (state) {
+        case TradingState::Halted:
+            return;   // a pause: the session stands where it stood
+        case TradingState::PreOpen:
+            book.closed = false;
+            // From Market only when the book closed: a day some other book
+            // never ended does not hide the next one.
+            if (day_ == Day::System || (day_ == Day::Market && !wasClosed)) return;
+            day_ = Day::System;
+            publishSystemEvent(ITCH_SE_START_OF_SYSTEM);
+            return;
+        case TradingState::PostClose:
+            book.closed = true;
+            if (day_ == Day::Closed || !allClosed()) return;
+            day_ = Day::Closed;
+            publishSystemEvent(ITCH_SE_END_OF_MARKET);
+            publishSystemEvent(ITCH_SE_END_OF_SYSTEM);
+            return;
+        case TradingState::Continuous:
+            if (day_ != Day::System) return;   // already open, or no session yet
+            day_ = Day::Market;
+            publishSystemEvent(ITCH_SE_START_OF_MARKET);
+            return;
+        case TradingState::AuctionOpen:
+        case TradingState::AuctionClose:
+        case TradingState::VolatilityAuction:
+            return;   // within the pre-open, or within the market's hours
+        }
+    }
+
+    bool allClosed() const {
+        for (const auto& [symbol, book] : books_)
+            if (!book->closed) return false;
+        return true;
+    }
+
+    // The day as the start-of-day books have it, and the code that says it (0:
+    // no session has begun). An AuctionOpen counts as before the open.
+    char seedDay(const std::vector<BookSnapshotEvent>& snapshots) {
+        bool system = false, market = false;
+        for (const BookSnapshotEvent& s : snapshots) {
+            books_.at(s.symbolId)->closed = s.session == TradingState::PostClose;
+            if (!s.session || s.session == TradingState::PostClose) continue;
+            (s.session == TradingState::PreOpen || s.session == TradingState::AuctionOpen ? system
+                                                                                          : market) = true;
+        }
+        if (market) return day_ = Day::Market, ITCH_SE_START_OF_MARKET;
+        if (system) return day_ = Day::System, ITCH_SE_START_OF_SYSTEM;
+        if (!snapshots.empty() && allClosed()) return day_ = Day::Closed, ITCH_SE_END_OF_SYSTEM;
+        return 0;
+    }
+
     // Undo a start() that failed part way: every service, the socket and the
     // store, whichever of them it had opened (each tolerates never having
     // started). Returns false so a failure path is one line.
@@ -520,8 +607,9 @@ private:
     uint64_t               reserved_{0};   // first number the file does not cover
     bool                   resumed_{false};  // start() continued an existing sequence
     std::string            haltReason_;
+    Day                    day_{Day::None};   // publishing thread only
     // Last, so the publishers (whose sinks call publishFrame) go first.
-    std::map<SymbolId, std::unique_ptr<ItchPublisher>> books_;
+    std::map<SymbolId, std::unique_ptr<BookPublisher>> books_;
 };
 
 }  // namespace OrderMatcher

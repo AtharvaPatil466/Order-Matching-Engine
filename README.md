@@ -221,9 +221,9 @@ if the token is unset, and serves the port only as TLS, on the host's 127.0.0.1:
 (`docs/Runbook.md` §11, "Docker").
 
 The port listens on `127.0.0.1` unless `--admin-bind` / `OB_ADMIN_BIND` widens
-it. The Docker image sets `OB_ADMIN_BIND=0.0.0.0`, because a published port or
-a k8s probe arrives on the container's interface, not its loopback. Running the
-binary directly on a host that others need to reach? Pass `--admin-bind`. <!-- claim:admin-loopback -->
+it, in the Docker image too: the port is plain HTTP, so publishing it would send
+the token unencrypted. A k8s `httpGet` probe arrives on the container's
+interface, not its loopback, and needs `OB_ADMIN_BIND=0.0.0.0`. <!-- claim:admin-loopback -->
 
 ```bash
 AUTH="Authorization: Bearer $OB_ADMIN_TOKEN"

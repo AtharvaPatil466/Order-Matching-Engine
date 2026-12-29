@@ -288,6 +288,7 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 | Project_Overview.md:435 | 5 s | CODE | `MatchingEngine::commitWait_` |
 | Project_Overview.md:494 | 60 seconds · 5 seconds | CODE | `TcpGateway::kStopWait`; `MatchingEngine::kCutWait` |
 | Project_Overview.md:499 | 0.75 MB/s · 3 MB/s | CODE, ARITH | `MoldRequestLimits` × 1472 bytes a datagram |
+| Project_Overview.md:520 | 100% · 45% | CODE | `WORKLOAD_GATES` and its noise table, `scripts/check_benchmark_regression.py` |
 
 ### docs/CapacityPlanning.md
 

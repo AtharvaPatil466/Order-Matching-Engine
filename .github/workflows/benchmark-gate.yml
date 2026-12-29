@@ -102,6 +102,9 @@ jobs:
       # builds, which is precisely how the previous gate ended up switched off.
       # Change this and the thresholds together, after re-measuring, or neither.
       BENCH_RUNS: 5
+      # DeterministicBenchmark's workloads (its --help says what each is), each
+      # compared with the same one of the merge base, never with another.
+      WORKLOADS: add-only cancel-heavy deep-level itch-listener
 
     steps:
       - uses: actions/checkout@v4
@@ -200,11 +203,12 @@ jobs:
               -DENABLE_LTO=OFF
           }
 
-          # $1 = source tree, $2 = label, $3 = run index. Well under a second.
+          # $1 = source tree, $2 = label, $3 = run index, $4 = workload.
+          # Well under a second.
           run_once() {
             "$1/build/benchmarks/DeterministicBenchmark" \
-              --seed 42 --iterations 20 --orders 5000 \
-              --output "results/$2-$3.json"
+              --seed 42 --iterations 20 --orders 5000 --workload "$4" \
+              --output "results/$4/$2-$3.json"
           }
 
           # Head builds EVERY benchmark target, not just the one this gate
@@ -241,26 +245,42 @@ jobs:
           # masking a real regression, or failing byte-identical code, depending
           # which way it leans. Pairing each head run with a base run cancels
           # the linear component.
-          for run in $(seq 1 "${BENCH_RUNS}"); do
-            run_once "${GITHUB_WORKSPACE}" head "${run}"
-            run_once /tmp/base base "${run}"
-          done
-
-          # Both sides must have produced exactly BENCH_RUNS files. The binary
-          # now exits non-zero if it cannot write its JSON, but assert the count
-          # anyway: a partial run that dropped two files on one side would
-          # otherwise silently shrink the set that side's minimum is taken over,
-          # biasing it slower with no warning anywhere in the log.
-          for side in head base; do
-            found=$(find results -maxdepth 1 -name "${side}-*.json" | wc -l)
-            if [ "${found}" -ne "${BENCH_RUNS}" ]; then
-              echo "Expected ${BENCH_RUNS} ${side} result files, found ${found}."
-              echo "A benchmark run failed to write its JSON; the comparison" \
-                   "would be taken over an incomplete sample set."
+          for workload in ${WORKLOADS}; do
+            mkdir -p "results/${workload}"
+            # A merge base older than a workload refuses its name with exit 2:
+            # only the PR that adds one, and branches cut before it, get here.
+            # Head has no such way out, and a base that fails differently fails
+            # the job. add-only is in every base, so something is always compared.
+            rc=0; /tmp/base/build/benchmarks/DeterministicBenchmark --iterations 1 --orders 10 \
+              --workload "${workload}" --output /tmp/probe.json >/dev/null 2>&1 || rc=$?
+            if [ "${rc}" -eq 2 ] && [ "${workload}" != add-only ]; then
+              echo "::notice::${workload} is new in this PR: run on head, compared with nothing"
+              run_once "${GITHUB_WORKSPACE}" head 1 "${workload}"
+              continue
+            elif [ "${rc}" -ne 0 ]; then
+              echo "The merge base's benchmark failed on ${workload} (exit ${rc})."
               exit 1
             fi
+            for run in $(seq 1 "${BENCH_RUNS}"); do
+              run_once "${GITHUB_WORKSPACE}" head "${run}" "${workload}"
+              run_once /tmp/base base "${run}" "${workload}"
+            done
+
+            # Both sides must have produced exactly BENCH_RUNS files. The binary
+            # exits non-zero if it cannot write its JSON, but assert the count
+            # anyway: a partial run that dropped two files on one side would
+            # otherwise silently shrink the set that side's minimum is taken
+            # over, biasing it slower with no warning anywhere in the log.
+            for side in head base; do
+              found=$(find "results/${workload}" -name "${side}-*.json" | wc -l)
+              if [ "${found}" -ne "${BENCH_RUNS}" ]; then
+                echo "${workload}: expected ${BENCH_RUNS} ${side} result files, found ${found}."
+                exit 1
+              fi
+            done
+            echo "${workload}" >> results/compared
           done
-          echo "Result files: ${BENCH_RUNS} head, ${BENCH_RUNS} base."
+          echo "Compared: $(tr '\n' ' ' < results/compared)"
 
       - name: Compare head against merge base
         if: steps.changes.outputs.relevant == 'true'
@@ -274,16 +294,18 @@ jobs:
         # guards the PR cannot edit. Either one failing fails the build.
         run: |
           set -euo pipefail
-          echo "--- PR comparator ---"
-          python3 scripts/check_benchmark_regression.py \
-            --base results/base-*.json \
-            --head results/head-*.json
-          if [ -f /tmp/base/scripts/check_benchmark_regression.py ]; then
-            echo "--- merge-base comparator (thresholds this PR cannot edit) ---"
-            python3 /tmp/base/scripts/check_benchmark_regression.py \
-              --base results/base-*.json \
-              --head results/head-*.json
-          fi
+          # Every workload is judged before the job fails, so the log shows all.
+          failed=0
+          while read -r workload; do
+            for tree in . /tmp/base; do
+              gate="${tree}/scripts/check_benchmark_regression.py"
+              [ -f "${gate}" ] || continue
+              echo "--- ${workload}, judged by ${tree} ---"
+              python3 "${gate}" --base results/"${workload}"/base-*.json \
+                --head results/"${workload}"/head-*.json || failed=1
+            done
+          done < results/compared
+          exit "${failed}"
 
       - name: Upload benchmark results
         # always(), so a failed comparison still uploads the numbers that caused

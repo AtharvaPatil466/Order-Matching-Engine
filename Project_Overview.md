@@ -517,7 +517,7 @@ Open on this commit.
 
 **Performance and measurement**
 - One benchmark run, on a shared hosted VM (§5): no bare-metal run, and no before-and-after on one machine for this round's changes.
-- No latency gate times a deep-level or listener-heavy workload.
+- The A/B gate times four workloads (adds; adds and cancels; two 8,000-order queues; an ITCH publisher on the book) on one symbol and one thread. None times the async path, the order port or the journal, and the deep queues' P99 is held only to +100%, because it moves by up to 45% on unchanged code.
 - `bench_x86.sh`'s handling of a VM with `perf` but no hardware counters has not run on x86: the one run's VM had counters.
 - The `perf` counters in that run are whole-process totals for one path each (`perf-prod-*.txt`), which include order generation and warm-up; no per-order figure is derived from them.
 - Running all HonestBenchmark paths in one process has an order effect; `--only` runs one path per process.

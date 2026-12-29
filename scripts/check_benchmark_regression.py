@@ -55,6 +55,23 @@ DEFAULT_GATES = {
     "p99": 25.0,
 }
 
+# The other workloads, measured on 2026-12-30 on three hosted runners, 40 runs
+# each: the worst false delta between min-of-5 groups, and in brackets between
+# interleaved ones, which is how the gate runs.
+#
+#                     p50              p99
+#     add-only        +9.5% (+4.6%)    +7.8% (+11.1%)
+#     cancel-heavy    +9.5% (+4.8%)   +18.5% (+18.5%)
+#     itch-listener   +6.2% (+3.1%)    +9.2%  (+8.3%)
+#     deep-level      +3.5% (+3.5%)   +45.1% (+27.6%)
+#
+# deep-level's p99 is the one that 25% would fail on unchanged code. Its limit
+# is set for what that workload is there to catch: a removal that walks the
+# queue moved it by +6400%, and no other workload past its limit.
+WORKLOAD_GATES = {
+    "deep-level": {"p50": 10.0, "p99": 100.0},
+}
+
 # The workload identity of a run. Both sides must agree on all five, or the
 # comparison is between two different benchmarks and means nothing.
 #
@@ -188,8 +205,6 @@ def tsc_ratio_of(runs: list[tuple[str, dict]], side: str) -> float:
 def compare(base_paths: list[str], head_paths: list[str],
             gates: dict[str, float] | None = None) -> int:
     """Print a per-metric comparison. Return 0 if all pass, 1 if any regressed."""
-    gates = DEFAULT_GATES if gates is None else gates
-
     # Parse each file once, up front. Every question below is answered from
     # these two lists rather than by re-reading the files per question.
     base_runs = load_runs(base_paths, "base")
@@ -203,6 +218,8 @@ def compare(base_paths: list[str], head_paths: list[str],
     if base_params != head_params:
         raise ValueError(f"Workload mismatch: base ran {base_params}, "
                          f"head ran {head_params}. Comparison is meaningless.")
+    if gates is None:
+        gates = WORKLOAD_GATES.get(base_params["workload"], DEFAULT_GATES)
 
     # ...and that both sides converted cycles to nanoseconds with the same
     # constant, since that constant multiplies every number compared below.
@@ -284,6 +301,13 @@ def _assertions(write) -> int:
     # split; a single shared threshold cannot express it.
     assert compare([base], [write(118.0, p50=100.0)]) == 0
     assert compare([base], [write(100.0, p50=118.0)]) == 1
+
+    # A workload with limits of its own is held to those, and to both of them.
+    deep = {"workload": "deep-level"}
+    deep_base = write(100.0, **deep)
+    assert compare([deep_base], [write(190.0, **deep)]) == 0
+    assert compare([deep_base], [write(210.0, **deep)]) == 1
+    assert compare([deep_base], [write(100.0, p50=118.0, **deep)]) == 1
 
     # Unusable input fails the build rather than passing it. NaN and inf are in
     # this list because they are the quiet ones: json.load accepts the bare NaN
@@ -395,6 +419,8 @@ def main() -> int:
         parser.error(f"no default threshold for {', '.join(unknown)}; pass --threshold")
     gates = {m: (args.threshold if args.threshold is not None else DEFAULT_GATES[m])
              for m in metrics}
+    if args.metrics is None and args.threshold is None:
+        gates = None   # the workload's own (WORKLOAD_GATES)
     try:
         return compare(args.base, args.head, gates)
     except ValueError as exc:

@@ -1269,12 +1269,12 @@ the live market collar. The engine writes a `TradingStateChange(VolatilityAuctio
 **after** the add or replace that tripped, where replay finds the book already in the auction.
 It used to go ahead of the order, so replay made the order an auction arrival; with a trip
 mid-sweep that would drop its in-band fills. Journals written that way still replay as before.
-A checkpoint carries when the dwell started (in the book's `Counters` record), so a restart
-from one keeps the dwell's clock and reopens when the live book would have (JOURNAL-7). The
-plain journal does not carry it, because the start is the first expiry tick, which is not
-journaled: after a restart from a journal with no checkpoint since that tick, the dwell starts
-again, at the first tick after the restart. `tests/CheckpointEquivalenceTest.cpp` holds restarted
-books to both.
+A checkpoint carries when the dwell started (in the book's `Counters` record), and the first
+expiry tick, which starts it, writes a `Counters` record of its own. So a restart, from a
+checkpoint or from the plain journal, keeps the dwell's clock and reopens when the live book
+would have (JOURNAL-7), and so does a standby that is promoted. A journal from before that
+record starts the dwell again, at the first tick after the restart.
+`tests/CheckpointEquivalenceTest.cpp` holds restarted books to both.
 
 **A checkpoint carries the reference and the last trade price** (the per-book `Counters`
 record: `price` is the last trade, `newPrice` the reference, `newQty` the last trade's

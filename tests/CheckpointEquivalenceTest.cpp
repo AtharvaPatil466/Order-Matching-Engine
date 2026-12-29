@@ -37,16 +37,8 @@
 // too, and let its dwell end, so books reopen on the clock: before the cut, across
 // it and after it. Every sweep of a sync run is held to the rule: the first one in
 // the auction starts the dwell, the first one a dwell later reopens the book, no
-// other does. B carries the start and is compared throughout.
-//
-// Not compared, by rule (docs/MatchingRules.md, Rule 7.4): a journal carries no
-// dwell start, so a C cut inside a started dwell starts it again. C is still
-// compared until A reopens on the clock ahead of it; from then on it is another
-// history, and only the rule above is checked on it. If the flow ends that auction
-// first, or one sweep finds both due, C is compared to the end. An async B is in
-// C's place when the dwell started after A's cut: it is compared until that auction
-// ends, and that the loss was due to the cut's place is not checked (B in the sync
-// runs shows that a checkpoint carries a dwell that had started).
+// other does. B has the start from the checkpoint, C from its record in the
+// journal, and an async B from either: all are compared throughout.
 //
 //   CheckpointEquivalenceTest [firstSeed] [seeds] [ops] [cut]
 // A single seed runs both ways; of several, every third runs async as well.
@@ -328,11 +320,10 @@ bool sweptByTheRule(const BookState& before, const BookState& after) {
 struct Coverage {
     size_t sweptBefore = 0, dueAtCut = 0, sweptAfter = 0;   // sync
     size_t busyCuts = 0, dueInBurst = 0;                    // async
-    // The dwell, sync: A's reopens on the clock, before the cut; of a dwell that
-    // started before it; of a later one, C compared too; and C, having lost the
-    // start, waiting on after A and then reopening on its own clock.
-    size_t reopenBefore = 0, reopenAcross = 0, reopenAfter = 0, plainLate = 0, plainOwn = 0;
-    size_t asyncKept = 0, asyncLost = 0;   // B restarted inside a started dwell
+    // The dwell, sync: reopens on the clock, before the cut; of a dwell that
+    // started before it; and of a later one.
+    size_t reopenBefore = 0, reopenAcross = 0, reopenAfter = 0;
+    size_t asyncKept = 0;   // B restarted inside a started dwell
 } gMet;
 
 const char* kindName(Op::Kind k) {
@@ -438,8 +429,7 @@ bool runSeed(uint64_t seed, size_t nOps, size_t forcedCut) {
     if (!ok) std::printf("  seed %llu: refusals on restart (cut %zu)\n",
                          static_cast<unsigned long long>(seed), cut);
 
-    bool cLostDwell = atCut.dwellStart != 0;   // until that auction ends
-    bool cApart = false;                       // A reopened first: not compared from there
+    bool inCutsDwell = atCut.dwellStart != 0;   // until that auction ends
     for (size_t i = cut; ok && i <= nOps; ++i) {
         a.events.clear(); b.events.clear(); c.events.clear();
         if (i > cut) {   // i == cut compares the books as restarted
@@ -455,18 +445,12 @@ bool runSeed(uint64_t seed, size_t nOps, size_t forcedCut) {
                 if (!ok)
                     std::printf("  seed %llu: a sweep at op %zu broke the dwell's rule, cut %zu\n",
                                 static_cast<unsigned long long>(seed), i, cut);
-                if (dwellDue(before)) {
-                    // cLostDwell still speaks of the auction before the sweep.
-                    ++(cLostDwell ? gMet.reopenAcross : gMet.reopenAfter);
-                    if (cLostDwell && !dwellDue(cBefore)) { cApart = true; ++gMet.plainLate; }
-                }
-                gMet.plainOwn += cApart && dwellDue(cBefore);
+                // inCutsDwell still speaks of the auction before the sweep.
+                if (dwellDue(before)) ++(inCutsDwell ? gMet.reopenAcross : gMet.reopenAfter);
             }
         }
-        const BookState sa = capture(a.engine), sb = capture(b.engine);
-        BookState sc = capture(c.engine);
-        cLostDwell = cLostDwell && sa.dwellStart == atCut.dwellStart;
-        if (cLostDwell && sc.state == sa.state) sc.dwellStart = sa.dwellStart;
+        const BookState sa = capture(a.engine), sb = capture(b.engine), sc = capture(c.engine);
+        inCutsDwell = inCutsDwell && sa.dwellStart == atCut.dwellStart;
         // The live book's own invariants too: among them, parked stops and
         // trailing stops stay in arrival order through removals (Rule 5.7).
         if (std::string err; !a.engine.getOrderBook(S)->validateIntegrity(&err)) {
@@ -476,7 +460,7 @@ bool runSeed(uint64_t seed, size_t nOps, size_t forcedCut) {
             break;
         }
         const bool sameB = sa == sb && a.events == b.events;
-        const bool sameC = cApart || (sa == sc && a.events == c.events);
+        const bool sameC = sa == sc && a.events == c.events;
         if (sameB && sameC) continue;
         ok = false;
         std::printf("  seed %llu: %s diverged at op %zu (%s #%llu), cut %zu\n",
@@ -598,21 +582,10 @@ void endBurst(MatchingEngine& e, const Flows& flows, size_t from, size_t to) {
     e.waitForDrain();
 }
 
-// Per book: A's dwell start when B restarted without it, 0 if B has it, kApart once
-// that auction has ended, on another clock than A's.
-using LostDwell = std::array<uint64_t, kBooks>;
-constexpr uint64_t kApart = std::numeric_limits<uint64_t>::max();
-
 bool sameVenue(uint64_t seed, size_t burst, const char* tag, AsyncVenue& a, AsyncVenue& other,
-               bool compareEvents, LostDwell* lost = nullptr) {
+               bool compareEvents) {
     for (SymbolId s = 0; s < kBooks; ++s) {
-        const BookState sa = capture(a.engine, s);
-        BookState so = capture(other.engine, s);
-        if (lost && (*lost)[s] != 0) {
-            if (sa.dwellStart != (*lost)[s]) (*lost)[s] = kApart;
-            if ((*lost)[s] == kApart) continue;
-            if (so.state == sa.state) so.dwellStart = sa.dwellStart;
-        }
+        const BookState sa = capture(a.engine, s), so = capture(other.engine, s);
         const Recorder &ea = a.events[s], &eo = other.events[s];
         if (sa == so && (!compareEvents || ea == eo)) continue;
         std::printf("  seed %llu: async, book %llu: %s diverged from A after burst %zu%s\n",
@@ -646,7 +619,6 @@ bool runAsyncSeed(uint64_t seed, size_t nOps) {
 
     AsyncVenue a, p;
     std::unique_ptr<AsyncVenue> b;
-    LostDwell lost{};
     CutWatch watch(a.engine, threshold);   // before the workers, which log to it
     a.engine.setCheckpointThresholds(threshold, SIZE_MAX);
     a.boot(live, &watch);
@@ -670,7 +642,7 @@ bool runAsyncSeed(uint64_t seed, size_t nOps) {
             runBurst(v->engine, flows, from, to);
             endBurst(v->engine, flows, from, to);
             ok = ok && sameVenue(seed, burst, v == &p ? "P (never cut)" : "B (restarted)", a, *v,
-                                 true, v == &p ? nullptr : &lost);
+                                 true);
         }
         if (!ok || b || !watch.prepared()) continue;
 
@@ -691,14 +663,8 @@ bool runAsyncSeed(uint64_t seed, size_t nOps) {
                         static_cast<unsigned long long>(seed));
             ok = false;
         }
-        for (SymbolId s = 0; s < kBooks; ++s) {
-            const uint64_t start = capture(a.engine, s).dwellStart;
-            if (start == 0) continue;
-            const bool kept = capture(b->engine, s).dwellStart != 0;
-            ++(kept ? gMet.asyncKept : gMet.asyncLost);
-            if (!kept) lost[s] = start;
-        }
-        ok = sameVenue(seed, burst, "B (restarted)", a, *b, false, &lost) && ok;
+        for (SymbolId s = 0; s < kBooks; ++s) gMet.asyncKept += capture(b->engine, s).dwellStart != 0;
+        ok = sameVenue(seed, burst, "B (restarted)", a, *b, false) && ok;
     }
     if (ok && !b) {
         std::printf("  seed %llu: async, no checkpoint was taken (threshold %zu, %llu records)\n",
@@ -747,14 +713,12 @@ int main(int argc, char** argv) {
                 "burst %zu\n", gMet.sweptBefore, gMet.dueAtCut, gMet.sweptAfter, gMet.busyCuts,
                 asyncRuns, gMet.dueInBurst);
     std::printf("CheckpointEquivalenceTest: reopened on the clock before the cut %zu, across it %zu, "
-                "after it %zu; plain journal late %zu, then on its own clock %zu; async restarts in "
-                "a dwell: start kept %zu, lost %zu\n", gMet.reopenBefore, gMet.reopenAcross,
-                gMet.reopenAfter, gMet.plainLate, gMet.plainOwn, gMet.asyncKept, gMet.asyncLost);
+                "after it %zu; async restarts in a dwell %zu\n", gMet.reopenBefore,
+                gMet.reopenAcross, gMet.reopenAfter, gMet.asyncKept);
     // A few seeds, to reproduce one, may miss a case; the suite's may not.
     if (seeds >= 20 && (gMet.sweptBefore == 0 || gMet.dueAtCut == 0 || gMet.sweptAfter == 0 ||
                         gMet.busyCuts == 0 || gMet.dueInBurst == 0 || gMet.reopenBefore == 0 ||
-                        gMet.reopenAcross == 0 || gMet.reopenAfter == 0 || gMet.plainLate == 0 ||
-                        gMet.plainOwn == 0)) {
+                        gMet.reopenAcross == 0 || gMet.reopenAfter == 0 || gMet.asyncKept == 0)) {
         std::printf("CheckpointEquivalenceTest FAILED: the runs never met one of these cases\n");
         return 1;
     }

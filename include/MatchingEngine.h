@@ -1128,6 +1128,9 @@ private:
     // Its record alone: true with no journal, false when the journal refuses.
     // The book's expiry hook, so an expiry is recorded before it is applied.
     bool journalCancel(OrderId id, SymbolId symbolId, uint64_t& appendOrdinal);
+    // Whether `book`'s volatility auction has run its dwell; its first tick is
+    // recorded (OrderBook::volatilityAuctionDue).
+    bool volatilityAuctionDue(OrderBook& book, SymbolId symbolId, uint64_t now);
     // Worker thread, async cancel/modify/replace: tell the book's listener how
     // it ended, since its submitter was answered before it ran. None: the
     // order's state after it took effect (nothing if the order is gone; the

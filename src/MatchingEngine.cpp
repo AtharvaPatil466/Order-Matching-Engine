@@ -1448,7 +1448,7 @@ void MatchingEngine::processRequest(size_t threadIndex, const OrderRequest& req)
             if (auto* book = getOrderBook(symbolId)) {
                 book->expireOrders(req.expiryTime, onExpire);
                 // H3: the volatility-auction timer runs on the owning worker.
-                if (book->volatilityAuctionDue(req.expiryTime)) {
+                if (volatilityAuctionDue(*book, symbolId, req.expiryTime)) {
                     OrderRequest reopen{};
                     reopen.type = OrderRequest::Type::TradingState;
                     reopen.symbolId = symbolId;
@@ -1689,6 +1689,15 @@ bool MatchingEngine::journalCancel(OrderId id, SymbolId symbolId, uint64_t& appe
     const bool ok = appendFirst([&](Journal& j) { j.logCancelOrder(id, symbolId); }, appendOrdinal);
     if (tlsStep_) tlsStep_->cause.cancel = true;
     return ok;
+}
+
+bool MatchingEngine::volatilityAuctionDue(OrderBook& book, SymbolId symbolId, uint64_t now) {
+    auto append = [&] {
+        uint64_t unused = 0;
+        return appendFirst([&](Journal& j) { j.logVolatilityClock(symbolId, now); }, unused);
+    };
+    return book.volatilityAuctionDue(now, journal_ ? OrderBook::RecordFn::of(append)
+                                                   : OrderBook::RecordFn{});
 }
 
 // A new order, recorded before it is applied, as a cancel is: the book calls
@@ -3066,7 +3075,7 @@ void MatchingEngine::expireOrders(uint64_t currentTime) {
     // reopening cross and a journaled TradingStateChange, like any reopen.
     for (SymbolId symbolId : symbolIds_) {
         auto* book = getOrderBook(symbolId);
-        if (book && book->volatilityAuctionDue(currentTime))
+        if (book && volatilityAuctionDue(*book, symbolId, currentTime))
             routeSessionControl(symbolId, OrderRequest::Type::TradingState,
                                 TradingState::Continuous);
     }
@@ -3295,6 +3304,10 @@ bool MatchingEngine::applyRecord(uint64_t index, const JournalEntry& entry) {
         break;
     }
     case JournalEntry::Type::Counters: {
+        if (uint64_t start = 0; countersClockStart(entry, start)) {
+            if (auto* book = replayBook(entry.symbolId)) book->restoreVolatilityClock(start);
+            break;
+        }
         auto* book = entry.orderId != 0 ? replayBook(entry.symbolId) : nullptr;
         restoreCounters(book, entry);
         break;

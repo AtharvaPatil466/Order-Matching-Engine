@@ -81,7 +81,7 @@ admin() {   # admin PORT PATH [curl flags...]
 }
 await() {   # await WHAT PORT PATH PATTERN
     for _ in $(seq 60); do
-        if admin "$2" "$3" 2>/dev/null | grep -q "$4"; then ok "$1"; return; fi
+        if grep -q "$4" <(admin "$2" "$3" 2>/dev/null); then ok "$1"; return; fi
         sleep 1
     done
     fail "$1: $(admin "$2" "$3" || true)"

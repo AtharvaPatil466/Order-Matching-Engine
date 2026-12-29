@@ -16,6 +16,7 @@
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -1274,11 +1275,13 @@ public:
         return syncRunning_;
     }
 
-    // Which sync is running, read under the lock; then, without it, wait for
-    // that one to end. Its caller settles it.
-    uint64_t runningSync() const {
+    // Which sync is running, or none, read under the lock; then, without it, wait
+    // for that one to end. Its caller settles it. One question, not two: a sync
+    // that ended after syncRunning() said true was taken for the next one, which
+    // may never come.
+    std::optional<uint64_t> runningSync() const {
         std::lock_guard<std::mutex> lk(syncMu_);
-        return syncsRun_;
+        return syncRunning_ ? std::optional(syncsRun_) : std::nullopt;
     }
     void awaitSync(uint64_t running) const {
         std::unique_lock<std::mutex> lk(syncMu_);

@@ -1162,10 +1162,9 @@ bool MatchingEngine::syncDurableIndex() {
     // them then syncs for all that was appended in between.
     const uint64_t mine = journal_->lastIndex();
     while (journal_->durableIndex() < mine) {
-        if (journal_->syncRunning()) {
-            const uint64_t running = journal_->runningSync();
+        if (const auto running = journal_->runningSync()) {
             lock.unlock();
-            journal_->awaitSync(running);
+            journal_->awaitSync(*running);
         } else if (journal_->beginSync()) {
             lock.unlock();
             journal_->runSync();

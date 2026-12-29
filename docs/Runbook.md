@@ -2188,8 +2188,9 @@ and set `OB_ADMIN_PUBLISH` if it runs on another host. Then change
 
 `scripts/compose_smoke.sh` runs this deployment with a throwaway certificate and
 credentials, trades through it, checks that `md-subscriber` heard the order and
-what the network can reach; CI runs
-it (the job "Docker compose end to end").
+what the network can reach, hears the ITCH feed over a restart and recovers it
+from the re-request and snapshot ports; CI runs it (the job "Docker compose end
+to end").
 
 ### Host tuning
 

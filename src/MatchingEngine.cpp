@@ -3183,7 +3183,7 @@ size_t MatchingEngine::replayJournal(bool finish) {
                    (e.entryType == JournalEntry::Type::Counters &&
                     e.quantity == 0);   // a book's, not a sequence lease
         });
-        replayListener_->onReplayBegin(last, replayBase_ == 0 && !image);
+        replayListener_->onReplayBegin(last, replayBase_ == 0 && !image, journal_->fileId());
     }
     const size_t applied = applyEntries(entries);
     replayBase_ = 0;

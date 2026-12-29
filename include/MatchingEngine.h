@@ -583,8 +583,9 @@ public:
     // are rebuilt afterwards). nullptr, the default, replays silently.
     struct ReplayListener : EventListener {
         // `last`: the journal's last index. `whole`: it holds every record since
-        // the first; false once a checkpoint has replaced some.
-        virtual void onReplayBegin(uint64_t last, bool whole) = 0;
+        // the first; false once a checkpoint has replaced some. `fileId`: which
+        // journal it is (Journal::fileId).
+        virtual void onReplayBegin(uint64_t last, bool whole, uint32_t fileId) = 0;
         virtual void onReplayRecord(uint64_t index, const JournalEntry& e) = 0;
     };
     void setReplayListener(ReplayListener* l) { replayListener_ = l; }

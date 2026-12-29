@@ -32,13 +32,17 @@
 //   - A store from before marks (or one only journal-less runs wrote): which
 //     records it has cannot be told. What a crash just before the upgrade lost
 //     stays lost, as it was then.
-//   - A mark beyond the journal's end: the journal was replaced.
+//   - A mark that names another journal, or is beyond this one's end: the
+//     journal was replaced.
 //   - Reports after the mark that are not this journal's.
 //   - A new store beside a journal a checkpoint has shortened: its streams
 //     would be numbered from the middle. Beside a whole journal it gets every
 //     report there ever was, numbered as they always would have been.
-// Not detected: a replaced journal that has grown past the old mark. Keep a
-// store with its journal, or archive both.
+// Not detected: a journal replaced by a copy of itself that went on by itself,
+// or by one from before journals had a number (JournalFileHeader::fileId). Keep
+// a store with its journal, or archive both. Nor does a standby compare the
+// numbers: a copy cut short between its two renames (QuorumCopy.h) leaves the
+// primary's store beside the standby's own journal, and following allows it.
 //
 // Nothing is written before finish() or store(), so a replay that bootJournal
 // refuses leaves the store as it was.
@@ -60,15 +64,20 @@ public:
     explicit ReportRebuild(ReportStore& store, bool following = false)
         : store_(store), following_(following) {}
 
-    void onReplayBegin(uint64_t last, bool whole) override {
+    void onReplayBegin(uint64_t last, bool whole, uint32_t fileId) override {
         last_ = last;
         began_ = true;
+        store_.setJournal(fileId);
         if (!store_.marked()) {
             const bool fresh = store_.reportsStored() == 0;
             if (fresh && whole) return;   // every report, from the first record
             if (!fresh) return startAtEnd("the store has no mark");
             return startAtEnd("a new store beside a checkpointed journal");
         }
+        // An empty journal's number is not on disk before its first record.
+        if (!following_ && last != 0 && fileId != 0 && store_.markedJournal() != 0 &&
+            store_.markedJournal() != fileId)
+            return startAtEnd("the store's reports are another journal's");
         if (!following_ && store_.markedThrough() > last)
             return startAtEnd("the journal ends before the store");
         after_ = store_.markedThrough();
@@ -119,7 +128,7 @@ public:
         following_ = false;
         if (skip_ != 0) startAtEnd("reports after the store's last mark are not in the journal");
         if ((added_ != 0 || !store_.marked() || store_.markedThrough() != last_ ||
-             store_.reportsAfterMark() != 0) &&
+             store_.markedJournal() != store_.journal() || store_.reportsAfterMark() != 0) &&
             !store_.mark(last_)) {
             error = "report store: cannot write the reports a restart made again";
             return false;

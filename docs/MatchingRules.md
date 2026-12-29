@@ -1421,7 +1421,7 @@ it is priced, so it is admitted against the best orders its record finds, as in 
 numbers under the lock. Otherwise the sweep takes the same exclusive `bookLock_` that
 `addOrder` takes, so then matching stalls for the duration of a full hash-table
 walk plus the cancels. With the example configuration's `order_pool_capacity = 10000`
-(`config/engine.conf.example:23`) the table capacity is the next power of two above that at
+(`config/engine.conf.example`) the table capacity is the next power of two above that at
 the configured load factor, so the walk is on the order of 16k–32k slot reads — cheap in
 absolute terms, but it is a **lock-held stall on the matching thread**, not background work,
 and its duration scales with pool capacity rather than with how many orders are actually
@@ -2105,7 +2105,8 @@ A subscriber connects over TCP (loopback and an ephemeral port unless configured
 logs in with SoupBinTCP, naming the feed's session or none; another session is refused (`J`
 `S`). It is sent, each message as SoupBinTCP Sequenced Data:
 
-1. `S` `O` (start of messages, stock locate 0): clear every book;
+1. `S` `O` (start of messages, stock locate 0): clear every book; then the last venue-wide `S`
+   after it, if any, which says where the day stands (Rule 13.14);
 2. for each stock locate in ascending order: its last `R`, its last `H`, then an `A` per
    resting order in time priority, with the order's current shares (and the tracking number
    and timestamp of the `A` or `U` that put it there);
@@ -2168,3 +2169,25 @@ same bytes: data, heartbeats and End of Session. There is one sequence, so a sub
 both lines into one, applies the first copy of each number and drops the second as a duplicate;
 it has a gap only where both lines lost the same number. A line that refuses a datagram counts
 it (`itchSendFailures`, `itchSendFailuresB`) and does not keep it from the other.
+
+### Rule 13.14 — The venue's day is said by its own `S` events
+
+Each symbol's `H` says its own state. For the venue as a whole the feed sends an `S` at stock
+locate 0, worked out from the state changes it publishes, never from a clock:
+
+| Code | Sent after | Means |
+|---|---|---|
+| `S` | the first book's `H` for its pre-open | the day has begun, orders are taken |
+| `Q` | the first book's `H` for continuous trading after that | the market is open |
+| `M`, then `E` | the last book's `H` for the close | the market is closed, no new orders today |
+
+First and last, so a symbol halted over the open delays nothing. `M` follows every trade and
+closing cross of the day; the `D`s of the orders the close cancels may follow `E`. A halt or a
+volatility auction moves none of them, and neither does a book that trades before the venue's
+first pre-open, so a venue that runs no sessions sends none. If one book never closes, `M` and
+`E` are not sent that day, and the next day still begins with `S`.
+
+A start of day (Rule 13.3) ends with the one code that says where the day stands: `S` before the
+open, `Q` in the market's hours (a halted book counts as the state it was halted from), `E` once
+every book has closed, none if no session has begun. A code is therefore a statement, not an
+edge: a subscriber may hear the same one again after a restart.

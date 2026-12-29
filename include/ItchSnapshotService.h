@@ -284,6 +284,7 @@ private:
         uint8_t buf[ITCH_SIZE_END_OF_SNAPSHOT];
         if (!put(buf, encodeSystemEvent(buf, 0, 0, itchTimeOfDayNs(), ITCH_SE_START_OF_MESSAGES)))
             return false;
+        if (!img.day.empty() && !put(img.day.data(), img.day.size())) return false;
         for (const ItchBookMirror::LocateImage& li : img.locates) {
             if (!li.directory.empty() && !put(li.directory.data(), li.directory.size())) return false;
             if (!li.state.empty() && !put(li.state.data(), li.state.size())) return false;

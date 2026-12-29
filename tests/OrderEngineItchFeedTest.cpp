@@ -226,6 +226,12 @@ TEST(OrderEngineItchFeed, ScheduledSessionTransitionsReachTheFeedAsH) {
         ASSERT_EQ(states.size(), 1 + due) << "symbol " << s;
         EXPECT_EQ(std::vector<char>(states.begin() + 1, states.end()), expected) << "symbol " << s;
     }
+    // And the venue's own codes for the same day (Rule 13.14).
+    EXPECT_TRUE(sawEvent(client, ITCH_SE_END_OF_SYSTEM));
+    EXPECT_EQ(client.systemEvents(),
+              (std::vector<char>{ITCH_SE_START_OF_MESSAGES, ITCH_SE_START_OF_SYSTEM,
+                                 ITCH_SE_START_OF_MARKET, ITCH_SE_END_OF_MARKET,
+                                 ITCH_SE_END_OF_SYSTEM}));
     EXPECT_EQ(client.error(), "");
     EXPECT_TRUE(e.stop());
 }

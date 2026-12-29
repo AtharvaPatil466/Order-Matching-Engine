@@ -97,6 +97,15 @@ TEST(ItchBookMirrorTest, KeepsTimePriorityThroughEveryMessageType) {
     ASSERT_EQ(after.locates.size(), 1u);
     EXPECT_TRUE(after.locates[0].orders.empty());
     EXPECT_EQ(after.nextSeq, seq + 1);
+
+    // Where the day stands: the last venue-wide code, until the next 'O'.
+    EXPECT_TRUE(after.day.empty());
+    send(sysEvent(0, ITCH_SE_START_OF_SYSTEM));
+    send(sysEvent(0, ITCH_SE_START_OF_MARKET));
+    send(sysEvent(1, ITCH_SE_RESYNC));   // a symbol's, not the venue's
+    EXPECT_EQ(mirror.capture().day, sysEvent(0, ITCH_SE_START_OF_MARKET));
+    send(sysEvent(0, ITCH_SE_START_OF_MESSAGES));
+    EXPECT_TRUE(mirror.capture().day.empty());
 }
 
 TEST(ItchBookMirrorTest, MatchesAFullStreamSubscriberOnARandomStream) {

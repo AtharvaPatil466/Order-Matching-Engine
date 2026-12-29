@@ -9,7 +9,7 @@ and the ITCH feed. Two nodes on loopback.
 
 Usage: engine_standby.py <path-to-OrderEngine>
 """
-import glob, json, os, signal, socket, subprocess, sys, tempfile, time
+import glob, json, os, signal, socket, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.request
 
 ENGINE = sys.argv[1]
@@ -155,9 +155,19 @@ def main(home):
     check(bytes_of(b.journal) == before, "and wrote to its journal")
 
     # ── Promotion: its order port is taken at first ──
+    # /readyz is answered beside the promotion, not after it, so it is asked
+    # throughout: "standby" until the node is the primary and serves, then 200.
     a.stop(signal.SIGKILL)
     b.start(*follow)
     until("the standby is up", lambda: b.replication().get("role") == "standby", b)
+    seen, promoted = [], threading.Event()
+
+    def probe():
+        while not promoted.is_set() or seen[-1][0] != 200 and len(seen) < 100000:
+            seen.append(b.http("/readyz"))
+
+    prober = threading.Thread(target=probe, daemon=True)
+    prober.start()
     with socket.socket() as squatter:
         squatter.bind(("127.0.0.1", b.orders))
         squatter.listen()
@@ -168,6 +178,12 @@ def main(home):
     code, text = b.http("/promote", b"old primary is dead")
     check(code == 200 and '"term":2' in text, "asked again: %s %s" % (code, text))
     check(b.http("/readyz")[0] == 200 and b.takes_orders(), "it serves")
+    promoted.set()
+    prober.join(WAIT)
+    first = next((i for i, (status, _) in enumerate(seen) if status == 200), len(seen))
+    check(all(status == 503 and "standby" in body for status, body in seen[:first]) and
+          first < len(seen) and all(status == 200 for status, _ in seen[first:]),
+          "/readyz during the promotion: %s" % sorted(set(seen)))
     check(b.replication()["role"] == "primary", "and says it is the primary")
     until("its own timer expires the order", lambda: '90' not in b.http("/book?symbolId=0")[1], b)
     for line in ("Starting async mode", "Scheduler on", "[ITCH] Publishing", "Ready for traffic"):

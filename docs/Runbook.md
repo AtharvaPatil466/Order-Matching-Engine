@@ -341,8 +341,10 @@ queued behind it: the worker lets a waiting read in before its next one, and
 between two cancels of a kill switch. Under `--journal-sync immediate` that
 request holds the lock across its disk sync, so a read of a busy book takes about
 one sync; an expiry sweep there syncs once per order it expires before a read
-gets in. The admin port serves one request at a time, so `/health` and `/readyz`
-wait behind a read that waits. Each read costs a busy worker the time it takes to
+gets in. The admin port serves one request at a time and lets 16 more wait; past
+that it answers 503 `{"error":"busy"}`. `/health` and `/readyz` wait for none of
+them, so neither says that a worker is stuck: the `STALLED` alert does (below).
+Each read costs a busy worker the time it takes to
 wake the admin thread: poll these views, do not loop on them. A read that was
 waiting when the journal halted answers 503 like any later one.
 

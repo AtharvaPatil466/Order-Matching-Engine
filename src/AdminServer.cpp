@@ -185,6 +185,7 @@ bool AdminServer::start() {
     serverSocket_.store(sock);
     running_ = true;
     listenThread_ = std::thread(&AdminServer::listenLoop, this);
+    serveThread_ = std::thread(&AdminServer::serveLoop, this);
     std::cout << "[AdminServer] Listening on http://" << bindAddress_ << ":" << port_ << "\n";
     // After the bind, so it names the port that is actually open. Printed
     // before, it said "port 0" in exactly the configuration an operator would
@@ -199,7 +200,11 @@ bool AdminServer::start() {
 
 void AdminServer::stop() {
     if (!running_) return;
-    running_ = false;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);   // or serveLoop could miss it
+        running_ = false;
+    }
+    queueCv_.notify_all();
 
     // shutdown() wakes the blocked accept(); close() is what wakes it on
     // macOS (shutdown alone doesn't on listening sockets), so keep the
@@ -213,6 +218,17 @@ void AdminServer::stop() {
     if (listenThread_.joinable()) {
         listenThread_.join();
     }
+    if (serveThread_.joinable()) serveThread_.join();
+    for (const Request& r : queue_) ::close(r.socket);   // as those still in the backlog
+    queue_.clear();
+}
+
+static bool isProbe(const std::string& request) {
+    for (const std::string_view probe : {"GET /health", "GET /readyz"})
+        if (request.compare(0, probe.size(), probe) == 0 &&
+            (request[probe.size()] == ' ' || request[probe.size()] == '?'))
+            return true;
+    return false;
 }
 
 void AdminServer::listenLoop() {
@@ -228,7 +244,7 @@ void AdminServer::listenLoop() {
         // Closes slowloris DoS: a client that opens a TCP connection
         // and never sends bytes (or sends headers byte-by-byte
         // slower than the timeout) would otherwise block the
-        // single-threaded listenLoop indefinitely. Timeout is
+        // listenLoop, and the probes with it, indefinitely. Timeout is
         // generous enough for any legitimate scrape/probe over a
         // healthy network.
         struct timeval tv{};
@@ -237,19 +253,46 @@ void AdminServer::listenLoop() {
         ::setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         ::setsockopt(clientSock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-        handleConnection(clientSock);
+        std::string request;
+        if (readRequest(clientSock, request)) {
+            if (isProbe(request)) {
+                handleRequest(clientSock, request);
+            } else {
+                std::lock_guard<std::mutex> lock(queueMutex_);
+                if (queue_.size() < kMaxQueued) {
+                    queue_.push_back({clientSock, std::move(request)});
+                    queueCv_.notify_one();
+                    continue;   // serveLoop closes it
+                }
+                const std::string busy = serviceUnavailable("{\"error\":\"busy\"}");
+                ::send(clientSock, busy.c_str(), busy.size(), MSG_NOSIGNAL);
+            }
+        }
         ::close(clientSock);
     }
 }
 
-void AdminServer::handleConnection(int clientSocket) {
+void AdminServer::serveLoop() {
+    std::unique_lock<std::mutex> lock(queueMutex_);
+    while (true) {
+        queueCv_.wait(lock, [this] { return !running_ || !queue_.empty(); });
+        if (!running_) return;
+        Request r = std::move(queue_.front());
+        queue_.pop_front();
+        lock.unlock();
+        handleRequest(r.socket, r.text);
+        ::close(r.socket);
+        lock.lock();
+    }
+}
+
+bool AdminServer::readRequest(int clientSocket, std::string& request) const {
     // Drain until we see the end-of-headers marker (\r\n\r\n) or the
     // request exceeds our cap. A single recv() can return less than a
     // full request line under TCP segmentation; the prior fixed-recv
     // implementation silently truncated such requests. Cap at 8 KiB —
     // we only accept GETs, which never legitimately exceed this.
     constexpr size_t kMaxRequestBytes = 8192;
-    std::string request;
     request.reserve(2048);
     char buf[2048];
     bool headersComplete = false;
@@ -258,7 +301,7 @@ void AdminServer::handleConnection(int clientSocket) {
         if (n <= 0) {
             // Closed or recv timeout (slowloris guard). Drop the
             // connection without responding.
-            return;
+            return false;
         }
         request.append(buf, static_cast<size_t>(n));
         if (request.find("\r\n\r\n") != std::string::npos) {
@@ -270,9 +313,11 @@ void AdminServer::handleConnection(int clientSocket) {
         // Oversized or malformed; respond 400 and drop.
         std::string resp = buildHttpResponse("{\"error\":\"Bad request\"}");
         ::send(clientSocket, resp.c_str(), resp.size(), MSG_NOSIGNAL);
-        return;
     }
+    return headersComplete;
+}
 
+void AdminServer::handleRequest(int clientSocket, std::string& request) {
     // Minimal HTTP parser: GET everywhere, POST for /promote and /controls alone.
     const bool isPromote = request.compare(0, 14, "POST /promote ") == 0;
     const bool isControl = request.compare(0, 15, "POST /controls?") == 0;

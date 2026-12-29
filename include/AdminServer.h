@@ -3,8 +3,11 @@
 #include "MatchingEngine.h"
 #include "ReplicationLink.h"
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -13,7 +16,8 @@
 namespace OrderMatcher {
 
 // What a replicating node gives its admin port (GET /replication, POST
-// /promote). Called on the admin thread; status() on every scrape.
+// /promote). Called on the admin thread, but status() on the probe thread as
+// well, for /readyz, which may ask while promote() runs.
 struct ReplicationControl {
     std::function<ReplicationIdentity()> identity;
     std::function<ReplicationStatus()> status;
@@ -93,7 +97,7 @@ public:
     void setReady(bool r) { ready_.store(r, std::memory_order_release); }
 
     // Asked once the node is ready: null to say so, else the status /readyz
-    // answers 503 with ("no_quorum"). Admin thread. Call before start().
+    // answers 503 with ("no_quorum"). Probe thread. Call before start().
     void setReadyCheck(std::function<const char*()> check) { readyCheck_ = std::move(check); }
     // A deposed primary's books may hold records a newer primary cuts, so the
     // views of them (/book, /auction, /audit) answer 503 once this says so.
@@ -109,9 +113,18 @@ public:
     }
     bool isReady() const { return ready_.load(std::memory_order_acquire); }
 
+    // Requests that may wait for the one being served; the next is refused 503.
+    static constexpr size_t kMaxQueued = 16;
+
 private:
+    // The probe thread accepts, reads each request, and answers /health and
+    // /readyz itself, so that neither waits for a read of a busy book, a
+    // promotion or a checkpoint. The admin thread serves the rest, one at a time.
     void listenLoop();
-    void handleConnection(int clientSocket);
+    void serveLoop();
+    struct Request { int socket; std::string text; };
+    bool readRequest(int clientSocket, std::string& request) const;
+    void handleRequest(int clientSocket, std::string& request);
 
     std::string buildHttpResponse(const std::string& body,
                                   const char* contentType = "application/json") const;
@@ -150,6 +163,10 @@ private:
     std::atomic<int> serverSocket_{-1};
     std::atomic<bool> running_{false};
     std::thread listenThread_;
+    std::thread serveThread_;
+    std::mutex queueMutex_;
+    std::condition_variable queueCv_;   // a request came, or running_ fell
+    std::deque<Request> queue_;
 
     // Captured at construction from OB_CHAOS_INJECT — guards the
     // /chaos/order endpoint at parse time. Compiled in unconditionally

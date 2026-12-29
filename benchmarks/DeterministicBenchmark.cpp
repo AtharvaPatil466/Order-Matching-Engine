@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <optional>
@@ -28,6 +29,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <unistd.h>
 
 using namespace OrderMatcher;
 
@@ -148,16 +151,21 @@ struct OrderSpec {
 //   ItchListener CancelHeavy's events with an ItchPublisher on the book: what
 //                building and dispatching updates to a listener that encodes
 //                every one costs the matching thread.
+//   Journaled    CancelHeavy's events with a journal under group commit: a
+//                record for each, and a write and sync for every batch. The file
+//                is in memory where there is /dev/shm, so that this times our
+//                code and not a disk; elsewhere (macOS) its P99 is the disk's.
 //
 // The blocking regression gate (.github/workflows/benchmark-gate.yml) times all
-// four, each against the same one of the merge base.
-enum class WorkloadShape { AddOnly, CancelHeavy, DeepLevel, ItchListener };
+// five, each against the same one of the merge base.
+enum class WorkloadShape { AddOnly, CancelHeavy, DeepLevel, ItchListener, Journaled };
 
 constexpr std::pair<const char*, WorkloadShape> kShapes[] = {
     {"add-only", WorkloadShape::AddOnly},
     {"cancel-heavy", WorkloadShape::CancelHeavy},
     {"deep-level", WorkloadShape::DeepLevel},
     {"itch-listener", WorkloadShape::ItchListener},
+    {"journaled", WorkloadShape::Journaled},
 };
 
 // DeepLevel: orders resting before the clock starts, half a side.
@@ -350,7 +358,8 @@ int main(int argc, char* argv[]) {
                         "  add-only (default)  new Limit orders\n"
                         "  cancel-heavy        ~40%% cancels of resting orders\n"
                         "  deep-level          8,000 orders at two prices: cancels, joins, fills\n"
-                        "  itch-listener       cancel-heavy with an ITCH publisher on the book\n");
+                        "  itch-listener       cancel-heavy with an ITCH publisher on the book\n"
+                        "  journaled           cancel-heavy with a journal (group commit)\n");
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: \"%s\" (try --help)\n", argv[i]);
@@ -374,6 +383,13 @@ int main(int argc, char* argv[]) {
     const auto   workload = deep ? generateDeepLevel(seed, ordersPerIteration)
                                  : generateWorkload(seed, ordersPerIteration, shape);
     const size_t untimed = deep ? kDeepOrders : 0;
+    const bool   journaled = shape == WorkloadShape::Journaled;
+    std::error_code noShm;
+    const std::string journalPath =
+        ((std::filesystem::is_directory("/dev/shm", noShm) ? std::filesystem::path("/dev/shm")
+                                                           : std::filesystem::temp_directory_path()) /
+         ("deterministic-benchmark-" + std::to_string(::getpid()) + ".wal")).string();
+    uint64_t     journalBytes = 0;
     uint64_t     itchBytes = 0;   // read at the end, so no publish can be optimized away
     
     // Collect all latencies across all iterations
@@ -384,6 +400,10 @@ int main(int argc, char* argv[]) {
         std::optional<ItchPublisher> itch;   // outlives the engine that calls it
         MatchingEngine engine;
         engine.addSymbol(1);
+        if (journaled && !engine.enableJournal(journalPath, Journal::SyncPolicy::GroupCommit)) {
+            std::fprintf(stderr, "journaled: cannot open %s\n", journalPath.c_str());
+            return 1;
+        }
         engine.start();
         if (shape == WorkloadShape::ItchListener) {
             OrderBook& book = *engine.getOrderBook(1);
@@ -427,6 +447,15 @@ int main(int argc, char* argv[]) {
         }
         
         engine.stop();
+        if (journaled) {
+            engine.getJournal()->flush();
+            if (engine.getJournal()->halted()) {
+                std::fprintf(stderr, "journaled: the journal halted\n");
+                return 1;
+            }
+            journalBytes = engine.getJournal()->bytesOnDisk();
+            std::filesystem::remove(journalPath);
+        }
         
         if ((iter + 1) % 10 == 0) {
             std::printf("  Completed iteration %d/%d\n", iter + 1, iterations);
@@ -435,6 +464,13 @@ int main(int argc, char* argv[]) {
     
     if (shape == WorkloadShape::ItchListener && itchBytes == 0) {
         std::fprintf(stderr, "itch-listener: the publisher sent nothing\n");
+        return 1;
+    }
+
+    // Each event is journaled, but for a cancel of an order that is gone.
+    if (journaled && journalBytes < ordersPerIteration / 2 * sizeof(JournalEntry)) {
+        std::fprintf(stderr, "journaled: only %llu bytes were journaled\n",
+                     static_cast<unsigned long long>(journalBytes));
         return 1;
     }
 

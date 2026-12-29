@@ -320,7 +320,7 @@ for your replay time.
 | Endpoint | Auth | Returns |
 |---|---|---|
 | `GET /health` | none | `{"status":"ok"}` |
-| `GET /readyz` | none | 200 `{"status":"ready"}`, or 503 before the engine is ready, on a standby or replica (`{"status":"standby"}`), and in a quorum on a primary that has none (`no_quorum`) or was replaced (`deposed`) and on a witness that leads (`witness_leads_nobody_trades`) (§10) |
+| `GET /readyz` | none | 200 `{"status":"ready"}`, or 503 before the engine is ready, once its journal has halted (`journal_halted`, §7), on a standby or replica (`{"status":"standby"}`), and in a quorum on a primary that has none (`no_quorum`) or was replaced (`deposed`) and on a witness that leads (`witness_leads_nobody_trades`) (§10) |
 | `GET /metrics` | token | JSON: `submitted`, `processed`, `rateLimited`, `backpressureRejected`, `queueDropped`, `pendingOrders`, the order port's `gatewayReportsDropped`, `gatewayReportsWithheld`, `gatewayReportsUndelivered`, `gatewaySnapshotsQueued`, `gatewayBooksAwaitingResync`, the report streams' counters (§8, "Report streams"), with `--itch-dest` the ITCH feed's counters (§8), and `e2eLatency` percentiles in ns |
 | `GET /prometheus` | token | Text exposition of the metrics registry, then every counter `/metrics` lists by name (the order port's and the ITCH feed's), untyped, under the same name |
 | `GET /book?symbolId=N` | token | 10 levels per side and the last trade; 503 `journal_halted` while the journal is halted (§7) |
@@ -440,6 +440,16 @@ kill -TERM "$PID"
 while kill -0 "$PID" 2>/dev/null; do sleep 0.2; done
 grep -F "[Engine] Shutdown complete." /var/lib/orderengine/engine.log
 ```
+
+If a worker finishes no request for 60 seconds of that drain (a disk write that
+does not return, most likely), the engine prints `[Engine] FATAL: a worker did
+not finish`, logs `gateway_stop_gave_up`, and exits with code 1 without a final
+checkpoint. That is no worse than a `kill -9`: requests still waiting get no
+answer, and may or may not be in the journal; everything that was acknowledged
+is, and the next start replays it. Look at the disk first. A supervisor that waits less than that
+(Docker 10 seconds by default, Kubernetes 30) kills the process before it, to
+the same effect. A process inside a disk call the kernel cannot interrupt stays
+until that call returns, whichever way it is ended.
 
 A restart on the same journal replays it before the admin port opens, and the
 book comes back in the state it was stopped in, halted or closed included, with
@@ -696,7 +706,7 @@ If a write, flush or sync of the journal fails (a full disk, for one), the
 journal halts: the process prints `[Journal] HALTED: <what> failed for <path>`,
 logs `journal.halted`, and **keeps running with every book frozen**. Every
 request is answered `JournalHalted`, expiry and session transitions stop, and
-`/book`, `/auction` and `/audit` answer 503 (§4). Nothing clears a halt but a
+`/readyz`, `/book`, `/auction` and `/audit` answer 503 (§4). Nothing clears a halt but a
 restart. Free space, then restart: replay restores everything that was
 acknowledged. A cancel, modify or replace whose own record failed changed
 nothing: it is recorded before it is applied. A new order, a session transition
@@ -706,6 +716,22 @@ halt; it was never acknowledged, and the restart drops it (MatchingRules Rule 2.
 A journal the process may not write at all (another user's file) stops the
 engine from starting: `opening it for writing failed`. Give it the file (§11,
 "The engine's user").
+
+A journal whose file is **removed or replaced while the engine runs** halts at
+the next request, which is refused: `finding its file under its name ... failed`.
+Do not stop the engine yet. A restart would not find what it acknowledged, but
+the open file still holds it: on Linux copy `/proc/PID/fd/N` (the message names
+both) to the journal's path, then restart. On macOS there is no such path, so
+look for where the file was moved to. Never rotate or clean up the journal by
+hand; checkpoints keep it small.
+
+**If you ran an earlier build:** before `851a1ae` (2026-12-24) an engine whose
+journal file existed but could not be opened for writing started, reported ready
+and acknowledged every order without saving any. Until the check above
+(2026-12-28), one whose file was removed or replaced while it ran did the same
+from that moment on. Orders acknowledged in either state were lost at the next
+stop, and nothing can bring them back. The sign of the first is a journal that
+did not grow while orders were taken.
 
 Stop the engine before the next section:
 
@@ -1134,7 +1160,8 @@ lines leave one engine: they do not cover its failure (§10).
 **Which port is for what.** Subscribers take the live feed at `--itch-dest`.
 An off-the-shelf MoldUDP64 client re-requests a gap at `--itch-request-port`
 (UDP); keep it on loopback, or behind the filtering Rule 13.8 lists, because a
-spoofed request makes it send to someone else. A subscriber on another host
+spoofed request makes it send to someone else, up to 0.75 MB/s, and uses up
+that address's budget. A subscriber on another host
 re-requests at `--itch-retransmit-port` (SoupBinTCP, which also says when a
 range is gone). A subscriber that starts mid-session takes the book at
 `--itch-snapshot-port`. Boot prints each one that runs, where re-requests are
@@ -1175,7 +1202,9 @@ also `itchDatagramsSentB` and `itchSendFailuresB`),
 `--itch-store` `itchStoreFailed` (1: the disk filled and the store stopped,
 below); with `--itch-snapshot-port` `itchSnapshotsServed`; with
 `--itch-request-port` `itchRequestsServed`, `itchRequestsIgnored` (malformed or
-another session), `itchRequestsThrottled`, `itchRequestMessagesResent` and
+another session), `itchRequestsThrottled` (over the budget of bytes per source
+or in all, dropped unanswered: a subscriber far behind, or forged sources if it
+keeps climbing), `itchRequestMessagesResent` and
 `itchRequestSendFailures`. `/prometheus` carries the same names. Also on both:
 the order port's `gatewayReportsDropped`, `gatewaySnapshotsQueued` and
 `gatewayBooksAwaitingResync`: a dropped report is an event the feeds missed,
@@ -1200,8 +1229,10 @@ missing sequence, 8 bytes big-endian; the count, 2 bytes big-endian), and the
 answer comes back to the address and port you sent from, as ordinary
 downstream packets of the same session: feed them through the same sequencer
 as the live feed. At most 256 messages are answered per request (ask again
-from the first number still missing), and a source sending more than 20
-requests a second is ignored. The port is on loopback unless the operator
+from the first number still missing). A request over the server's budget (512
+datagrams a second per source address, 2048 in all) gets no answer either:
+wait a few milliseconds and ask again; all of the last 65536 messages come
+back in about 4 seconds. The port is on loopback unless the operator
 widens it (MatchingRules Rule 13.8 says what must be in place first), so a
 client on another host normally uses the SoupBinTCP port below. MoldUDP64 has
 no "unavailable" answer: if nothing comes back for a number below the feed's
@@ -1355,7 +1386,15 @@ any of it is sent. A client sending one order at a time waits for one journal
 sync per answer and gets its reports a store sync later; its next order's
 journal sync runs while that store sync does, and a disk that serializes the
 two makes it wait. Orders in flight together share syncs. A session with 256
-answers waiting is not read until half have gone out.
+answers waiting is not read until half have gone out. If its connection is reset
+meanwhile it is dropped at once; a client that only ended its sending side keeps
+its session, and its answers, until it is read again.
+
+Answers do not wait for the report store, reports do. A client that sends
+thousands of orders without waiting for their reports can, when the store's disk
+is slow, be owed more than 1 MiB of them at once, and is then disconnected
+although it was reading. Nothing is lost: it logs in again and resumes. Wait for
+reports now and then, or resume on every disconnect.
 
 `benchmarks/ReportStoreBenchmark DIR OrderEngine [-- extra flags]` measures it
 on your disk. What it printed on two (2026-12-22; IOCs against a resting sell,
@@ -1485,6 +1524,7 @@ record; so does a store written by a build with another report layout.
 | A client's resume answered "beyond the end of participant N's stream" | Whether the store was rotated or replaced | Streams restart at 1 after a rotation: the client resumes from 0 (§8) |
 | The primary's host is gone and there is a standby | — | §10, "Failover": make sure the old primary is dead first |
 | `/readyz` 503 `no_quorum` | Two of three nodes are gone or cut off | §10, "A lost quorum": bring one back |
+| Exit code 1 after a `SIGTERM`, `[Engine] FATAL: a worker did not finish` | The journal's disk | §5: no final checkpoint was written; fix the disk and start again, the journal is replayed |
 | Exit code 75 | An old primary heard of a newer one | Start it again (§10) |
 | `replicationConnected` 0, or `replicationLastAckAgeSeconds` climbing | `lastRefusal` on `GET /replication`, both ends' logs, the replication sidecars | §10, "Watching the lag" |
 | `[Replication] DEPOSED:` on stderr, `replicationHigherTermSeen` 1 | Which node was promoted | Stop this process at once: what it acknowledges is lost (§10) |
@@ -2059,7 +2099,8 @@ and set `OB_ADMIN_PUBLISH` if it runs on another host. Then change
 `OB_ADMIN_TOKEN`: the old one crossed the network unencrypted.
 
 `scripts/compose_smoke.sh` runs this deployment with a throwaway certificate and
-credentials, trades through it and checks what the network can reach; CI runs
+credentials, trades through it, checks that `md-subscriber` heard the order and
+what the network can reach; CI runs
 it (the job "Docker compose end to end").
 
 ### Host tuning
@@ -2189,6 +2230,29 @@ from the journal" is how many the restarts stored that the kills had kept from
 the store. Worth reading even on a PASS: the reconnect counts below. ITCH "numbers
 missing" is UDP on loopback, which may drop under load, and is not judged.
 
+### Results so far
+
+| Run | Build | Outcome |
+|---|---|---|
+| 2026-12-24, planned for 24.5 h | dde8052, Linux container on an Apple laptop, 200 requests/s | **Cut short at 17.6 h, no verdict:** the laptop shut down. Until then 12.6 million requests, no error, no loss counter above 0, and four kill -9 restarts with no acked order's report lost. The end-of-run checks never ran |
+| 2026-12-25, planned for 24.5 h | c325840, the same laptop, 100 requests/s, no session schedule | **Cut short at 11.0 h, no verdict:** the laptop's battery ran out. Until then 3.9 million requests, no error, no loss counter above 0, no ITCH gap, and two kill -9 restarts (order port ready in 0.3 and 0.4 s) with no acked order's report lost. RSS rose from 60 to 76 MB, no more than the report store's index needs (4 bytes a report). The container's clock jumped 13 h during the warm-up, and other tests on the laptop loaded it for a few minutes. The end-of-run checks never ran |
+
+No run has reached 24 hours yet.
+
+After the first shutdown a copy of the files was opened with `c325840`: it replayed
+219,690 of 219,690 journal records and held 13,968,360 reports, with nothing
+refused. That is one unplanned stop, not a power-cut test: what the clients had
+last been told was not kept, so nothing was compared with it. A copy of the
+second run's files recovered the same way: 9,376 of 9,376 records, 4,408,745
+reports held, a clean stop after.
+
+**How long a restart takes** grows with the stores, because it reads and checks
+every record in them. The first run's files (5.1 GB of reports, 1.0 GB of ITCH) took
+3.1 to 3.6 s to an open order port in the same container. The run's own build
+had no CRC instructions (docs/BUILD.md) and took 53.5 s. Reading the report
+store alone takes 1.4 to 2.5 s there, so beyond this the disk's read speed
+decides. The stores are never trimmed: size them for the restart you can accept.
+
 ### What the soak's clients do that yours must too
 
 1. **Send something within every 60 seconds.** The order port closes a
@@ -2201,7 +2265,8 @@ missing" is UDP on loopback, which may drop under load, and is not judged.
    participant's. The replay that follows the Ack starts at the resume point
    and repeats them, so a client that applied them sees a gap, then
    duplicates. The summary counts the reports the soak's clients dropped.
-3. **After a crash, ask the book, not only the stream.** Reports released but
-   not stored when the engine died are gone (§8). An Ack with no report means
-   the order reached the journal; a cancel of it, or the book, says what
-   became of it.
+3. **After a crash, resume first, then trust the stream.** With `--report-store`
+   and a journal, a restart makes again every report the crash kept from the
+   store, with its number, before the order port opens. An order sent and never
+   answered is the one to ask about: a cancel of it, or the book, says whether
+   it reached the journal.

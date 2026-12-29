@@ -1614,6 +1614,7 @@ protected:
 
         // The header goes down before the first record. If it cannot, the
         // journal has halted and nothing was written for this batch.
+        haltIfFileGone();
         writePendingHeader();
         if (halted()) {
             keepUnwritten(toWrite);
@@ -1736,6 +1737,7 @@ protected:
     void commitBatchAsync() {
         // The ring appends at EOF, so the header has to be on disk before the
         // first record goes down this path as well. (A no-op once halted.)
+        haltIfFileGone();
         writePendingHeader();
         // ── Hazard C: single outstanding durability chain ──
         // Block until the previous chain is fully reaped. On return the reaper
@@ -2112,6 +2114,25 @@ private:
     // acknowledged each order as saved.
     void haltIfNotOpen() {
         if (!file_ && !halted()) halt("opening it for writing", openErrno_);
+    }
+
+    // Before each commit: the path still names the file that is open. One removed
+    // or replaced under a running engine takes writes and syncs as before, and
+    // the next start does not find it, with every order acknowledged since. One
+    // stat a commit, next to a disk sync.
+    void haltIfFileGone() {
+        if (!file_ || halted()) return;
+        struct stat open {}, named {};
+        if (::fstat(fileno(file_), &open) != 0) return;   // the write will say
+        const bool there = ::stat(filePath_.c_str(), &named) == 0;
+        const int err = there ? 0 : errno;
+        if (there && named.st_dev == open.st_dev && named.st_ino == open.st_ino) return;
+        halt("finding its file under its name (removed or replaced while in use)", err);
+        std::fprintf(stderr,
+            "          DO NOT stop this process yet: a restart would not find what was\n"
+            "          acknowledged. The open file has it (on Linux /proc/%ld/fd/%d): copy\n"
+            "          that back to the path first (docs/Runbook.md, \"Write failures\").\n",
+            static_cast<long>(::getpid()), fileno(file_));
     }
 
     void close() {

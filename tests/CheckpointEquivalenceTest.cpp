@@ -18,19 +18,43 @@
 // libc++ and libstdc++ alike; it does not reuse that header's Op, which has no
 // session, stop, peg or iceberg operations.
 //
-// Not covered: expiry (GTD/DAY) and the volatility auction's dwell, which
-// need the expiry clock; the plain journal does not carry when a dwell
-// started (docs/MatchingRules.md), so C would legitimately differ there.
+// About a third of the orders are GTD or DAY on a virtual clock that moves one
+// unit per operation, and only some operations are followed by an expiry sweep.
+// So orders expire before the cut, are past their time but not yet swept at it
+// (still resting, for the next sweep, or the next request to cancel), and expire
+// after it.
+//
+// The async runs do the same to the cut a running engine takes (THR-13). A has
+// two workers, a book each, and a size threshold that has the checkpoint thread
+// cut it while both still have requests queued; what they journal after the cut
+// is carried onto the checkpoint. P is the same engine, never cut. B restarts
+// from A's journal. The requests go in bursts, and after each A must agree with
+// P, and with B once there is one. The clock stands still within a burst, or
+// what a queued request finds expired would depend on when its worker got to
+// it; sweeps of later times are queued among the requests instead.
+//
+// Not covered: the volatility auction's dwell; the plain journal does not carry
+// when a dwell started (docs/MatchingRules.md), so C would legitimately differ
+// there. Nothing here runs long enough to reopen one.
 //
 //   CheckpointEquivalenceTest [firstSeed] [seeds] [ops] [cut]
+// A single seed runs both ways; of several, every third runs async as well.
 
 #include "MatchingEngine.h"
+#include "StructuredLog.h"
 #include "TempPath.h"
 
+#include <array>
+#include <atomic>
 #include <cassert>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <tuple>
@@ -44,6 +68,10 @@ namespace {
 constexpr SymbolId S = 0;
 constexpr Price kMid = 10000;
 
+// The engines' clock. Not zero: an expiryTime of 0 is none.
+constexpr uint64_t kClockStart = 1'000'000;
+std::atomic<uint64_t> gNow{kClockStart};
+
 struct Op {
     enum class Kind : uint8_t { Add, Cancel, Modify, Replace, State, Uncross };
     Kind kind = Kind::Add;
@@ -56,16 +84,19 @@ struct Op {
     PegType peg = PegType::None;
     bool hidden = false;
     TradingState state = TradingState::Continuous;
+    TimeInForce tif = TimeInForce::GTC;
+    uint64_t ttl = 0;       // a GTD/DAY order's time to live, in clock units
+    bool sweep = false;     // the expiry sweep runs after this operation
 };
 
 class Generator {
 public:
-    explicit Generator(uint64_t seed) : rng_(seed) {}
+    explicit Generator(uint64_t seed) : rng_(seed), timeRng_(~seed) {}
 
     std::vector<Op> flow(size_t n) {
         std::vector<Op> ops;
         ops.reserve(n);
-        for (size_t i = 0; i < n; ++i) ops.push_back(next());
+        for (size_t i = 0; i < n; ++i) ops.push_back(timed(next()));
         return ops;
     }
 
@@ -138,7 +169,16 @@ private:
         return op;
     }
 
-    std::mt19937_64 rng_;
+    // Drawn apart, so that a seed's flow is the one it was without a clock.
+    Op timed(Op op) {
+        op.sweep = timeRng_() % 12 == 0;
+        if (op.kind != Op::Kind::Add || timeRng_() % 3 != 0) return op;
+        op.tif = timeRng_() % 2 ? TimeInForce::GTD : TimeInForce::DAY;
+        op.ttl = 1 + timeRng_() % 60;
+        return op;
+    }
+
+    std::mt19937_64 rng_, timeRng_;
     OrderId nextId_ = 1;
 };
 
@@ -162,7 +202,7 @@ struct Recorder : EventListener {
 // Order::status too: a status query (and an amend's restatement, which reads
 // it) must say the same after a restart as before it.
 using OrderKey = std::tuple<OrderId, ParticipantId, int, int, Price, Quantity, Quantity, Quantity,
-                            Price, bool, Price, uint64_t, int>;
+                            Price, bool, Price, uint64_t, int, int, uint64_t>;
 
 struct BookState {
     std::vector<OrderKey> orders;   // forEachOrderLocked order: levels front to back, then lists
@@ -174,9 +214,9 @@ struct BookState {
     bool operator==(const BookState&) const = default;
 };
 
-BookState capture(MatchingEngine& e) {
+BookState capture(MatchingEngine& e, SymbolId sym = S) {
     BookState s;
-    OrderBook* b = e.getOrderBook(S);
+    OrderBook* b = e.getOrderBook(sym);
     b->forEachOrderLocked([&](const Order& o) {
         // A stop's trigger fields mean nothing once it has become the order
         // it fires as; nothing reads them, so they are not compared then.
@@ -187,7 +227,8 @@ BookState capture(MatchingEngine& e) {
                               o.type == OrderType::Iceberg ? o.visibleQty : 0,
                               stop ? o.stopPrice : 0, stop && o.isStopTriggered,
                               o.type == OrderType::TrailingStop ? o.trailRefPrice : 0,
-                              o.arrivalSeq, static_cast<int>(o.status));
+                              o.arrivalSeq, static_cast<int>(o.status),
+                              static_cast<int>(o.timeInForce), o.expiryTime);
     });
     b->forEachPeggedOrderLocked([&](const Order& o) { s.pegs.push_back(o.id); });
     s.state = b->getTradingState();
@@ -201,34 +242,50 @@ BookState capture(MatchingEngine& e) {
 // The breaker's band for the run. Off (1e9) leaves every seed in the states the
 // flow drives; kTightBand trips it on this flow's few-tick moves, so stops are
 // elected and latched in a volatility auction and replay has to trip at the
-// same fill as live did. No expiry clock runs, so a tripped book stays in the
+// same fill as live did. The dwell never ends, so a tripped book stays in the
 // auction until the flow's own state changes move it.
 constexpr double kBreakerOff = 1e9;
 constexpr double kTightBand = 0.0005;
 double gBreakerThreshold = kBreakerOff;
 
-void setup(MatchingEngine& e) {
-    e.addSymbol(S);
-    OrderBook* b = e.getOrderBook(S);
+void setup(MatchingEngine& e, SymbolId sym = S) {
+    e.setExpiryClock([] { return gNow.load(); });
+    e.addSymbol(sym);
+    OrderBook* b = e.getOrderBook(sym);
+    b->setVolatilityAuctionDwellNs(std::numeric_limits<uint64_t>::max());
     b->setCircuitBreakerThreshold(gBreakerThreshold);
     b->setSTPMode(2, STPMode::CancelResting);
     b->setSTPMode(3, STPMode::DecreaseAndCancel);
 }
 
-void apply(MatchingEngine& e, const Op& op) {
+void apply(MatchingEngine& e, const Op& op, SymbolId sym = S) {
     switch (op.kind) {
     case Op::Kind::Add:
-        (void)e.submitOrder(S, op.id, op.owner, op.side, op.price, op.qty, op.type, op.stopPrice,
-                            op.display, TimeInForce::GTC, 0, op.stopLimitPrice, op.peg,
-                            op.pegOffset, op.trail, 0, op.hidden);
+        (void)e.submitOrder(sym, op.id, op.owner, op.side, op.price, op.qty, op.type, op.stopPrice,
+                            op.display, op.tif, op.ttl != 0 ? gNow.load() + op.ttl : 0,
+                            op.stopLimitPrice, op.peg, op.pegOffset, op.trail, 0, op.hidden);
         break;
-    case Op::Kind::Cancel: e.cancelOrder(S, op.id); break;
-    case Op::Kind::Modify: (void)e.modifyOrder(S, op.id, op.qty); break;
-    case Op::Kind::Replace: (void)e.cancelReplace(S, op.id, op.price, op.qty); break;
-    case Op::Kind::State: (void)e.setTradingStateBatch({S}, op.state); break;
-    case Op::Kind::Uncross: (void)e.uncrossBatch({S}); break;
+    case Op::Kind::Cancel: e.cancelOrder(sym, op.id); break;
+    case Op::Kind::Modify: (void)e.modifyOrder(sym, op.id, op.qty); break;
+    case Op::Kind::Replace: (void)e.cancelReplace(sym, op.id, op.price, op.qty); break;
+    case Op::Kind::State: (void)e.setTradingStateBatch({sym}, op.state); break;
+    case Op::Kind::Uncross: (void)e.uncrossBatch({sym}); break;
     }
 }
+
+// Resting or parked orders whose time has come and no sweep has taken yet.
+size_t dueOrders(const BookState& s) {
+    size_t n = 0;
+    for (const OrderKey& o : s.orders) n += std::get<14>(o) != 0 && std::get<14>(o) <= gNow.load();
+    return n;
+}
+
+// What the runs met, over all seeds. Zero anywhere means the flow has stopped
+// reaching what this test is for.
+struct Coverage {
+    size_t sweptBefore = 0, dueAtCut = 0, sweptAfter = 0;   // sync
+    size_t busyCuts = 0, dueInBurst = 0;                    // async
+} gMet;
 
 const char* kindName(Op::Kind k) {
     switch (k) {
@@ -248,7 +305,7 @@ void printBook(const char* tag, const BookState& s) {
                 static_cast<long long>(s.reference));
     for (const auto& o : s.orders)
         std::printf("        #%llu p%llu side=%d type=%d px=%lld rem=%llu cum=%llu vis=%llu stop=%lld "
-                    "trig=%d ref=%lld age=%llu st=%d\n",
+                    "trig=%d ref=%lld age=%llu st=%d tif=%d exp=%llu\n",
                     static_cast<unsigned long long>(std::get<0>(o)),
                     static_cast<unsigned long long>(std::get<1>(o)), std::get<2>(o),
                     std::get<3>(o), static_cast<long long>(std::get<4>(o)),
@@ -257,7 +314,8 @@ void printBook(const char* tag, const BookState& s) {
                     static_cast<unsigned long long>(std::get<7>(o)),
                     static_cast<long long>(std::get<8>(o)), std::get<9>(o),
                     static_cast<long long>(std::get<10>(o)),
-                    static_cast<unsigned long long>(std::get<11>(o)), std::get<12>(o));
+                    static_cast<unsigned long long>(std::get<11>(o)), std::get<12>(o),
+                    std::get<13>(o), static_cast<unsigned long long>(std::get<14>(o)));
 }
 
 void printEvents(const char* tag, const Recorder& r) {
@@ -302,7 +360,16 @@ bool runSeed(uint64_t seed, size_t nOps, size_t forcedCut) {
     assert(a.engine.enableJournal(live, Journal::SyncPolicy::GroupCommit));
     a.engine.start();
     a.engine.getOrderBook(S)->setEventListener(&a.events);
-    for (size_t i = 0; i < cut; ++i) apply(a.engine, flow[i]);
+    gNow = kClockStart;
+    for (size_t i = 0; i < cut; ++i) {
+        ++gNow;
+        apply(a.engine, flow[i]);
+        // Not after the last one: what is due then is what the cut has to carry.
+        if (!flow[i].sweep || i + 1 == cut) continue;
+        gMet.sweptBefore += dueOrders(capture(a.engine));
+        a.engine.expireOrders(gNow);
+    }
+    gMet.dueAtCut += dueOrders(capture(a.engine));
     // flush(), not commitJournal(): on the io_uring path a commit only
     // submits the write chain, and a copy taken then misses the tail.
     a.engine.getJournal()->flush();
@@ -323,7 +390,12 @@ bool runSeed(uint64_t seed, size_t nOps, size_t forcedCut) {
         a.events.clear(); b.events.clear(); c.events.clear();
         if (i > cut) {   // i == cut compares the books as restarted
             const Op& op = flow[i - 1];
+            ++gNow;
             apply(a.engine, op); apply(b.engine, op); apply(c.engine, op);
+            if (op.sweep) {
+                gMet.sweptAfter += dueOrders(capture(a.engine));
+                for (Replica* r : {&a, &b, &c}) r->engine.expireOrders(gNow);
+            }
         }
         const BookState sa = capture(a.engine), sb = capture(b.engine), sc = capture(c.engine);
         // The live book's own invariants too: among them, parked stops and
@@ -352,6 +424,204 @@ bool runSeed(uint64_t seed, size_t nOps, size_t forcedCut) {
     return ok;
 }
 
+// ─── The cut of a running engine ────────────────────────────────────────────
+
+constexpr size_t kBooks = 2;    // and workers: symbol s is worker s's
+constexpr size_t kBursts = 8;
+constexpr uint64_t kBurstTicks = 20;   // clock units a burst's sweeps reach over
+constexpr auto kGiveUp = std::chrono::seconds(120);   // on a checkpoint that never comes
+
+// Sees to it that A's cut finds requests queued. A worker's first event of a
+// burst waits until the whole burst is queued, and once the journal is over its
+// threshold every event waits a little for the cut, which the checkpoint thread
+// takes between two requests. Whether it worked is read, not assumed: a request
+// not yet processed when the copy is done was queued at the cut.
+class CutWatch : public StructuredSink {
+public:
+    CutWatch(MatchingEngine& cut, size_t threshold) : engine_(cut), threshold_(threshold) {
+        setObSink(this);
+    }
+    ~CutWatch() override { setObSink(nullptr); }
+
+    void log(const LogEvent& e) override {
+        if (!e.name.starts_with("checkpoint_")) return;
+        std::lock_guard<std::mutex> lk(m_);
+        if (e.name == "checkpoint_prepared") {
+            if (!prepared_) busy_ = engine_.getProcessedCount() < engine_.getSubmittedCount();
+            prepared_ = true;
+        } else {
+            (e.name == "checkpoint_committed" ? committed_ : failed_) = true;
+        }
+        cv_.notify_all();
+    }
+    void queueing(bool on) {
+        std::lock_guard<std::mutex> lk(m_);
+        queueing_ = on;
+        cv_.notify_all();
+    }
+    void onWorkerEvent() {
+        std::unique_lock<std::mutex> lk(m_);
+        cv_.wait(lk, [&] { return !queueing_; });
+        if (!prepared_ && engine_.getJournal()->needsCheckpoint(threshold_, SIZE_MAX))
+            cv_.wait_for(lk, std::chrono::milliseconds(1), [&] { return prepared_; });
+    }
+    bool prepared() { std::lock_guard<std::mutex> lk(m_); return prepared_; }
+    bool busy() { std::lock_guard<std::mutex> lk(m_); return busy_; }
+    bool awaitCommitted() {
+        std::unique_lock<std::mutex> lk(m_);
+        return cv_.wait_for(lk, kGiveUp, [&] { return committed_ || failed_; }) && !failed_;
+    }
+
+private:
+    MatchingEngine& engine_;
+    const size_t threshold_;
+    std::mutex m_;
+    std::condition_variable cv_;
+    bool queueing_ = false, prepared_ = false, committed_ = false, failed_ = false,
+         busy_ = false;
+};
+
+struct PacedRecorder : Recorder {
+    CutWatch* watch = nullptr;
+    void onTrade(const Trade& t) override { Recorder::onTrade(t); pace(); }
+    void onOrderUpdate(const OrderUpdate& u) override { Recorder::onOrderUpdate(u); pace(); }
+    void pace() { if (watch) watch->onWorkerEvent(); }
+};
+
+struct AsyncVenue {
+    MatchingEngine engine;
+    std::array<PacedRecorder, kBooks> events;
+
+    void boot(const std::string& journal, CutWatch* watch = nullptr) {
+        for (SymbolId s = 0; s < kBooks; ++s) setup(engine, s);
+        assert(engine.enableJournal(journal, Journal::SyncPolicy::GroupCommit));
+        engine.replayJournal();
+        for (SymbolId s = 0; s < kBooks; ++s) {
+            events[s].watch = watch;
+            engine.getOrderBook(s)->setEventListener(&events[s]);
+        }
+        engine.startAsync(kBooks);
+    }
+};
+
+// A session change waits for the workers, so within a burst it would drain the
+// queues: those run at the burst's end.
+bool waitsForWorkers(const Op& op) {
+    return op.kind == Op::Kind::State || op.kind == Op::Kind::Uncross;
+}
+
+using Flows = std::array<std::vector<Op>, kBooks>;
+
+void runBurst(MatchingEngine& e, const Flows& flows, size_t from, size_t to) {
+    for (size_t i = from; i < to; ++i)
+        for (SymbolId s = 0; s < kBooks; ++s) {
+            const Op& op = flows[s][i];
+            if (!waitsForWorkers(op)) apply(e, op, s);
+            if (op.sweep) e.expireOrders(gNow + (i - from) * kBurstTicks / (to - from));
+        }
+}
+
+void endBurst(MatchingEngine& e, const Flows& flows, size_t from, size_t to) {
+    e.waitForDrain();
+    for (size_t i = from; i < to; ++i)
+        for (SymbolId s = 0; s < kBooks; ++s)
+            if (waitsForWorkers(flows[s][i])) apply(e, flows[s][i], s);
+    e.waitForDrain();
+}
+
+bool sameVenue(uint64_t seed, size_t burst, const char* tag, AsyncVenue& a, AsyncVenue& other,
+               bool compareEvents) {
+    for (SymbolId s = 0; s < kBooks; ++s) {
+        const BookState sa = capture(a.engine, s), so = capture(other.engine, s);
+        const Recorder &ea = a.events[s], &eo = other.events[s];
+        if (sa == so && (!compareEvents || ea == eo)) continue;
+        std::printf("  seed %llu: async, book %llu: %s diverged from A after burst %zu%s\n",
+                    static_cast<unsigned long long>(seed), static_cast<unsigned long long>(s), tag,
+                    burst, compareEvents ? "" : " (as restarted)");
+        printBook("A", sa); printBook(tag, so);
+        if (compareEvents) { printEvents("A", ea); printEvents(tag, eo); }
+        return false;
+    }
+    return true;
+}
+
+bool runAsyncSeed(uint64_t seed, size_t nOps) {
+    Flows flows;
+    for (size_t s = 0; s < kBooks; ++s) {
+        flows[s] = Generator(seed * kBooks + s).flow(nOps);
+        // A book closed or halted at a burst's end would refuse the whole next
+        // one, which then has nothing to queue; the sync runs have those states.
+        for (Op& op : flows[s])
+            if (op.state == TradingState::Halted || op.state == TradingState::AuctionClose ||
+                op.state == TradingState::PostClose)
+                op.state = TradingState::Continuous;
+    }
+    // In records, of which the two flows journal more than nOps between them:
+    // the cut lands in one of the first bursts.
+    const size_t threshold = 40 + std::mt19937_64(seed)() % (nOps / 2);
+
+    const std::string base = uniqueTempPath("ckpt_equiv_async_" + std::to_string(seed));
+    const std::string live = base + ".wal", plain = base + ".plain", ckpt = base + ".ckpt";
+    for (const auto& p : {live, plain, ckpt}) fs::remove(p);
+
+    AsyncVenue a, p;
+    std::unique_ptr<AsyncVenue> b;
+    CutWatch watch(a.engine, threshold);   // before the workers, which log to it
+    a.engine.setCheckpointThresholds(threshold, SIZE_MAX);
+    a.boot(live, &watch);
+    p.boot(plain);
+
+    gNow = kClockStart;
+    bool ok = true;
+    for (size_t burst = 0; ok && burst < kBursts; ++burst) {
+        const size_t from = burst * nOps / kBursts, to = (burst + 1) * nOps / kBursts;
+        for (AsyncVenue* v : {&a, &p, b.get()})
+            if (v) for (auto& r : v->events) r.clear();
+        gNow += kBurstTicks;
+        for (SymbolId s = 0; s < kBooks; ++s) gMet.dueInBurst += dueOrders(capture(a.engine, s));
+
+        watch.queueing(true);
+        runBurst(a.engine, flows, from, to);
+        watch.queueing(false);
+        endBurst(a.engine, flows, from, to);
+        for (AsyncVenue* v : {&p, b.get()}) {
+            if (!v) continue;
+            runBurst(v->engine, flows, from, to);
+            endBurst(v->engine, flows, from, to);
+            ok = ok && sameVenue(seed, burst, v == &p ? "P (never cut)" : "B (restarted)", a, *v, true);
+        }
+        if (!ok || b || !watch.prepared()) continue;
+
+        // Cut in this burst: B restarts from the checkpoint and what A's workers
+        // journaled after it.
+        if (!watch.awaitCommitted() || !a.engine.syncJournalForReports()) {
+            std::printf("  seed %llu: async, A's checkpoint did not finish\n",
+                        static_cast<unsigned long long>(seed));
+            ok = false;
+            break;
+        }
+        gMet.busyCuts += watch.busy();
+        fs::copy_file(live, ckpt);
+        b = std::make_unique<AsyncVenue>();
+        b->boot(ckpt);
+        if (b->engine.restoreRefusals() != 0 || b->engine.replayRefusals() != 0) {
+            std::printf("  seed %llu: async, refusals on restart\n",
+                        static_cast<unsigned long long>(seed));
+            ok = false;
+        }
+        ok = sameVenue(seed, burst, "B (restarted)", a, *b, false) && ok;
+    }
+    if (ok && !b) {
+        std::printf("  seed %llu: async, no checkpoint was taken (threshold %zu, %llu records)\n",
+                    static_cast<unsigned long long>(seed), threshold,
+                    static_cast<unsigned long long>(a.engine.getJournal()->lastIndex()));
+        ok = false;
+    }
+    for (AsyncVenue* v : {&a, &p, b.get()}) if (v) v->engine.stopAsync();
+    for (const auto& f : {live, plain, ckpt}) fs::remove(f);
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -359,19 +629,34 @@ int main(int argc, char** argv) {
     const uint64_t seeds = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 60;
     const size_t ops = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 400;
     const size_t cut = argc > 4 ? std::strtoull(argv[4], nullptr, 10) : 0;   // to bisect a seed
-    size_t failed = 0;
+    size_t failed = 0, runs = 0, asyncRuns = 0;
+    const auto count = [&](bool ok) {
+        ++runs;
+        if (ok) return;
+        std::printf("  (breaker band %g)\n", gBreakerThreshold);
+        ++failed;
+    };
     for (const double band : {kBreakerOff, kTightBand}) {
         gBreakerThreshold = band;
         for (uint64_t seed = first; seed < first + seeds; ++seed) {
-            if (!runSeed(seed, ops, cut)) {
-                std::printf("  (breaker band %g)\n", band);
-                ++failed;
-            }
+            count(runSeed(seed, ops, cut));
+            if (seed % 3 != 0 && seeds != 1) continue;   // most of an async run is syncs
+            ++asyncRuns;
+            count(runAsyncSeed(seed, ops));
         }
     }
     if (failed != 0) {
-        std::printf("CheckpointEquivalenceTest FAILED: %zu of %llu runs diverged\n", failed,
-                    static_cast<unsigned long long>(2 * seeds));
+        std::printf("CheckpointEquivalenceTest FAILED: %zu of %zu runs diverged\n", failed, runs);
+        return 1;
+    }
+    std::printf("CheckpointEquivalenceTest: orders expired before the cut %zu, due at it %zu, "
+                "expired after it %zu; async: cuts with requests queued %zu of %zu, due in a "
+                "burst %zu\n", gMet.sweptBefore, gMet.dueAtCut, gMet.sweptAfter, gMet.busyCuts,
+                asyncRuns, gMet.dueInBurst);
+    // A few seeds, to reproduce one, may miss a case; the suite's may not.
+    if (seeds >= 20 && (gMet.sweptBefore == 0 || gMet.dueAtCut == 0 || gMet.sweptAfter == 0 ||
+                        gMet.busyCuts == 0 || gMet.dueInBurst == 0)) {
+        std::printf("CheckpointEquivalenceTest FAILED: the runs never met one of these cases\n");
         return 1;
     }
     std::printf("CheckpointEquivalenceTest passed: %llu seeds x %zu ops, breaker off and tight\n",

@@ -128,7 +128,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
   - a new order, a cancel, a modify, a replace, a session transition and an uncross, on both engines, run their refusal checks, then the journal write under the book's lock, and only a write that stands lets them change anything; an operation that can trade first cancels every order due on its clock, each cancel written first, and reads no clock after its own record, so it applies as replay will; an expiry sweep and the engine's own cancels (kill, DAY close, OCO siblings) write each cancel first and stop at the first refusal. Under Immediate sync (`--journal-sync immediate`) the book in memory after a refused write is the book a restart replays. <!-- claim:journal-write-ahead --> (`JournalWriteAheadTest` compares the two for a new order that rests, trades, meets an expired maker or trips the breaker, two transitions, the opening uncross, the volatility reopen and an expiry sweep halted after its first cancel, on both engines; against the code before the change 20 of those 22 cases differed, and so did a replace that meets an expired maker with no write refused at all. `JournalRecordBeforeEventTest` covers cancels, modifies and replaces.) Under GroupCommit (`OrderEngine`'s default) a write joins a batch and the operation is applied before the batch is written, so a batch that fails is cut whole with its operations still applied in memory until restart; nothing they produced is shown, and each is answered Error (`JournalHalted`);
   - on an async engine only a book's worker changes it: the kill, expiry and session-end DAY sweeps run there as requests, so an engine cancel reaches the order port and its feed only after the sync that covers its record, whatever the sync policy. <!-- claim:async-book-ownership --> The DAY sweep used to cancel on the caller's thread, where under GroupCommit a worker's step end could release a cancel before its record was synced (`DaySweepWorkerTest` reproduces it deterministically against the old code);
 - **Replay on boot.** Both the plain journal and a checkpoint are replayed before any port opens. <!-- claim:journal-replay-on-boot --> Replay now counts entries *applied*: any entry the live engine applied and replay refuses stops the boot with `replay_entry_refused` (a legacy journal under `--replay-legacy-journal` only warns). A cancel, modify or replace record whose own book lacks the order is a no-op; only a legacy journal falls back to searching the other books (`MIDS-10`). This closes the review's most severe finding, that a checkpoint of a closed or halted book restored zero orders and logged success.
-- **Checkpoints** replace the journal atomically <!-- claim:checkpoint-atomic --> and now carry everything later matching depends on: each order's age, the anchored band, the reference and last-trade price, the volatility auction's dwell clock, the engine kill switch and the graduated switch's scopes, stop latches and trail references, peg and LOC queue order, and session state. <!-- claim:checkpoint-restore --> `CheckpointEquivalenceTest` runs a random 400-operation flow, cuts it at a random point three ways (live, checkpoint, plain journal) and requires identical trades, updates and books after every later operation.
+- **Checkpoints** replace the journal atomically <!-- claim:checkpoint-atomic --> and now carry everything later matching depends on: each order's age, the anchored band, the reference and last-trade price, the volatility auction's dwell clock, the engine kill switch and the graduated switch's scopes, stop latches and trail references, peg and LOC queue order, and session state. <!-- claim:checkpoint-restore --> `CheckpointEquivalenceTest` runs a random 400-operation flow, cuts it at a random point three ways (live, checkpoint, plain journal) and requires identical trades, updates and books after every later operation. GTD and DAY orders expire before, at and after the cut, and a two-worker engine is cut while requests are queued and compared with one never cut and one restarted from its journal.
   - It also compares every order's status, and runs `validateIntegrity` on the live book after every operation. Comparing status found that an order part-filled by an uncross read `Accepted` live and `PartiallyFilled` after a restore; the uncross now sets `PartiallyFilled`.
   - **Not covered by that test:** the async checkpoint cut, GTD/DAY expiry and the dwell clock (they need the expiry clock).
   - The plain journal does not record the dwell start, so a restart without a checkpoint restarts the dwell.
@@ -182,7 +182,7 @@ What that leaves:
 
 **TLA+.** Eight specifications, checked by TLC at small bounds; `docs/Verification.md` gives each one's properties, bounds and the code it models. `spec/check.sh` now checks for deadlock (it used to disable that for every spec) and pins the TLC jar by hash.
 - `MatchingEngine.tla`: price-time matching with STP, modify and replace; 2,732,033 distinct states at `MatchingEngine.cfg` (three orders) and 10,637,301 at `MatchingEngineDeep.cfg` (four orders at one price, so a fill reaches a level three deep). Eight broken configurations must fail. <!-- claim:tla-matching-engine -->
-- `Auction.tla` (199,348 distinct), `MpscQueue` (3,672), `EngineConsumer` (323), `SnapshotLocked` (221,140). <!-- claim:tla-concurrency-specs --> The queue property is "nothing invented or duplicated, per-producer FIFO, everything consumed" under sequentially consistent interleavings, not linearizability; the C++ uses weaker atomics.
+- `Auction.tla` (199,348 distinct), `MpscQueue` (3,672), `EngineConsumer` (323), `SnapshotLocked` (221,140). <!-- claim:tla-concurrency-specs --> The queue property is "nothing invented or duplicated, per-producer FIFO, everything consumed" under sequentially consistent interleavings, not linearizability; the C++ uses weaker atomics. `MpscQueueBroken.cfg` (a slot published before it is written) must fail.
 - `Oco` (198) and `Risk` (800) model library code the binary never calls. <!-- claim:tla-small-specs -->
 - `ReplicatedJournal` models the replicated journal of `docs/HighAvailability.md`, which runs with `--peers` and whose traces from the chaos runs TLC checks against it: one primary per term, one acker per term, every acked record durable on a quorum and held by every later primary, nothing a deposed primary writes acked in its term, resynced replicas a prefix of the primary. A broken configuration per finding of the deleted replication's audit, and one that commits an older term's record by counting replicas, must fail on its property, and three witnesses must fail too, so promotion, acks after it, a deposed primary's writes and a resync that cuts a suffix are all reached; the deleted `Replication.tla` passed only because its backup could never promote. <!-- claim:tla-replicated-journal -->
 - **Trace validation, first cut.** `TraceValidationTest` runs 300 seeded `OrderBook` flows (limit orders, cancel, modify, replace) and has TLC check each trace against `MatchingEngine.tla`; a reordered sweep is rejected. It covers only what the spec models, drives `OrderBook` directly, and skips without Java.
@@ -465,22 +465,24 @@ Open on this commit.
 
 **Matching**
 - An order the uncross does not reach rests into Continuous with its minimum quantity unmet and can execute below it as a maker (MEDIUM).
-- The released-LOC list still swap-removes (LOW). The list only decides the order in which released LOC orders are cancelled at the close; their priority comes from the book's level queues, so matching is unaffected, but after a removal those cancel events are not in arrival order.
-- A market order's notional with the collar off is valued at the reference price, an underestimate for a buy that walks the book.
+- Released LOC orders left unfilled at the close are cancelled last released first, not in arrival order, and a removal moves the last one into the gap (LOW). Matching is unaffected. The order numbers the cancels, and replay makes them again from the cross's record, so changing it needs a journal version that says which order applies.
+- A Stop or MIT buy is valued for the notional caps from its trigger, not from the asks it will meet, so one whose trigger is already through the market passes a cap it exceeds. A market sell with the collar off is valued at the reference price, low when the best bid is above it. (`OrderEngine` sets no notional caps.)
 - Pro-rata and market-maker roles cannot be enabled in the binary.
 
 **Order entry**
 - Without `--report-store` reports to an absent session are lost. With it: a store deleted after a checkpoint cannot be made again, a replaced journal that has grown past the store's last mark is not noticed, and a replica started from a checkpoint would need each stream's count to number on (lane reports); a lockstep client still waits for about two syncs per order (below, lane pipeline).
 - Admin reads of a book (`/book`, `/audit`, `/auction`, `/otr`) take that book's lock and wait behind its worker. While the worker is saturated a read is slowed by orders of magnitude, though not starved (seen once in a local flood on Linux, not recorded as a measurement).
 - Refusal and "no such order" updates from the engine carry sequence id 0.
-- Each report scans all sessions; one MPSC queue serves all workers.
+- One MPSC queue serves all workers. A report goes straight to its participant's sessions, but each pass of the event loop still looks at every session (idle check, slow readers, replays).
+- A client that sends thousands of orders without waiting for their reports can, when the report store's disk is slow, be owed more than 1 MiB of them at once and is disconnected although it was reading; it resumes and loses nothing (Runbook §8).
 
 **Durability**
 - Under GroupCommit (`OrderEngine`'s default since lane pipeline, and the library's) a batch whose write or sync fails is cut whole, and the operations in it stay applied in memory until restart (LOW: contained by the halt freeze, answered Error, and dropped by the restart).
 - The plain journal does not record the volatility dwell start.
 - Only one write-and-fdatasync chain can be outstanding under GroupCommit (`PERF-4`). The other workers append while it runs and share the next one <!-- claim:journal-shared-sync -->; on an io_uring build they still wait for it under the journal's mutex.
 - Concurrent synchronous submitters can journal out of apply order (`JOURNAL-8`, library sync mode).
-- `CheckpointEquivalenceTest` does not drive the async cut or the expiry clock.
+- `CheckpointEquivalenceTest` does not drive the volatility auction's dwell.
+- A report store whose file is removed while the engine runs is not noticed. The journal's is: the engine halts at the next request (Runbook §7).
 - Kill-switch throttle credit is not persisted.
 
 **Order port pipeline (lane pipeline)**
@@ -488,19 +490,18 @@ Open on this commit.
 - A session's answers are in request order, so a session whose requests span workers waits for its slowest (head-of-line); a report may pass a later request's answer.
 - The kill switch still waits on the event thread for every worker to drain.
 - With `--report-store`, the store's sync now overlaps the next request's journal sync, and on the disks measured the two contend: on the Mac measured a lockstep client with the store still waits about two syncs per order, as before, and under `--journal-sync immediate` a pipelining one is slower than before (Runbook §8).
-- A session whose reads are paused (256 answers waiting) is seen to disconnect only once it is read again.
-- `stop()` waits for the workers with no bound: a wedged worker hangs it, as the event thread's wait did before.
+- A session whose reads are paused (256 answers waiting) is dropped at once when its connection is reset. A client that closed without a reset cannot be told from one that only ended its sending side, so it is found when something is sent to it, when it is read again, or by the idle timeout.
+- `stop()` gives up on a worker that finishes nothing for 60 seconds, and `OrderEngine` then exits 1 without a final checkpoint (Runbook §5). Two waits still have no bound: a size-triggered checkpoint on the main thread behind a wedged worker, and a report-store sync that never returns.
 
 **Market data (ITCH)**
 - Trade messages a primary had not sent when it died are never published (the books and the report streams have the trades).
 - No conflated (top-of-book) feed.
-- The UDP re-request server answers whatever source address a request carries, so on a routable address it is an amplifier unless the network filters spoofed sources (MatchingRules Rule 13.8); it binds loopback by default. It has no "unavailable" answer: a range it does not hold gets nothing.
+- The UDP re-request server answers whatever source address a request carries, so on a routable address it is an amplifier unless the network filters spoofed sources (MatchingRules Rule 13.8). What it sends is budgeted, 0.75 MB/s to one address and 3 MB/s in all, but a forger can use up a subscriber's budget or everybody's. It binds loopback by default. It has no "unavailable" answer: a range it does not hold gets nothing.
 - Without `--itch-store` the re-request window is the last 65536 messages of the engine life, in memory; with it the store is never trimmed (it grows with every message; Runbook §8) and starting a new session means removing it with the sequence file.
 - No venue-wide `S` `Q`/`M`/`E` for the session's phases; each symbol gets an `H`.
 - Both lines of the feed leave from one thread, A then B: a network card that makes the kernel hold a send on one holds the other, and the order port, with it. Two lines have run on loopback only, never on two real networks.
 - `/orderbook_md` republishes a book only after the gateway dropped one of its reports: a reader lapped by the ring has no snapshot to ask for, and a republished snapshot carries no last trade.
 - The scheduled-transition case of `OrderEngineItchFeedTest` skips on a UTC weekend and in 00:00–00:05 (the binary has no clock seam); on this branch it has only been seen skipped.
-- A halted feed (sequence file not writable) is not covered by a binary-level test: its `[ITCH] HALTED` line and `itchHalted` gauge are read from code.
 
 **Transport security (lane tls)**
 - The engine's admin port is plain HTTP. Compose puts TLS in front of it; the Docker image run by itself still sets `OB_ADMIN_BIND=0.0.0.0`, so publishing its 8080 sends the bearer token unencrypted.
@@ -514,7 +515,7 @@ Open on this commit.
 **Configuration and deployment**
 - Per-instrument tick and lot sizes are not supported (fixed 0.0001 tick).
 - `config/engine.conf.example` still carries keys nothing reads, labelled as such.
-- CI's compose job does not check the market-data subscriber or the ITCH feed through compose.
+- CI's compose job checks that the market-data subscriber hears an order, but not the ITCH feed through compose.
 
 **Performance and measurement**
 - One benchmark run, on a shared hosted VM (§5): no bare-metal run, and no before-and-after on one machine for this round's changes.
@@ -524,7 +525,7 @@ Open on this commit.
 - Running all HonestBenchmark paths in one process has an order effect; `--only` runs one path per process.
 
 **Formal methods**
-- The two-price, four-order `MatchingEngine` bound has not been run; `MpscQueue` has no broken configuration.
+- The two-price, four-order `MatchingEngine` bound has not been run.
 - Trace validation is sampled, limited to limit orders and their amendments, and drives `OrderBook` only.
 
 **High availability (lane ha)**

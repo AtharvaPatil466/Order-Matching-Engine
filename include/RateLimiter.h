@@ -23,20 +23,20 @@ class TokenBucket {
 public:
     TokenBucket() = default;
 
-    TokenBucket(uint64_t ratePerSec, uint64_t burstSize)
+    // `startNs`: the reading, at construction, of the clock tryConsume is given.
+    TokenBucket(uint64_t ratePerSec, uint64_t burstSize, uint64_t startNs = nowNs())
         : ratePerSec_(ratePerSec)
         , burstSize_(burstSize)
         , tokens_(burstSize)
-        , lastRefillNs_(nowNs()) {}
+        , lastRefillNs_(startNs) {}
 
-    // Try to consume one token. Returns true if allowed, false if rate-limited.
-    bool tryConsume(uint64_t nowNanos) {
+    // Try to consume `cost` tokens, all or none. Returns true if allowed, false
+    // if rate-limited. A cost of 0 only refills.
+    bool tryConsume(uint64_t nowNanos, uint64_t cost = 1) {
         refill(nowNanos);
-        if (tokens_ > 0) {
-            --tokens_;
-            return true;
-        }
-        return false;
+        if (tokens_ < cost) return false;
+        tokens_ -= cost;
+        return true;
     }
 
     uint64_t ratePerSec() const { return ratePerSec_; }

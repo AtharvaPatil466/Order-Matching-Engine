@@ -62,12 +62,20 @@ cap rather than failing it.
 
 An order with no limit is valued at the highest price it can trade at (STP-12): a `Market` or
 `MOC` buy at the collar (Rule 9.5), a sell at the opposite touch; a `Stop` or `MIT` from its
-trigger the same way; a `StopLimit` at its limit; a `TrailingStop` at its trigger as parked. With
-the collar off, or nothing on the opposite side, a market order is valued at the reference price,
-and the engine's fat-finger cap falls back to its own reference (`setReferencePrice` or the last
-trade). An order with no price at all is refused by a notional cap rather than valued at 0, which
-is what every cap used to read for it. The engine's fat-finger cap for these orders runs on the
-book's thread, so on the async path the order is acknowledged and then rejected by the worker.
+trigger the same way; a `StopLimit` at its limit; a `TrailingStop` at its trigger as parked.
+With the collar off, or nothing on the opposite side, a market order is valued at the reference
+price (the nearest quote before the first print), except that a buy with the collar off is
+valued at what the resting asks charge for its quantity when that is more: each level it reaches
+at its own price, hidden size and iceberg reserve included, its own and expired asks left out,
+rounded up per unit; in a call period, and for an `MOC`, all of it at the deepest price it
+needs, since a cross prints at one price. A `Stop` or `MIT` is still valued from its trigger,
+not from the asks it will meet. Replay runs a participant's cap on journaled orders again, and
+there keeps the reference price, so a journal written before the asks were counted replays as it
+did. The engine's fat-finger cap falls back to its own reference (`setReferencePrice` or the
+last trade). An order with no price at all is refused by a notional cap rather than valued at 0,
+which is what every cap used to read for it. The engine's fat-finger cap for these orders runs
+on the book's thread, so on the async path the order is acknowledged and then rejected by the
+worker.
 
 > `OrderBook::notionalPrice`, `MatchingEngine::checkBookValuedNotional`; pinned by
 > `tests/MarketNotionalTest.cpp`
@@ -1167,7 +1175,11 @@ latest arrival take its slot, which put it ahead of everything parked after the 
 queue as they arrived. Any
 market-order remainder is cancelled after the cross rather than left resting — a market order
 is auction-only and does not get to become a limit at the clearing price. Unfilled `LOC`
-orders are cancelled likewise (`cancelLocOrders()`).
+orders are cancelled likewise (`cancelLocOrders()`), last released first: the list is drained
+from its tail, and a `LOC` that left it early had its slot taken by the then last. That order
+reaches no match, but it numbers the cancels, and it is part of what replay reproduces: a journal
+holds the cross, not the cancels it causes, so changing the order would renumber the execution
+reports a restart or a standby on another build makes again from the same journal.
 
 An `MOC` / `LOC` sent before the close waits in `onCloseOrders_` until the book enters
 `AuctionClose`. On an engine with no session end scheduled (`setSessionEndScheduled`, Rule 8.5:
@@ -2019,11 +2031,22 @@ answered; a subscriber that needs more asks again from the first number it still
 - A datagram that is not 20 bytes, names another session, or asks for 0 messages is ignored
   and counted (`requestsIgnored`), never answered.
 - The server is a UDP amplifier: a 20-byte request with a forged source sends up to 256
-  messages (about six full datagrams) at whoever the source names. It therefore drops, without
-  answering, requests over a token bucket per source address (20 per second, bursts of 40) or
-  over one for the whole server (200 per second, bursts of 400), counted in
-  `requestsThrottled`. Before binding it to a routable address an operator must make sure
-  forged sources cannot reach it: only subscriber networks routed to it, ingress filtering of
+  messages (at most 10 datagrams) at whoever the source names. What it sends is therefore
+  budgeted, in datagrams of at most 1472 bytes: 512 per second with bursts of 512 to any one
+  source address (0.75 MB/s), and 2048 per second with bursts of 2048 in all (3 MB/s). A
+  request is charged, before the journal is read, what its count would need if every message
+  were the longest the journal takes, held or not. One that does not fit both budgets is
+  dropped without an answer, spends nothing, and is counted in `requestsThrottled`; the
+  subscriber asks again. A subscriber that lost all of the in-memory journal's 65536 messages
+  has them back in about 4 seconds (256 requests, 2560 datagrams charged), a gap of up to
+  13000 messages without waiting. At most 4096 sources are remembered, and one that has spent
+  something is never forgotten to make room, so a flood of forged sources does not hand any
+  address a second budget.
+- The budgets limit how much a forger can have sent; they do not stop the forging. A request
+  that names a subscriber's address spends that subscriber's budget, and enough of them, from
+  any addresses, spend the whole server's: honest requests then go unanswered while the flood
+  lasts. Before binding it to a routable address an operator must still make sure forged
+  sources cannot reach it: only subscriber networks routed to it, ingress filtering of
   spoofed addresses (BCP 38) on those networks, and a firewall rule admitting only the
   subscribers' addresses to the port. Otherwise leave it on loopback and serve remote
   subscribers through the SoupBinTCP service, whose TCP handshake proves the address.

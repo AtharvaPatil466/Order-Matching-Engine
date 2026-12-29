@@ -20,16 +20,20 @@
 //     right books.
 //   * With --session-schedule, each scheduled transition reaches the client as
 //     an 'H' Trading Action.
+//   * When the sequence file cannot be written, the feed halts at the number it
+//     could not reserve, stderr and itchHalted say so, and orders still trade.
 //
 // Ports 32300-32399: order entry 32300+slot, admin 32330+slot, retransmission
-// 32360+slot; every case boots on its own slots so ctest -j can run them side
-// by side.
+// 32360+slot, and from 32390 up the same three, three slots each, for the halt;
+// every case boots on its own slots so ctest -j can run them side by side.
 //
 // Usage: run by ctest; ORDER_ENGINE_BIN is the binary under test.
 
 #include "OrderEngineItchSupport.h"
 
 #include <ctime>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 namespace {
 
@@ -39,6 +43,26 @@ void boot(Engine& e, const Files& files, const ItchFeedClient& client, int first
           const std::vector<std::string>& extra = {}) {
     boot(e, files, client.port(), kLayout, firstSlot, kRetransmit, extra);
 }
+
+// While it lives, what this process starts writes its stderr to `path`.
+class StderrTo {
+public:
+    explicit StderrTo(const std::string& path) : saved_(::dup(STDERR_FILENO)) {
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (fd < 0) return;
+        ::dup2(fd, STDERR_FILENO);
+        ::close(fd);
+    }
+    ~StderrTo() {
+        ::dup2(saved_, STDERR_FILENO);
+        ::close(saved_);
+    }
+    StderrTo(const StderrTo&)            = delete;
+    StderrTo& operator=(const StderrTo&) = delete;
+
+private:
+    int saved_;
+};
 
 }  // namespace
 
@@ -210,4 +234,69 @@ TEST(OrderEngineItchFeed, ScheduledSessionTransitionsReachTheFeedAsH) {
     }
     EXPECT_EQ(client.error(), "");
     EXPECT_TRUE(e.stop());
+}
+
+TEST(OrderEngineItchFeed, AFeedThatCannotWriteItsSequenceFileHaltsAndOrdersStillTrade) {
+    // The binary reserves this many numbers per write, the first block at boot
+    // (Rule 13.6), so the write that fails is the one for the number after it.
+    constexpr long long kReserved = 65536;
+    Files files("halt");
+    const std::string log = uniqueTempPath("itch_e2e_halt.log");
+    std::remove(log.c_str());
+    ItchFeedClient client(kSession);
+    ASSERT_TRUE(client.start());
+    Engine e;
+    {
+        const StderrTo capture(log);
+        boot(e, files, client.port(), Layout{32390, 3, 3}, 0, kRetransmit);
+    }
+    ASSERT_GT(e.pid, 0);
+    const uint16_t admin = e.ports.admin;
+    EXPECT_EQ(metric(admin, "itchHalted"), 0);
+
+    // A directory where the file was: the new file cannot be renamed over it,
+    // for root either (permissions would not stop root).
+    ASSERT_EQ(std::remove(files.seq.c_str()), 0);
+    ASSERT_EQ(::mkdir(files.seq.c_str(), 0700), 0);
+
+    // An iceberg showing one share, bought whole, is an execution and a new
+    // displayed order per share: many feed messages for two requests. An
+    // iceberg has at most 100 slices.
+    Trader t(e.ports.gateway);
+    ASSERT_TRUE(t.ok());
+    constexpr Quantity kShares = 100;
+    OrderId id = 1;
+    for (int round = 0; round < 1000 && metric(admin, "itchHalted") == 0; ++round, id += 2) {
+        ASSERT_TRUE(t.acked(iceberg(0, id, Side::Sell, 10000, kShares, 1)));
+        ASSERT_TRUE(t.acked(limit(0, id + 1, kTaker, Side::Buy, 10000, kShares)));
+    }
+    EXPECT_EQ(metric(admin, "itchHalted"), 1) << gwtest::httpGet(admin, "/metrics");
+    EXPECT_EQ(prometheusMetric(admin, "itchHalted"), 1);
+    // Every number it had reserved went out, and none above.
+    EXPECT_EQ(metric(admin, "itchMessagesSent"), kReserved);
+
+    const auto haltLines = [&] {
+        std::ifstream in(log);
+        const std::string text(std::istreambuf_iterator<char>(in), {});
+        size_t n = 0;
+        for (size_t at = text.find("[ITCH] HALTED: the sequence file " + files.seq);
+             at != std::string::npos; at = text.find("[ITCH] HALTED", at + 1))
+            ++n;
+        return n;
+    };
+    EXPECT_TRUE(ItchFeedClient::waitUntil([&] { return haltLines() > 0; }, kWaitMs));
+
+    // Orders still trade: a rest, a fill against it, and /book shows what is left.
+    ASSERT_TRUE(t.acked(limit(1, id, kMaker, Side::Buy, 9000, 10)));
+    ASSERT_TRUE(t.acked(limit(1, id + 1, kTaker, Side::Sell, 9000, 4)));
+    const std::map<Price, Quantity> left{{9000, 6}};
+    EXPECT_EQ(parseSide(gwtest::httpGet(admin, "/book?symbolId=1"), "bids").levels, left);
+    // The feed says nothing of them, nor at the stop.
+    EXPECT_EQ(metric(admin, "itchMessagesSent"), kReserved);
+    EXPECT_TRUE(e.stop());
+    const std::vector<char> events = client.systemEvents();
+    EXPECT_EQ(std::count(events.begin(), events.end(), ITCH_SE_END_OF_MESSAGES), 0);
+    EXPECT_EQ(haltLines(), 1u);
+    std::remove(log.c_str());
+    std::remove((files.seq + ".tmp").c_str());   // what the failed rename left
 }

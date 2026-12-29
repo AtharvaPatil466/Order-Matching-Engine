@@ -1,6 +1,6 @@
 # BCS research — Python-side dependencies (pinned for reproducibility).
 #
-# The formally-verified C++ matching engine is built separately via
+# The C++ matching engine is built separately via
 # build_bridge.py using pybind11; these are the packages the Python agents,
 # experiments, metrics, and figures depend on. Transitive dependencies (e.g.
 # matplotlib's contourpy/pillow/fonttools) are resolved by pip automatically.

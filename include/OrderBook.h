@@ -657,18 +657,22 @@ public:
     double getMarketProtectionPct() const   { return marketProtectionPct_; }
     // The price a notional cap values an order at (STP-12). A limit-priced order
     // is worth its limit; a Market or trigger order has none, so it is valued at
-    // the highest price it can trade at. 0 if there is no price to value it at,
-    // which a cap refuses. Takes bookLock_ only for those orders, as a sync
-    // engine's caller is not the only thread on the book.
+    // the highest price it can trade at, or, a buy with the collar off, at what
+    // the resting asks charge for `qty` (buySweepPrice). 0 if there is no price
+    // to value it at, which a cap refuses. Takes bookLock_ only for those orders,
+    // as a sync engine's caller is not the only thread on the book.
     static constexpr bool valuedOffTheBook(OrderType t) {
         return t == OrderType::Market || t == OrderType::MOC || t == OrderType::Stop ||
                t == OrderType::MIT || t == OrderType::StopLimit || t == OrderType::TrailingStop;
     }
-    Price notionalPrice(Side side, OrderType type, Price price, Price stopPrice,
-                        Price stopLimitPrice, Price trailAmount) const {
+    Price notionalPrice(ParticipantId participantId, Side side, OrderType type, Price price,
+                        Quantity qty, Price stopPrice, Price stopLimitPrice,
+                        Price trailAmount) const {
         if (!valuedOffTheBook(type)) [[likely]] return price;
         std::lock_guard<std::mutex> lock(bookLock_);
-        return notionalPriceLocked(side, type, price, stopPrice, stopLimitPrice, trailAmount);
+        sweepNow_ = 0;   // this operation's clock
+        return notionalPriceLocked(participantId, side, type, price, qty, stopPrice,
+                                   stopLimitPrice, trailAmount);
     }
 
     // Takes bookLock_: the admin /otr endpoint calls this from its own thread
@@ -1195,8 +1199,10 @@ private:
         return band > std::numeric_limits<Price>::max() - touch
                    ? std::numeric_limits<Price>::max() : touch + band;
     }
-    Price notionalPriceLocked(Side side, OrderType type, Price price, Price stopPrice,
-                              Price stopLimitPrice, Price trailAmount) const;
+    Price notionalPriceLocked(ParticipantId participantId, Side side, OrderType type, Price price,
+                              Quantity qty, Price stopPrice, Price stopLimitPrice,
+                              Price trailAmount) const;
+    Price buySweepPrice(ParticipantId participantId, OrderType type, Quantity qty) const;
 
     void runTriggerSweeps(Price firstPrint);
     // THR-10. One branch on the hot path: expiryTime shares the cache line the

@@ -46,6 +46,7 @@ enum Code : int {
     kOk = 0,
     kSetup = 90,
     kNotHalted,
+    kReadyWhileHalted,
     kKillMoved,          // the kill switch cancelled in memory
     kEngineKillMoved,    // setKillSwitch(true)'s sweep cancelled in memory
     kExpiryMoved,        // the expiry sweep cancelled in memory
@@ -61,6 +62,7 @@ const char* describe(int code) {
     case kOk:               return "ok";
     case kSetup:            return "setup failed";
     case kNotHalted:        return "the journal did not halt";
+    case kReadyWhileHalted: return "/readyz did not answer journal_halted";
     case kKillMoved:        return "killSwitch cancelled orders on a halted journal";
     case kEngineKillMoved:  return "setKillSwitch(true) cancelled orders on a halted journal";
     case kExpiryMoved:      return "the expiry sweep cancelled an order on a halted journal";
@@ -228,6 +230,10 @@ void runReadsWhileHalted() {
                 gwtest::httpGet(admin.port(), std::string(view) + "?symbolId=" + std::to_string(kSym));
             if (body.find("journal_halted") == std::string::npos) return kBookServed;
         }
+        // Nor may anybody be routed to it: keepalived and an orchestrator ask this.
+        admin.setReady(true);
+        if (gwtest::httpGet(admin.port(), "/readyz").find("journal_halted") == std::string::npos)
+            return kReadyWhileHalted;
         if (gwtest::httpGet(admin.port(), "/health").find("ok") == std::string::npos) return kSetup;
         admin.stop();
         return kOk;

@@ -261,7 +261,7 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 
 | Where | Numbers | Source | Raw artifact |
 |---|---|---|---|
-| Project_Overview.md:106,331 | 1 MiB | CODE | `TcpGateway::kMaxWriteBufBytes` |
+| Project_Overview.md:106,331,477 | 1 MiB | CODE | `TcpGateway::kMaxWriteBufBytes` |
 | Project_Overview.md:136 | 4 bytes | CODE | `ReportStore` index: one `uint32_t` record number per report |
 | Project_Overview.md:363 | 16 bytes | CODE | `JournalEntry::term` and `logIndex`, two `uint64_t` |
 | Project_Overview.md:286 | 100 ms · 400k/s | PARAM | n/a: `SustainedLoadTest --max-backlog-ms` default and the offered rate |
@@ -284,6 +284,8 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 | Project_Overview.md:380,436 | 60 s | CODE | `TcpGateway::idleTimeout_` |
 | Project_Overview.md:124,412 | 5 s · 5 s · 256 MiB | CODE | `ReplicationShipperOptions::checkpointWait`, `checkpointHoldBytes` |
 | Project_Overview.md:435 | 5 s | CODE | `MatchingEngine::commitWait_` |
+| Project_Overview.md:494 | 60 seconds | CODE | `TcpGateway::kStopWait` |
+| Project_Overview.md:499 | 0.75 MB/s · 3 MB/s | CODE, ARITH | `MoldRequestLimits` × 1472 bytes a datagram |
 
 ### docs/CapacityPlanning.md
 

@@ -1239,9 +1239,9 @@ void MatchingEngine::processRequest(size_t threadIndex, const OrderRequest& req)
         // orders skip the band (0), the rest measure from the mid. This thread
         // owns the book, so no lock.
         if (!preTradeRiskCheck(req.participantId, req.side,
-                               book->notionalPrice(req.side, req.orderType, req.price,
-                                                   req.stopPrice, req.stopLimitPrice,
-                                                   req.trailAmount),
+                               book->notionalPrice(req.participantId, req.side, req.orderType,
+                                                   req.price, req.qty, req.stopPrice,
+                                                   req.stopLimitPrice, req.trailAmount),
                                req.qty,
                                req.orderType == OrderType::Market ? 0 : book->getMidPrice(),
                                req.qty)) {
@@ -2121,7 +2121,8 @@ RejectReason MatchingEngine::checkBookValuedNotional(const OrderBook& book, Symb
     const int64_t maxNotional = ffMaxNotional_[sym].load(std::memory_order_relaxed);
     if (maxNotional == 0) return RejectReason::None;
 
-    Price px = book.notionalPrice(side, type, price, stopPrice, stopLimitPrice, trailAmount);
+    Price px = book.notionalPrice(pid, side, type, price, qty, stopPrice, stopLimitPrice,
+                                  trailAmount);
     if (px == 0) px = refPrice_[sym].load(std::memory_order_relaxed);
     if (px > 0 && orderNotional(px, qty) <= static_cast<__int128>(maxNotional))
         return RejectReason::None;
@@ -2443,8 +2444,8 @@ SubmitResult MatchingEngine::submitOrder(SymbolId symbolId, OrderId orderId,
         // The mid under the book lock: another sync caller may be matching.
         Price mid = 0;
         if (type != OrderType::Market) book->withBookLock([&] { mid = book->getMidPrice(); });
-        const Price valued =
-            book->notionalPrice(side, type, price, stopPrice, stopLimitPrice, trailAmount);
+        const Price valued = book->notionalPrice(participantId, side, type, price, qty, stopPrice,
+                                                 stopLimitPrice, trailAmount);
         if (!preTradeRiskCheck(participantId, side, valued, qty, mid, qty)) {
             releaseWorking(participantId, side, qty);
             return rejectedAsync(RejectReason::RiskLimitBreached);

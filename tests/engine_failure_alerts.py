@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """The real OrderEngine tells the webhook when it can no longer work: a journal
 that halts (every request is refused from then on), and a standby that has no
-primary. Each once. And that a file it writes to was removed, while it is idle:
+primary. Each once. And that a file it writes to was removed or replaced, while it is idle:
 nothing it does itself would notice before the next order.
 
 The journal halts on a real write error: the engine runs under a file-size limit.
 
 Usage: engine_failure_alerts.py <path-to-OrderEngine>
 """
-import http.server, json, os, resource, signal, socket, subprocess, sys, tempfile, threading, time
+import http.server, json, os, resource, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 import urllib.request
 
 ENGINE = sys.argv[1]
@@ -120,18 +120,29 @@ def main(home):
         sys.exit("FAIL: alerted with both files in place: %s" % alerts)
     os.rename(wal, wal + ".aside")
     until("an alert that the journal's file is gone", log, lambda: of("Journal"))
-    os.rename(wal + ".aside", wal)
+    # A copy is another file: what the engine writes goes on into the one aside.
+    shutil.copyfile(wal + ".aside", wal)
+    time.sleep(1)
+    if len(of("Journal")) != 1:
+        sys.exit("FAIL: not one alert over the removal and the copy: %s" % alerts)
+    os.replace(wal + ".aside", wal)   # the file itself: nothing is wrong any more
+    time.sleep(1)
+    shutil.copyfile(wal, wal + ".copy")
+    os.rename(wal, wal + ".aside")
+    os.rename(wal + ".copy", wal)
+    until("a second alert, that another file has the journal's name", log, lambda: len(of("Journal")) == 2)
+    os.replace(wal + ".aside", wal)
     os.rename(store, store + ".aside")
     until("an alert that the report store's file is gone", log, lambda: of("ReportStore"))
     time.sleep(1)
-    for source in ("Journal", "ReportStore"):
-        if len(of(source)) != 1 or of(source)[0]["level"] != "FATAL":
-            sys.exit("FAIL: not one fatal alert from %s: %s" % (source, alerts))
+    for source, n in (("Journal", 2), ("ReportStore", 1)):
+        if [a["level"] for a in of(source)] != ["FATAL"] * n:
+            sys.exit("FAIL: not %d fatal alerts from %s: %s" % (n, source, alerts))
     metrics = urllib.request.urlopen(urllib.request.Request(
         url + "/metrics", headers={"Authorization": "Bearer " + TOKEN}), timeout=20).read()
     if json.loads(metrics)["gatewayReportStoreFailed"] != 1:
         sys.exit("FAIL: the store did not fail, so requests are still taken")
-    print("PASS: a halted journal, a standby without a primary and a removed file each send one alert")
+    print("PASS: a halted journal, a standby without a primary and a removed or replaced file each send one alert")
 
 
 if __name__ == "__main__":

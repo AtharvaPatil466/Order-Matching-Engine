@@ -1346,6 +1346,10 @@ AddOrderResult OrderBook::addOrderLocked(OrderId orderId, ParticipantId particip
 
     // --- Pre-trade risk checks ---
 #ifndef OB_LEAN_MODE
+    // Valued off the book, which may hold orders past their expiry: those leave
+    // first, as they will in replay, whose cap has to pass the order as well.
+    if (record && valuedOffTheBook(type) && !expireBeforeRecord(orderId)) [[unlikely]]
+        return rejectOrder(orderId, participantId, qty, RejectReason::JournalHalted);
     const Price riskPrice = valuedOffTheBook(type) ? notionalPriceLocked(
                                                          participantId, side, type, price, qty,
                                                          stopPrice, stopLimitPrice, trailAmount)

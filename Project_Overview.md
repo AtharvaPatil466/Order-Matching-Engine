@@ -467,7 +467,7 @@ Open on this commit.
 - An order the uncross does not reach rests into Continuous with its minimum quantity unmet and can execute below it as a maker (MEDIUM).
 - Released LOC orders left unfilled at the close are cancelled last released first, not in arrival order, and a removal moves the last one into the gap (LOW). Matching is unaffected. The order numbers the cancels, and replay makes them again from the cross's record, so changing it needs a journal version that says which order applies.
 - A notional cap values an order once, at admission. A Stop or MIT that elects later is not valued again and can cost more than the cap by then. (`OrderEngine` sets no notional caps.)
-- With the collar on, a market buy is valued from the best ask even if that ask has expired and not been swept. Replay cancels it first, so under a participant notional cap it can refuse an order the live engine accepted, which stops the boot. (Library only, as above.)
+- A journal written before market orders were valued without the expired quotes can hold a buy that passed a participant's notional cap on an expired ask. Replay values it without that ask, so with the same cap it can refuse it, which stops the boot. (Library only, as above.)
 - Pro-rata and market-maker roles cannot be enabled in the binary.
 
 **Order entry**

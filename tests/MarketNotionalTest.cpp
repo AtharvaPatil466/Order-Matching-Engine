@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -528,6 +529,45 @@ TEST(EngineNotionalReplay, StopsAndSellsAdmittedAtTheirOldValueReplay) {
     (void)restarted.submitOrder(kSym, 10, kMaker, Side::Sell, 3 * kLow, kLots, OrderType::Limit);
     EXPECT_EQ(stopBuy(restarted, 11).rejectReason, RejectReason::RiskLimitBreached);
     restarted.stop();
+    std::filesystem::remove(path);
+}
+
+// Orders past their expiry are cancelled ahead of the record of the order that finds
+// them, so replay values that order without them. Valued live from an expired best
+// ask, a buy passed its cap, traded at twice the price, and was refused at the boot.
+TEST(EngineNotionalReplay, ABuyIsNotValuedFromAnExpiredAsk) {
+    const std::string path = uniqueTempPath("expired_touch_replay") + ".wal";
+    std::atomic<uint64_t> now{100};
+    const auto open = [&](MatchingEngine& e) {   // the collar stays on
+        e.setExpiryClock([&now] { return now.load(); });
+        e.addSymbol(kSym);
+        e.getOrderBook(kSym)->setCircuitBreakerThreshold(1e9);
+        RiskLimits limits;
+        limits.maxOrderNotional = 1050;   // kLots at kLow and the collar
+        e.setRiskLimits(kSym, kTrader, limits);
+        return e.enableJournal(path, Journal::SyncPolicy::GroupCommit);
+    };
+    {
+        MatchingEngine live;
+        ASSERT_TRUE(open(live));
+        live.start();
+        (void)live.submitOrder(kSym, 1, kMaker, Side::Sell, kLow, kLots, OrderType::Limit, 0, 0,
+                               TimeInForce::GTD, 200);
+        (void)live.submitOrder(kSym, 2, kMaker, Side::Sell, 2 * kLow, 2 * kLots, OrderType::Limit);
+        now = 200;   // past it, and nothing has swept
+        EXPECT_EQ(live.submitOrder(kSym, 3, kTrader, Side::Buy, 0, kLots, OrderType::Market)
+                      .rejectReason, RejectReason::RiskLimitBreached);
+        EXPECT_TRUE(live.submitOrder(kSym, 4, kTrader, Side::Buy, 0, kLots / 2, OrderType::Market)
+                        .isAccepted());
+        live.stop();
+    }
+    MatchingEngine restarted;
+    ASSERT_TRUE(open(restarted));
+    restarted.replayJournal();
+    EXPECT_EQ(restarted.replayRefusals(), 0u);
+    const Order* ask = restarted.getOrderBook(kSym)->getOrder(2);
+    ASSERT_NE(ask, nullptr);
+    EXPECT_EQ(ask->remainingQty, 2 * kLots - kLots / 2);
     std::filesystem::remove(path);
 }
 

@@ -77,7 +77,8 @@ when that is above the reference. The value is taken once, at admission: a `Stop
 elected later is not valued again, and can cost more than a cap by then. Replay runs a
 participant's cap on journaled orders again, and there keeps the reference price and the trigger,
 which are never above the live value, so a journal written before the book was counted replays as
-it did. The engine's fat-finger cap falls back to its own reference (`setReferencePrice` or the
+it did. Orders past their expiry are cancelled before the order is valued, as they are ahead of
+its record, so replay values it from the same book. The engine's fat-finger cap falls back to its own reference (`setReferencePrice` or the
 last trade). An order with no price at all is refused by a notional cap rather than valued at 0,
 which is what every cap used to read for it. The engine's fat-finger cap for these orders runs
 on the book's thread, so on the async path the order is acknowledged and then rejected by the

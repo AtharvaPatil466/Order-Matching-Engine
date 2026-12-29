@@ -280,7 +280,8 @@ owning worker mutates a book), so its cancels are released by that worker's step
 the sync that covers their records. The session-end sweep used to cancel on the caller's
 thread, and under `GroupCommit` a worker's step end could release one of its cancels before
 the record was synced (pinned by `tests/DaySweepWorkerTest.cpp`). A session
-whose unread output reaches 1 MiB is disconnected; matching never waits for it.
+whose unread output reaches 1 MiB is disconnected, or, with a report store, one that takes nothing
+it is owed for 60 s; matching never waits for it.
 
 A cancel, modify or replace is answered Ack once the worker has run it, whatever it decided;
 the outcome follows as an `OrderUpdateNotification`. A modify or replace that took effect

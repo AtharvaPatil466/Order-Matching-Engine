@@ -427,6 +427,7 @@ void TcpGateway::flushWriteBuffer(int fd) {
             return;
         }
         state.writeBuf.erase(state.writeBuf.begin(), state.writeBuf.begin() + n);
+        state.lastDrained = std::chrono::steady_clock::now();
     }
     removeWriteFromEventLoop(fd);
 }
@@ -435,6 +436,12 @@ void TcpGateway::checkIdleTimeouts() {
     auto now = std::chrono::steady_clock::now();
     std::vector<int> toRemove;
     for (auto& [fd, state] : clients_) {
+        // It takes nothing of what it is owed, whatever it sends.
+        if (!state.writeBuf.empty() && now - state.lastDrained > idleTimeout_) {
+            obSink().log(obEvent("gateway_reader_stalled").kv("fd", (long long)fd));
+            toRemove.push_back(fd);
+            continue;
+        }
         // A drop copy only listens, so its silence says nothing; TCP keepalive
         // (handleAccept) finds one whose peer has gone.
         if (state.identity.valid() && state.identity.dropCopy()) continue;
@@ -1921,7 +1928,7 @@ void TcpGateway::sendReport(ParticipantId p, const GatewayResponse& resp, uint64
     const auto sendTo = [&](int fd) {
         auto it = clients_.find(fd);
         if (it == clients_.end()) return;
-        const ClientState& state = it->second;
+        ClientState& state = it->second;
         if (state.writeBufOverflowed || !serves(state, p)) return;
         sent = true;
         // Catching up on this participant: it reads this one from the store,
@@ -1929,6 +1936,13 @@ void TcpGateway::sendReport(ParticipantId p, const GatewayResponse& resp, uint64
         if (std::any_of(state.replays.begin(), state.replays.end(),
                         [p](const ClientState::Replay& r) { return r.participant == p; }))
             return;
+        // Owed as much as a replay would queue: it reads this one and the rest
+        // from the store too, as its output drains.
+        if (store_ && state.writeBuf.size() + state.owed.size() * sizeof(GatewayStreamReportV2) >=
+                          kReplayHighWater) {
+            state.replays.push_back({p, streamSeq});
+            return;
+        }
         sendResponse(fd, resp, /*unsolicited=*/true, state.tagged ? &stream : nullptr);
     };
     if (const auto its = sessionsOf_.find(p); its != sessionsOf_.end())
@@ -1962,10 +1976,11 @@ void TcpGateway::pumpReplays() {
             }
             const size_t want = static_cast<size_t>(std::min<uint64_t>(budget, end - r.next + 1));
             const int clientFd = fd;
+            const bool tagged = state.tagged;   // not if it fell behind without ever resuming
             const size_t got = store_->read(
                 r.participant, r.next, std::min<size_t>(want, 256),
                 [&](const GatewayResponse& resp, const GatewayReportStream& stream) {
-                    sendResponse(clientFd, resp, /*unsolicited=*/true, &stream);
+                    sendResponse(clientFd, resp, /*unsolicited=*/true, tagged ? &stream : nullptr);
                 });
             if (got == 0) {
                 // A record that no longer reads back (logged by the store):
@@ -2098,6 +2113,7 @@ bool TcpGateway::writeResponse(int fd, ClientState& state, const GatewayResponse
     }
 
     // Buffer remaining bytes and register for write events
+    state.lastDrained = std::chrono::steady_clock::now();
     state.writeBuf.insert(state.writeBuf.end(), buf.begin() + n, buf.end());
     addWriteToEventLoop(fd);
     return true;

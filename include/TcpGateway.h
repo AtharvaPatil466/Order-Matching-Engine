@@ -269,6 +269,11 @@ struct GatewayResponseV2 {
 // that resume's Ack: they are live, sent before the gateway knew of the
 // resume, and the replay repeats every one of them past afterSeq.
 //
+// A burst. With a store, a session owed more reports than its output holds is
+// sent the rest from the store as it reads, in order, as after a resume; it
+// need not ask. One that takes no byte of what it is owed for the idle timeout
+// (60 s) is disconnected, whatever it sends and a drop copy too.
+//
 // Tagged reports. A session that has had a resume acknowledged, and every
 // drop-copy session, receives each report as a V2 frame with
 // GATEWAY_RESPONSE_FLAG_STREAM in the header's flags and payloadSize
@@ -279,7 +284,7 @@ struct GatewayResponseV2 {
 // Drop copy. A drop-copy credential (ParticipantAuth) logs in like any
 // other; its session hears every report of the participants it covers, tagged,
 // can resume each, and each order it sends is refused with an Error. It is
-// never closed for being idle; any other session is, after 60 s in which it
+// never closed for being silent; any other session is, after 60 s in which it
 // sends nothing ("Heartbeats" above).
 constexpr uint32_t GATEWAY_RESPONSE_FLAG_STREAM = 1u << 0;
 
@@ -505,6 +510,8 @@ private:
         // behalf (writeBufOverflowed marks it for reaping).
         std::vector<char> writeBuf;
         bool writeBufOverflowed{false};
+        // When the client last took a byte of writeBuf, or writeBuf began to fill.
+        std::chrono::steady_clock::time_point lastDrained;
         // Idle timeout tracking
         std::chrono::steady_clock::time_point lastActivity;
         uint16_t protocolVersion{GATEWAY_PROTOCOL_V1};
@@ -518,7 +525,8 @@ private:
         // Reports go out tagged with their stream (a resume was acknowledged,
         // or a drop copy logged in).
         bool tagged{false};
-        // Participants whose stream this session is catching up on: their
+        // Participants whose stream this session is catching up on, after a
+        // resume or because it was owed too much at once (sendReport): their
         // live reports wait in the store until `next` passes its end.
         struct Replay { ParticipantId participant; uint64_t next; };
         std::vector<Replay> replays;
@@ -781,8 +789,9 @@ private:
     std::chrono::seconds idleTimeout_{60};
 
     // Ceiling on one client's queued outbound bytes. A slow reader is not
-    // idle — it keeps sending, refreshing lastActivity — so the idle timeout
-    // never reaps it and the queue is the only thing that bounds its memory.
+    // idle: it keeps sending, refreshing lastActivity. With a report store its
+    // reports stop at kReplayHighWater and wait there, and one that takes
+    // nothing for the idle timeout is cut; without one this is the only bound.
     // ponytail: fixed byte cap, no per-client tuning until a deployment needs it.
     static constexpr size_t kMaxWriteBufBytes = 1u << 20;  // 1 MiB
     // A replay tops a session's output up to half the cap, so the live reports

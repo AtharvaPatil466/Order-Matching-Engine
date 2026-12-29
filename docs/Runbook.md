@@ -386,8 +386,8 @@ starts, and again only after it was over:
 
 | Source | Level | When |
 |---|---|---|
-| `Journal` | fatal | The journal halted: no order is taken until a restart (§7) |
-| `ReportStore` | fatal | The report store failed: the same (§8) |
+| `Journal` | fatal | The journal halted: no order is taken until a restart (§7). Or its file is gone, seen within a second: the next order halts it (§7, "Write failures") |
+| `ReportStore` | fatal | The report store failed: the same (§8). A removed or replaced file is seen within a second |
 | `Replication` | fatal | On a standby or replica: it has had no primary for 10 s, so perhaps nobody trades. On the primary of a pair: another node was promoted, stop this one (§10) |
 | `Standby` | critical | On a primary: a standby or peer has been away for 10 s. Sent again when a second peer goes |
 | `Disk` | critical | A disk it writes to is nearly full (§7) |
@@ -759,7 +759,10 @@ the next request, which is refused: `finding its file under its name ... failed`
 Do not stop the engine yet. A restart would not find what it acknowledged, but
 the open file still holds it: on Linux copy `/proc/PID/fd/N` (the message names
 both) to the journal's path, then restart. On macOS there is no such path, so
-look for where the file was moved to. Never rotate or clean up the journal by
+look for where the file was moved to. An idle engine sends the `Journal` alert
+(§4) within a second of the file's removal; put back before the next order, it
+halts nothing and needs no restart. A file replaced by another is noticed only at
+the next request. Never rotate or clean up the journal by
 hand; checkpoints keep it small.
 
 **If you ran an earlier build:** before `851a1ae` (2026-12-24) an engine whose
@@ -1530,8 +1533,8 @@ numbers they would have had. The book and the journal are not affected.
 write. `gatewayReportsUndelivered` counts reports whose participant had no
 session: with the store on they wait for its resume, without it they are lost.
 
-**When its file is removed or replaced.** The store fails the same way, at the
-next report or the next checkpoint: `report_store_failed` with `"operation":"find"`,
+**When its file is removed or replaced.** The store fails the same way, within a
+second, orders or none: `report_store_failed` with `"operation":"find"`,
 and every request refused. No checkpoint is written from then on, the one at
 shutdown included, so the journal keeps every record whose reports the lost file
 may be the only place for. **Do not stop the engine yet:** the open file still has

@@ -34,6 +34,7 @@
 #include "ItchProtocol.h"
 #include "RateLimiter.h"
 #include "SoupBinTcpSession.h"
+#include "StopSignal.h"
 #include "StructuredLog.h"
 
 #include <algorithm>
@@ -117,7 +118,11 @@ public:
         ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
         boundPort_ = ntohs(addr.sin_port);
         peers_.setDefaultRate(limits_.connectsPerSec, limits_.connectBurst);
-        listenFd_.store(fd);
+        if (!stop_.open()) {
+            ::close(fd);
+            return false;
+        }
+        listenFd_ = fd;
         running_.store(true);
         acceptor_ = std::thread([this] { acceptLoop(); });
         return true;
@@ -125,13 +130,9 @@ public:
 
     void stop() {
         if (!running_.exchange(false)) return;
-        // close() is what wakes a blocked accept() on macOS.
-        const int lfd = listenFd_.exchange(-1);
-        if (lfd >= 0) {
-            ::shutdown(lfd, SHUT_RDWR);
-            ::close(lfd);
-        }
+        stop_.raise();
         if (acceptor_.joinable()) acceptor_.join();
+        ::close(listenFd_);
         {
             const std::lock_guard<std::mutex> lock(mu_);
             for (const int fd : openFds_) ::shutdown(fd, SHUT_RDWR);
@@ -161,11 +162,10 @@ private:
     };
 
     void acceptLoop() {
-        const int lfd = listenFd_.load();
-        while (running_.load()) {
+        while (!stop_.raised()) {
             sockaddr_in peer{};
             socklen_t len = sizeof peer;
-            const int fd = ::accept(lfd, reinterpret_cast<sockaddr*>(&peer), &len);
+            const int fd = stop_.accept(listenFd_, reinterpret_cast<sockaddr*>(&peer), &len);
             if (fd < 0) continue;
             reapFinished();
             // ponytail: one bucket per peer address, never evicted; bounded by
@@ -350,7 +350,8 @@ private:
     RateLimiter           peers_;
 
     std::atomic<bool>     running_{false};
-    std::atomic<int>      listenFd_{-1};
+    int                   listenFd_{-1};   // written only while acceptLoop() does not run
+    StopSignal            stop_;
     uint16_t              boundPort_{0};
     std::thread           acceptor_;
     std::mutex            workersMu_;

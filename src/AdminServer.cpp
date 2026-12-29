@@ -6,9 +6,6 @@
 #include <cerrno>
 #include <charconv>
 #include <cstdlib>
-#include <fcntl.h>
-#include <poll.h>
-#include <utility>
 #include <iostream>
 #include <sstream>
 #include <cstring>
@@ -185,12 +182,11 @@ bool AdminServer::start() {
         port_ = ntohs(bound.sin_port);
     }
 
-    if (::pipe(stopPipe_) != 0) {
+    if (!stop_.open()) {
         std::cerr << "[AdminServer] Failed to create a pipe: " << std::strerror(errno) << "\n";
         ::close(sock);
         return false;
     }
-    ::fcntl(sock, F_SETFL, ::fcntl(sock, F_GETFL) | O_NONBLOCK);   // poll() waits, not accept()
     serverSocket_ = sock;
     running_ = true;
     listenThread_ = std::thread(&AdminServer::listenLoop, this);
@@ -215,15 +211,12 @@ void AdminServer::stop() {
     }
     queueCv_.notify_all();
 
-    // A byte wakes listenLoop's poll(), and what it uses is closed only once it
-    // is gone. Closing the socket under a blocked accept() was the wake before,
-    // which no system promises.
-    (void)!::write(stopPipe_[1], "", 1);
+    stop_.raise();
     if (listenThread_.joinable()) {
         listenThread_.join();
     }
     if (serveThread_.joinable()) serveThread_.join();
-    for (int* fd : {&serverSocket_, &stopPipe_[0], &stopPipe_[1]}) ::close(std::exchange(*fd, -1));
+    ::close(serverSocket_);
     for (const Request& r : queue_) ::close(r.socket);   // as those still in the backlog
     queue_.clear();
 }
@@ -237,16 +230,9 @@ static bool isProbe(const std::string& request) {
 }
 
 void AdminServer::listenLoop() {
-    struct pollfd waits[2] = {{serverSocket_, POLLIN, 0}, {stopPipe_[0], POLLIN, 0}};
-    while (true) {
-        (void)::poll(waits, 2, -1);
-        if (!running_) break;   // Server shutting down
-        struct sockaddr_in clientAddr{};
-        socklen_t clientLen = sizeof(clientAddr);
-        int clientSock = ::accept(serverSocket_, (struct sockaddr*)&clientAddr, &clientLen);
+    while (!stop_.raised()) {
+        const int clientSock = stop_.accept(serverSocket_);
         if (clientSock < 0) continue;
-        // On macOS it inherits the listener's O_NONBLOCK.
-        ::fcntl(clientSock, F_SETFL, ::fcntl(clientSock, F_GETFL) & ~O_NONBLOCK);
 
         // Closes slowloris DoS: a client that opens a TCP connection
         // and never sends bytes (or sends headers byte-by-byte

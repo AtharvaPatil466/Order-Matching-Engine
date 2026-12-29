@@ -2,6 +2,7 @@
 
 #include "MatchingEngine.h"
 #include "ReplicationLink.h"
+#include "StopSignal.h"
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -160,7 +161,7 @@ private:
     uint16_t port_;
     // Written only while listenLoop() does not run.
     int serverSocket_{-1};
-    int stopPipe_[2] = {-1, -1};   // a byte here ends listenLoop()
+    StopSignal stop_;   // ends listenLoop()
     std::atomic<bool> running_{false};
     std::thread listenThread_;
     std::thread serveThread_;

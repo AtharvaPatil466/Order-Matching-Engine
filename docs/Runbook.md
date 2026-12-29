@@ -1453,6 +1453,20 @@ all the same, spent in the event thread's wait per request, which was not
 traced further. The container shared the Mac with other work (another lane's
 soak), so read its figures as ratios. Run it on the disk you deploy to.
 
+Since then the journal's sync runs outside the journal's mutex. Measured on
+2026-12-28 in the same kind of container, orders/s in all, three interleaved
+rounds, before is `c325840` and after `aae0156`:
+
+| | before | after |
+|---|---|---|
+| 4 sessions lockstep, store | 1,001 · 796 · 992 | 1,447 · 1,549 · 1,428 |
+| 4 sessions lockstep, journal only | 1,417 · 1,353 · 1,760 | 2,124 · 2,459 · 2,313 |
+| one pipelined session, journal only | 31,000 · 31,000 · 77,000 | 25,000 · 25,000 · 21,000 |
+
+With the store, the four sessions' p99 fell from 27-36 ms to about 6 ms. One
+lockstep session showed no clear change. One pipelined session was slower after
+in every round, with a spread before too wide to say by how much.
+
 Numbering in journal order (lane reports) did not move these figures beyond the
 spread of three interleaved runs before and after it on the Mac, which was not
 idle: lockstep with the store 4,900-5,680 before and 4,760-5,510 after; 200 in
@@ -2290,6 +2304,7 @@ missing" is UDP on loopback, which may drop under load, and is not judged.
 |---|---|---|
 | 2026-12-24, planned for 24.5 h | dde8052, Linux container on an Apple laptop, 200 requests/s | **Cut short at 17.6 h, no verdict:** the laptop shut down. Until then 12.6 million requests, no error, no loss counter above 0, and four kill -9 restarts with no acked order's report lost. The end-of-run checks never ran |
 | 2026-12-25, planned for 24.5 h | c325840, the same laptop, 100 requests/s, no session schedule | **Cut short at 11.0 h, no verdict:** the laptop's battery ran out. Until then 3.9 million requests, no error, no loss counter above 0, no ITCH gap, and two kill -9 restarts (order port ready in 0.3 and 0.4 s) with no acked order's report lost. RSS rose from 60 to 76 MB, no more than the report store's index needs (4 bytes a report). The container's clock jumped 13 h during the warm-up, and other tests on the laptop loaded it for a few minutes. The end-of-run checks never ran |
+| 2026-12-28, planned for 24.5 h | 2e06b1d, the same laptop, 100 requests/s, no session schedule | **Cut short at 8.1 h, no verdict:** the container host was shut down, in order, for a reason not found. Until then 2.9 million requests, no error, and two kill -9 restarts (order port ready in 0.2 and 0.4 s) with no acked order's report lost. RSS rose from 58 to 70 MB. The end-of-run checks never ran |
 
 No run has reached 24 hours yet.
 

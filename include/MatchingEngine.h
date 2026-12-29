@@ -229,7 +229,8 @@ public:
     ShutdownReport gracefulShutdown(bool cancelDayOrders = false);
     bool isShuttingDown() const { return shuttingDown_.load(std::memory_order_acquire); }
 
-    // Automated expiry timer (Gap 3)
+    // Automated expiry timer (Gap 3): a sweep each interval, but in async mode
+    // at most one queued per worker, so one that lags is swept less often.
     void startExpiryTimer(uint64_t intervalMs = 1000);
     void stopExpiryTimer();
     void setExpiryClock(ClockFn clock) { expiryClock_ = std::move(clock); }
@@ -1038,6 +1039,8 @@ private:
     // recount that nothing survived; re-sweeps if it did. Returns survivors
     // still resting after the bounded reconciliation (0 on success).
     size_t sweepAndVerify(ParticipantId pid);
+    // Ask one worker to expire its books' orders due at `currentTime`.
+    void queueExpiry(size_t worker, uint64_t currentTime);
     // The DAY sweep's async form: a DaySweep request per symbol to its owning
     // worker, drain, verify by recount as sweepAndVerify does. Returns the
     // count the workers cancelled.

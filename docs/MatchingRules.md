@@ -1384,7 +1384,8 @@ The mechanism end to end:
    runs orders); its owner calls `expireOrdersFromClock()` from that thread instead. `expiryTime` is **Unix-epoch nanoseconds, wall clock** (`system_clock`).
    > `include/MatchingEngine.h:194`, `src/MatchingEngine.cpp:462-485`
 2. In async mode the sweep is posted as an `ExpireCheck` control message to every worker; in
-   sync mode it runs inline. The public `expireOrders(t)` does the same: on an async engine it
+   sync mode it runs inline. The timer skips a worker that has not finished its last sweep, so
+   they do not pile up behind a slow one (pinned by `tests/EngineLifecycleTest.cpp`). The public `expireOrders(t)` does the same: on an async engine it
    used to sweep every book on the caller's thread, under the workers (pinned by
    `tests/DaySweepWorkerTest.cpp`).
    > `src/MatchingEngine.cpp:500-519`, `src/MatchingEngine.cpp:947-968`, `src/MatchingEngine.cpp:2023-2046`

@@ -513,7 +513,7 @@ Open on this commit.
 
 **Configuration and deployment**
 - Per-instrument tick and lot sizes are not supported (fixed 0.0001 tick).
-- CI's compose job hears the ITCH feed by multicast on the compose network, over a stop and a start. It does not check the snapshot or re-request ports there, and Docker's bridge does not carry the group to another host.
+- CI's compose job hears the ITCH feed by multicast on the compose network, over a stop and a start, and recovers it from the re-request and snapshot ports. All of it is on one host: Docker's bridge does not carry the group to another.
 
 **Performance and measurement**
 - One benchmark run, on a shared hosted VM (§5): no bare-metal run, and no before-and-after on one machine for this round's changes.

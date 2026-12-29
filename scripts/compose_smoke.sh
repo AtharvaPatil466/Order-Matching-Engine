@@ -29,6 +29,9 @@ LISTENER=ob-compose-smoke-itch-listener
 LISTENER_IMAGE=python:3.12-alpine
 ITCH_GROUP=239.1.1.1
 ITCH_PORT=26400
+ITCH_RETRANSMIT_PORT=26401
+ITCH_REQUEST_PORT=26402
+ITCH_SNAPSHOT_PORT=26403
 SIDECAR_UID=10001
 ENGINE_UID=10002
 
@@ -98,6 +101,10 @@ unset OB_ADMIN_PUBLISH
 { cat config/engine.conf.example
   printf '%s\n' "itch_dest = $ITCH_GROUP:$ITCH_PORT" "itch_seq_file = /app/journal/itch.seq" \
       "itch_store = /app/journal/itch.store"
+  # Off loopback, for this network's containers: its only subscribers are ours.
+  printf '%s\n' "itch_retransmit_port = $ITCH_RETRANSMIT_PORT" "itch_retransmit_bind = 0.0.0.0" \
+      "itch_request_port = $ITCH_REQUEST_PORT" "itch_request_bind = 0.0.0.0" \
+      "itch_snapshot_port = $ITCH_SNAPSHOT_PORT" "itch_snapshot_bind = 0.0.0.0"
 } > "$DIR/engine.conf"
 export OB_ENGINE_CONFIG="$DIR/engine.conf"
 
@@ -227,4 +234,12 @@ if docker logs "$LISTENER" 2>&1 | grep -E '^(GAP|AGAIN)'; then
     fail "the ITCH sequence did not continue over the restart"
 fi
 ok "the ITCH feed continued its sequence over a restart, with nothing lost or sent twice"
+
+# ── Its recovery ports, from the same network ────────────────────────────────
+sleep 2   # the last trade leaves within 10 ms of its answer; the listener prints it after
+docker logs "$LISTENER" > "$DIR/heard" 2>&1
+docker run --rm --network "$NETWORK" -v "$PWD/scripts:/s:ro" -v "$DIR/heard:/heard:ro" \
+    "$LISTENER_IMAGE" python3 /s/compose_itch_recovery.py engine-primary \
+    "$ITCH_RETRANSMIT_PORT" "$ITCH_REQUEST_PORT" "$ITCH_SNAPSHOT_PORT" /heard \
+    || fail "the ITCH recovery ports"
 echo "compose smoke passed"

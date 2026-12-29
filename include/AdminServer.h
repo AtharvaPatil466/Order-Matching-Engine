@@ -2,6 +2,7 @@
 
 #include "MatchingEngine.h"
 #include "ReplicationLink.h"
+#include "StopSignal.h"
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -158,9 +159,9 @@ private:
 
     MatchingEngine& engine_;
     uint16_t port_;
-    // ponytail: atomic — stop() writes -1 while listenLoop()'s accept()
-    // reads it on another thread (TSan data race on the plain int otherwise).
-    std::atomic<int> serverSocket_{-1};
+    // Written only while listenLoop() does not run.
+    int serverSocket_{-1};
+    StopSignal stop_;   // ends listenLoop()
     std::atomic<bool> running_{false};
     std::thread listenThread_;
     std::thread serveThread_;

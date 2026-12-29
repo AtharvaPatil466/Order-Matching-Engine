@@ -6,6 +6,7 @@
 #include "Journal.h"
 #include "ReplicationLink.h"
 #include "ReplicationWire.h"
+#include "StopSignal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -44,40 +45,6 @@ inline constexpr milliseconds kGoodbye{1000};
 inline constexpr milliseconds kStalledPoll{100};
 
 inline std::string num(uint64_t v) { return std::to_string(v); }
-
-// A pipe that ends every poll() once stop() is called.
-class StopSignal {
-public:
-    ~StopSignal() { closeAll(); }
-    bool open() {
-        closeAll();
-        stopped_.store(false);
-        return ::pipe(fds_) == 0;
-    }
-    void raise() {
-        stopped_.store(true);
-        const char c = 0;
-        while (fds_[1] >= 0 && ::write(fds_[1], &c, 1) < 0 && errno == EINTR) {}
-    }
-    bool raised() const { return stopped_.load(); }
-    int  fd() const { return fds_[0]; }
-    // True once raised, within `d`.
-    bool waitFor(milliseconds d) const {
-        pollfd p{fds_[0], POLLIN, 0};
-        ::poll(&p, 1, static_cast<int>(d.count()));
-        return raised();
-    }
-
-private:
-    void closeAll() {
-        for (int& fd : fds_) {
-            if (fd >= 0) ::close(fd);
-            fd = -1;
-        }
-    }
-    int fds_[2] = {-1, -1};
-    std::atomic<bool> stopped_{false};
-};
 
 // One connection: whole frames in and out of a non-blocking socket. Nothing
 // here blocks but wait(), which stop() ends.

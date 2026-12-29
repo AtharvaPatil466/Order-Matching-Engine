@@ -34,6 +34,7 @@
 #include "RateLimiter.h"
 #include "StructuredLog.h"
 #include "SoupBinTcpSession.h"
+#include "StopSignal.h"
 
 #include <atomic>
 #include <chrono>
@@ -147,7 +148,10 @@ public:
         ::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &boundLen);
         boundPort_ = ntohs(bound.sin_port);
 
-        listenFd_.store(fd);
+        if (!stop_.open()) {
+            ::close(fd); return false;
+        }
+        listenFd_ = fd;
         running_.store(true);
         acceptorThread_ = std::thread(
             &ItchRetransmissionService::acceptorLoop, this);
@@ -156,15 +160,9 @@ public:
 
     void stop() {
         if (!running_.exchange(false)) return;
-        // shutdown() wakes a blocked accept(); close() is what wakes it on
-        // macOS (shutdown alone doesn't on listening sockets), so keep the
-        // close here rather than deferring past the join.
-        int lfd = listenFd_.exchange(-1);
-        if (lfd >= 0) {
-            ::shutdown(lfd, SHUT_RDWR);
-            ::close(lfd);
-        }
+        stop_.raise();
         if (acceptorThread_.joinable()) acceptorThread_.join();
+        ::close(listenFd_);
 
         {
             std::lock_guard<std::mutex> lock(connsMutex_);
@@ -191,16 +189,11 @@ public:
 
 private:
     void acceptorLoop() {
-        int lfd = listenFd_.load();
-        while (running_.load()) {
+        while (!stop_.raised()) {
             sockaddr_in peer{};
             socklen_t peerLen = sizeof(peer);
-            int fd = ::accept(lfd, reinterpret_cast<sockaddr*>(&peer),
-                              &peerLen);
-            if (fd < 0) {
-                if (!running_.load()) break;
-                continue;
-            }
+            int fd = stop_.accept(listenFd_, reinterpret_cast<sockaddr*>(&peer), &peerLen);
+            if (fd < 0) continue;
             int one = 1;
             ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
@@ -401,7 +394,8 @@ private:
     std::atomic<bool>        running_{false};
     // ponytail: atomic — stop() writes -1 while acceptorLoop() reads it on
     // another thread (TSan data race on the plain int otherwise).
-    std::atomic<int>         listenFd_{-1};
+    int                      listenFd_{-1};   // written only while acceptorLoop() does not run
+    StopSignal               stop_;
     uint16_t                 boundPort_{0};
 
     std::thread              acceptorThread_;

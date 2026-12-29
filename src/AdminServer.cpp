@@ -182,7 +182,12 @@ bool AdminServer::start() {
         port_ = ntohs(bound.sin_port);
     }
 
-    serverSocket_.store(sock);
+    if (!stop_.open()) {
+        std::cerr << "[AdminServer] Failed to create a pipe: " << std::strerror(errno) << "\n";
+        ::close(sock);
+        return false;
+    }
+    serverSocket_ = sock;
     running_ = true;
     listenThread_ = std::thread(&AdminServer::listenLoop, this);
     serveThread_ = std::thread(&AdminServer::serveLoop, this);
@@ -206,19 +211,12 @@ void AdminServer::stop() {
     }
     queueCv_.notify_all();
 
-    // shutdown() wakes the blocked accept(); close() is what wakes it on
-    // macOS (shutdown alone doesn't on listening sockets), so keep the
-    // close here rather than deferring past the join.
-    int sock = serverSocket_.exchange(-1);
-    if (sock >= 0) {
-        ::shutdown(sock, SHUT_RDWR);
-        ::close(sock);
-    }
-
+    stop_.raise();
     if (listenThread_.joinable()) {
         listenThread_.join();
     }
     if (serveThread_.joinable()) serveThread_.join();
+    ::close(serverSocket_);
     for (const Request& r : queue_) ::close(r.socket);   // as those still in the backlog
     queue_.clear();
 }
@@ -232,14 +230,9 @@ static bool isProbe(const std::string& request) {
 }
 
 void AdminServer::listenLoop() {
-    while (running_) {
-        struct sockaddr_in clientAddr{};
-        socklen_t clientLen = sizeof(clientAddr);
-        int clientSock = ::accept(serverSocket_.load(), (struct sockaddr*)&clientAddr, &clientLen);
-        if (clientSock < 0) {
-            if (!running_) break; // Server shutting down
-            continue;
-        }
+    while (!stop_.raised()) {
+        const int clientSock = stop_.accept(serverSocket_);
+        if (clientSock < 0) continue;
 
         // Closes slowloris DoS: a client that opens a TCP connection
         // and never sends bytes (or sends headers byte-by-byte

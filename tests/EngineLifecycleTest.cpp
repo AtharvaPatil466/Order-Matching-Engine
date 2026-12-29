@@ -110,6 +110,33 @@ void test_ExpiryTimerRetiresGtdOrders() {
     PASS();
 }
 
+// ─── 1b: a worker that lags is not given sweep after sweep ──────────────────
+//
+// Each tick used to queue one more whatever the worker had left, so where a
+// sweep took longer than the interval the backlog only grew, and whatever
+// waited for the queue (a kill, a session change) waited for all of it.
+void test_ExpiryTimerQueuesOneSweepAtATime() {
+    TEST(ExpiryTimerQueuesOneSweepAtATime);
+    MatchingEngine engine;
+    engine.addSymbol(kSym);
+    std::atomic<bool> held{true};
+    engine.setStepEndHook([&held](size_t) { held.wait(true); });
+    engine.startAsync(1);
+
+    engine.startExpiryTimer(/*intervalMs=*/1);
+    assert(waitFor([&] { return engine.requestsQueued(0) == 1; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    assert(engine.requestsQueued(0) == 1 && "a sweep is queued behind one that has not finished");
+
+    held.store(false);
+    held.notify_all();
+    assert(waitFor([&] { return engine.requestsDone(0) >= 3; }) && "and then they go on");
+
+    engine.stopExpiryTimer();
+    engine.stopAsync();
+    PASS();
+}
+
 // ─── 2: starting the timer twice does not start a second thread ─────────────
 //
 // startExpiryTimer returns early when already running. If that guard broke,
@@ -291,6 +318,7 @@ int main() {
     std::cout << "\n=== Engine Lifecycle Tests (H11) ===\n\n";
 
     test_ExpiryTimerRetiresGtdOrders();
+    test_ExpiryTimerQueuesOneSweepAtATime();
     test_ExpiryTimerStartIsIdempotent();
     test_StopExpiryTimerWithoutStartIsSafe();
     test_ResumeVolatilityAuctionsReturnsSymbolsToTrading();

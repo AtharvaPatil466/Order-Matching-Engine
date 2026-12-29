@@ -112,6 +112,9 @@ bool TcpGateway::adoptReportStore(std::unique_ptr<ReportStore> store, std::strin
 uint64_t TcpGateway::reportsStored() const { return store_ ? store_->reportsStored() : 0; }
 uint64_t TcpGateway::reportStoreBytes() const { return store_ ? store_->bytes() : 0; }
 bool TcpGateway::reportStoreFailed() const { return store_ && store_->failed(); }
+bool TcpGateway::checkReportStoreFile() {
+    return !store_ || (!store_->failed() && store_->fileIsThere());
+}
 uint64_t TcpGateway::reportStoreSyncInProgress() const {
     if (!storeSyncing_ || storeSyncDone_.load(std::memory_order_acquire) != 0) return 0;
     return store_->syncs() + 1;

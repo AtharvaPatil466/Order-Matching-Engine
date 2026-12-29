@@ -482,7 +482,7 @@ Open on this commit.
 - The plain journal does not record the volatility dwell start, so a restart with no checkpoint since the dwell's first tick starts it again. `CheckpointEquivalenceTest` compares such a book only until the live one reopens.
 - Only one write-and-fdatasync chain can be outstanding under GroupCommit (`PERF-4`). The other workers append while it runs and share the next one <!-- claim:journal-shared-sync -->; on an io_uring build they still wait for it under the journal's mutex.
 - Concurrent synchronous submitters can journal out of apply order (`JOURNAL-8`, library sync mode).
-- A report store whose file is removed or replaced while the engine runs is noticed at the next report or checkpoint, not before: the store then fails, every request is refused, and no checkpoint is written (Runbook §8). If the file cannot be put back and the journal has been checkpointed, the reports stored before are lost.
+- A report store whose file is removed or replaced while the engine runs fails the store within a second: every request is refused, and no checkpoint is written (Runbook §8). A journal's file replaced by another under an idle engine is noticed only at the next request (removed, it is an alert within a second). If the file cannot be put back and the journal has been checkpointed, the reports stored before are lost.
 - Kill-switch throttle credit is not persisted.
 
 **Order port pipeline (lane pipeline)**

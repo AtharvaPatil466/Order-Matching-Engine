@@ -468,6 +468,9 @@ public:
     uint64_t reportsStored() const;
     uint64_t reportStoreBytes() const;
     bool reportStoreFailed() const;
+    // Fails the store if its file is no longer under its name; false once it has
+    // failed. Any thread, once the store is open.
+    bool checkReportStoreFile();
     // The number of the store sync running now, from 1, or 0. Any thread.
     uint64_t reportStoreSyncInProgress() const;
     uint64_t resumesServed() const { return resumesServed_.load(std::memory_order_relaxed); }

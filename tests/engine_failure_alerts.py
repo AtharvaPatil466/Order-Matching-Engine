@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The real OrderEngine tells the webhook when it can no longer work: a journal
 that halts (every request is refused from then on), and a standby that has no
-primary. Each once.
+primary. Each once. And that a file it writes to was removed, while it is idle:
+nothing it does itself would notice before the next order.
 
 The journal halts on a real write error: the engine runs under a file-size limit.
 
@@ -35,7 +36,7 @@ def free_port():
                 return port
 
 
-def start(home, name, *flags, limit=None):
+def start(home, name, *flags, limit=None, gateway=0):
     def limited():
         signal.signal(signal.SIGXFSZ, signal.SIG_IGN)   # the write fails, EFBIG, instead
         resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
@@ -45,7 +46,7 @@ def start(home, name, *flags, limit=None):
     env.update(OB_ADMIN_TOKEN=TOKEN, OB_NO_PARTICIPANT_AUTH="1", OB_NO_PRICE_BAND="1",
                OB_NO_RISK_LIMITS="1", OB_CHAOS_INJECT="1", OB_CHAOS_TOKEN=TOKEN)
     p = subprocess.Popen([ENGINE, "--config", os.path.join(home, "conf"), "--symbols", "1", "--port", str(port),
-                          "--gateway-port", "0", "--journal", os.path.join(home, name + ".wal"), *flags],
+                          "--gateway-port", str(gateway), "--journal", os.path.join(home, name + ".wal"), *flags],
                          stdout=open(log, "w"), stderr=subprocess.STDOUT, env=env,
                          restore_signals=False, preexec_fn=limited if limit else None)
     procs.append(p)
@@ -109,7 +110,28 @@ def main(home):
     for source in ("Journal", "Replication"):
         if len(of(source)) != 1 or of(source)[0]["level"] != "FATAL":
             sys.exit("FAIL: not one fatal alert from %s: %s" % (source, alerts))
-    print("PASS: a halted journal and a standby without a primary each send one alert")
+
+    del alerts[:]
+    store, wal = os.path.join(home, "idle.reports"), os.path.join(home, "idle.wal")
+    url, log = start(home, "idle", "--report-store", store, gateway=free_port())
+    until("the idle engine is up", log, lambda: "Ready for traffic" in open(log).read() and healthy(url))
+    time.sleep(1)
+    if of("ReportStore") or of("Journal"):
+        sys.exit("FAIL: alerted with both files in place: %s" % alerts)
+    os.rename(wal, wal + ".aside")
+    until("an alert that the journal's file is gone", log, lambda: of("Journal"))
+    os.rename(wal + ".aside", wal)
+    os.rename(store, store + ".aside")
+    until("an alert that the report store's file is gone", log, lambda: of("ReportStore"))
+    time.sleep(1)
+    for source in ("Journal", "ReportStore"):
+        if len(of(source)) != 1 or of(source)[0]["level"] != "FATAL":
+            sys.exit("FAIL: not one fatal alert from %s: %s" % (source, alerts))
+    metrics = urllib.request.urlopen(urllib.request.Request(
+        url + "/metrics", headers={"Authorization": "Bearer " + TOKEN}), timeout=20).read()
+    if json.loads(metrics)["gatewayReportStoreFailed"] != 1:
+        sys.exit("FAIL: the store did not fail, so requests are still taken")
+    print("PASS: a halted journal, a standby without a primary and a removed file each send one alert")
 
 
 if __name__ == "__main__":

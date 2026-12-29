@@ -91,9 +91,16 @@ CAUGHT_UP='"role":"standby".*"connected":true.*"lagRecords":0'
 
 await "the standby attached through both sidecars" 8543 /replication "$CAUGHT_UP"
 trade 9443
-await "and has the primary's trade" 8543 /replication "$CAUGHT_UP"
+# The books, not a lag of 0: that is measured from what the primary last told the
+# standby, so it is 0 too while the trade is still on its way.
 BOOK="$(admin 8443 '/book?symbolId=0')"
-[ "$(admin 8543 '/book?symbolId=0')" = "$BOOK" ] || fail "the books differ"
+for _ in $(seq 30); do
+    COPY="$(admin 8543 '/book?symbolId=0')"
+    if [ "$COPY" = "$BOOK" ]; then break; fi
+    sleep 1
+done
+[ "$COPY" = "$BOOK" ] || fail "the books differ: $BOOK on the primary, $COPY on the standby"
+ok "and has the primary's trade"
 [ "$(admin 8543 /promote -o /dev/null -w '%{http_code}' -d 'old primary is dead')" = 409 ] \
     || fail "promoted under a live primary"
 ok "a promotion is refused while the primary is connected"

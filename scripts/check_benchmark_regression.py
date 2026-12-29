@@ -68,8 +68,21 @@ DEFAULT_GATES = {
 # deep-level's p99 is the one that 25% would fail on unchanged code. Its limit
 # is set for what that workload is there to catch: a removal that walks the
 # queue moved it by +6400%, and no other workload past its limit.
+#
+# journaled, measured the same way on the same day (its file is in memory there),
+# on an EPYC 9V45, a Xeon 6975P-C and a Xeon 8573C:
+#
+#                     p50              p99              mean
+#     journaled       +2.3% (+1.3%)    +3.2% (+2.2%)    +3.4% (+3.3%)
+#
+# Its mean is gated as well, because committing batches of 8 records instead of 64
+# is not seen otherwise: it moved p50 by at most +9%, p99 by -28% to -40% (each
+# write is smaller) and the mean by +28% to +93%. A commit per record moved p50 by
+# +346% or more, a copy of the batch at each append by +48% or more. One more
+# checksum per record (p50 +3% to +9%) passes.
 WORKLOAD_GATES = {
     "deep-level": {"p50": 10.0, "p99": 100.0},
+    "journaled": {"p50": 10.0, "p99": 25.0, "mean": 15.0},
 }
 
 # The workload identity of a run. Both sides must agree on all five, or the
@@ -260,7 +273,7 @@ def selftest() -> int:
         written: list[str] = []
 
         def write(p99: float, p50: float = 100.0, drop: tuple = (),
-                  **fields) -> str:
+                  mean: float = 100.0, **fields) -> str:
             """A benchmark JSON. Defaults describe one consistent, calibrated
             run; pass any top-level field as a kwarg to make this run disagree
             with the others, or name it in `drop` to omit it entirely."""
@@ -271,7 +284,7 @@ def selftest() -> int:
             doc.update(fields)
             for key in drop:
                 doc.pop(key, None)
-            doc["latency_ns"] = {"p50": p50, "p99": p99}
+            doc["latency_ns"] = {"p50": p50, "p99": p99, "mean": mean}
             with open(path, "w") as handle:
                 json.dump(doc, handle)
             return path
@@ -308,6 +321,13 @@ def _assertions(write) -> int:
     assert compare([deep_base], [write(190.0, **deep)]) == 0
     assert compare([deep_base], [write(210.0, **deep)]) == 1
     assert compare([deep_base], [write(100.0, p50=118.0, **deep)]) == 1
+
+    # The journal's mean too: smaller batches lower its p99.
+    wal = {"workload": "journaled"}
+    wal_base = write(100.0, **wal)
+    assert compare([wal_base], [write(70.0, mean=110.0, **wal)]) == 0
+    assert compare([wal_base], [write(70.0, mean=128.0, **wal)]) == 1
+    assert compare([base], [write(100.0, mean=128.0)]) == 0   # nobody else's
 
     # Unusable input fails the build rather than passing it. NaN and inf are in
     # this list because they are the quiet ones: json.load accepts the bare NaN

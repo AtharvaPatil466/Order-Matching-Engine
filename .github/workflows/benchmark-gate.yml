@@ -104,7 +104,7 @@ jobs:
       BENCH_RUNS: 5
       # DeterministicBenchmark's workloads (its --help says what each is), each
       # compared with the same one of the merge base, never with another.
-      WORKLOADS: add-only cancel-heavy deep-level itch-listener
+      WORKLOADS: add-only cancel-heavy deep-level itch-listener journaled
 
     steps:
       - uses: actions/checkout@v4

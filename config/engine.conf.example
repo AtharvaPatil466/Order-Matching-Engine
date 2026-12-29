@@ -4,8 +4,7 @@
 # OB_CONFIG_PATH). An OB_<KEY> env var overrides a key only where code reads
 # that key (e.g. "log_sink" → OB_LOG_SINK).
 #
-# SOME KEYS BELOW ARE READ BY NOTHING. They are marked "not read". Setting one
-# changes nothing. What is read: log_sink, the alert_* keys, session_schedule,
+# Every key below is read. The whole list: log_sink, the alert_* keys, session_schedule,
 # worker_cores, order_pool_capacity / trade_history_capacity,
 # volatility_auction_dwell_ms, instrument.<s>.min_price / max_price,
 # participants / participant.<id>.position_limit, gateway_port / gateway_bind /
@@ -19,11 +18,7 @@
 # (docs/Runbook.md §3).
 
 # ── Core Engine ──────────────────────────────────────────────────────────────
-# not read: use --threads / --symbols; lean mode is a build option (./build.sh --lean)
-threads         = 4
-symbols         = 4
-lean_mode       = false
-
+# Workers and symbols are flags only: --threads / --symbols.
 # The CPU each async worker pins itself to, in worker order, numbered as
 # `taskset -c` numbers them. Unset: worker i takes the i-th CPU the process may
 # run on (its taskset / CPUAffinity= / cpuset mask). Startup refuses a CPU
@@ -87,11 +82,10 @@ order_pool_capacity    = 10000
 trade_history_capacity = 65536
 
 # ── Networking ───────────────────────────────────────────────────────────────
-# admin_port is not read: the admin port is --port.
+# The admin port is a flag only: --port.
 # Order entry takes the flag, then OB_GATEWAY_PORT / OB_GATEWAY_BIND /
 # OB_PARTICIPANT_CREDENTIALS, then these keys. The credentials file is required
 # (one user:secret:id[,id...] per line; Runbook §8 has more) unless --no-participant-auth is passed.
-admin_port      = 8080
 gateway_port    = 9001
 # Loopback by default. Any other address refuses to boot unless OrderEngine is
 # started with --gateway-allow-plaintext (OB_GATEWAY_ALLOW_PLAINTEXT=1): the
@@ -129,10 +123,7 @@ gateway_port    = 9001
 
 # ── Journaling ───────────────────────────────────────────────────────────────
 # The journal is --journal / OB_JOURNAL_PATH, required unless --no-journal.
-# checkpoint_* are not read: auto-checkpoint is fixed at 250,000 entries or
-# 64 MiB, plus --journal-max-mb.
-checkpoint_entries = 100000
-checkpoint_bytes   = 104857600
+# Auto-checkpoint is fixed at 250,000 entries or 64 MiB, plus --journal-max-mb.
 
 # ── Rate Limiting ────────────────────────────────────────────────────────────
 # The default token bucket for every participant, at startup and on SIGHUP:
@@ -140,17 +131,6 @@ checkpoint_bytes   = 104857600
 # (no rate limit).
 # rate_limit.default_rate  = 10000
 # rate_limit.default_burst = 100
-# not read:
-rate_limit_msgs_per_sec = 10000
-rate_limit_burst        = 100
-queue_depth_threshold   = 0.8
-
-# ── Other Risk Limits ────────────────────────────────────────────────────────
-# not read: only the position limits above are applied from configuration
-max_order_size   = 1000000
-max_notional     = 100000000
-max_position     = 5000000
-otr_threshold    = 100
 
 # ── Circuit Breakers ─────────────────────────────────────────────────────────
 # The breaker is fixed at 5% of the reference price, tested against the price
@@ -163,8 +143,6 @@ volatility_auction_dwell_ms = 300000
 # trades at most 5% from the opposite touch it arrives at, the remainder cancelled.
 # Replay re-runs matching, so a value that changed across a restart would replay
 # different fills than clients were told (docs/MatchingRules.md Rule 9.5).
-# not read: the price band stays off
-price_band_pct   = 0.05
 
 # ── Trading Session ──────────────────────────────────────────────────────────
 # Pre-open, open, closing auction, close: HH:MM UTC, strictly increasing.

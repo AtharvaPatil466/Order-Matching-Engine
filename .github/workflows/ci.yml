@@ -367,12 +367,16 @@ jobs:
           rc=0; docker run --rm ob-engine:ci --role primary || rc=$?
           [ "$rc" -eq 1 ] || { echo "::error::--role primary exited $rc, want 1"; exit 1; }
 
-      - name: Boots and answers /health
+      - name: Boots and answers /health, inside the container only
         run: |
           docker run -d --name ob -p 8080:8080 \
             -e OB_ADMIN_TOKEN=ci -e OB_NO_PARTICIPANT_AUTH=1 ob-engine:ci
-          for _ in $(seq 1 30); do curl -sf localhost:8080/health && exit 0; sleep 1; done
-          docker logs ob; exit 1
+          up() { docker exec ob curl -sf localhost:8080/health; }
+          for _ in $(seq 1 30); do up && break; sleep 1; done
+          up || { docker logs ob; exit 1; }
+          if curl -s -m 5 localhost:8080/health; then
+            echo "::error::the plaintext admin port answers from outside the container"; exit 1
+          fi
 
       - name: The floating address follows the primary
         # deploy/ha/keepalived.conf on three containers: a promotion, a dead

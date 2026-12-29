@@ -1020,9 +1020,8 @@ int main(int argc, char* argv[]) {
                        [](Feed f) -> uint64_t { return f.moldRequestServer()->sendFailures(); });
         }
     }
-    // Loopback unless widened. The Docker image sets OB_ADMIN_BIND=0.0.0.0: a
-    // published port or a k8s probe arrives on the container's interface, not
-    // its loopback. A bad address makes admin.start() below refuse.
+    // Loopback unless widened: the port is plain HTTP. A bad address makes
+    // admin.start() below refuse.
     if (const std::string adminBind = flagOrEnv(argc, argv, "--admin-bind", "OB_ADMIN_BIND");
         !adminBind.empty()) {
         admin.setBindAddress(adminBind);

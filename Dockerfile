@@ -72,12 +72,10 @@ USER obengine
 VOLUME /app/journal
 ENV OB_JOURNAL_PATH=/app/journal/engine.wal
 
-# Admin HTTP. OrderEngine listens on 127.0.0.1 unless told otherwise, and a
-# published port or a k8s probe arrives on the container's interface, not its
-# loopback — so the image widens it. The container's network namespace is the
-# boundary; auth still applies.
-ENV OB_ADMIN_BIND=0.0.0.0
-EXPOSE 8080
+# Admin HTTP listens on the container's 127.0.0.1:8080 in plaintext, so it is
+# not exposed either: a published port would carry the bearer token in the
+# clear. The TLS sidecar serves it. Where something outside the container must
+# reach the plain port (a k8s httpGet probe), set OB_ADMIN_BIND=0.0.0.0.
 # Order entry (TcpGateway) listens on the container's 127.0.0.1:9001 in
 # plaintext, so it is not exposed: the TLS sidecar (deploy/tls) runs in this
 # container's network namespace and is the way in (docker-compose.yml). It

@@ -348,6 +348,11 @@ Each read costs a busy worker the time it takes to
 wake the admin thread: poll these views, do not loop on them. A read that was
 waiting when the journal halted answers 503 like any later one.
 
+A request has 2 seconds to arrive, all of it; then its connection is closed.
+Requests are taken in one after another, before the token is looked at, so whoever
+can open connections to the port again and again can still delay the probes and
+`/controls`: that is one more reason to keep it on loopback or behind a filter.
+
 Any other path returns the endpoint list. The token goes in an
 `Authorization: Bearer <token>` header; without it every endpoint but `/health`
 and `/readyz` answers 401.

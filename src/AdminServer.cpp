@@ -5,12 +5,14 @@
 #include "Journal.h"
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <poll.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include <sys/socket.h>
@@ -40,14 +42,29 @@ T parseQueryUInt(std::string_view query, std::string_view key, T defaultVal = 0)
     return value;
 }
 
-// recv() that a signal does not end. On Linux an io_uring torn down on this
-// thread (a journal that was closed) interrupts it as well, and a socket with a
-// receive timeout is not restarted by the kernel.
-ssize_t receive(int fd, char* buf, size_t size) {
-    ssize_t n;
-    do n = ::recv(fd, buf, size, 0);
-    while (n < 0 && errno == EINTR);
-    return n;
+using Clock = std::chrono::steady_clock;
+
+// How long a client may take to send its headers, and then its body: all of them,
+// not each read, or one that sends a byte at a time holds the thread for hours.
+constexpr std::chrono::seconds kRequestLimit{2};
+
+// recv() that gives up (-1) at `deadline`, and that a signal does not end. On Linux
+// an io_uring torn down on this thread (a journal that was closed) interrupts it as
+// well.
+ssize_t receive(int fd, char* buf, size_t size, Clock::time_point deadline) {
+    for (;;) {
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+        if (left.count() <= 0) return -1;
+        pollfd ready{fd, POLLIN, 0};
+        const int polled = ::poll(&ready, 1, static_cast<int>(left.count()));
+        if (polled == 0) return -1;
+        if (polled < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        const ssize_t n = ::recv(fd, buf, size, 0);
+        if (n >= 0 || errno != EINTR) return n;
+    }
 }
 
 // The rest of a request's body, whose first bytes may have come with the
@@ -62,8 +79,9 @@ bool readBody(int fd, const std::string& request, const std::string& contentLeng
     if (ec != std::errc{} || ptr != end || want == 0 || want > kMaxBodyBytes) return false;
     body = request.substr(request.find("\r\n\r\n") + 4);
     char buf[256];
+    const auto deadline = Clock::now() + kRequestLimit;
     while (body.size() < want) {
-        const ssize_t n = receive(fd, buf, sizeof(buf));
+        const ssize_t n = receive(fd, buf, sizeof(buf), deadline);
         if (n <= 0) return false;
         body.append(buf, static_cast<size_t>(n));
     }
@@ -234,12 +252,10 @@ void AdminServer::listenLoop() {
         const int clientSock = stop_.accept(serverSocket_);
         if (clientSock < 0) continue;
 
-        // Closes slowloris DoS: a client that opens a TCP connection
-        // and never sends bytes (or sends headers byte-by-byte
-        // slower than the timeout) would otherwise block the
-        // listenLoop, and the probes with it, indefinitely. Timeout is
-        // generous enough for any legitimate scrape/probe over a
-        // healthy network.
+        // A client that does not take its answer would otherwise block this
+        // thread, and the probes with it. One that does not send its request
+        // is readRequest's to drop (kRequestLimit). Generous enough for any
+        // legitimate scrape or probe over a healthy network.
         struct timeval tv{};
         tv.tv_sec = 2;
         tv.tv_usec = 0;
@@ -289,10 +305,11 @@ bool AdminServer::readRequest(int clientSocket, std::string& request) const {
     request.reserve(2048);
     char buf[2048];
     bool headersComplete = false;
+    const auto deadline = Clock::now() + kRequestLimit;
     while (request.size() < kMaxRequestBytes) {
-        ssize_t n = receive(clientSocket, buf, sizeof(buf));
+        ssize_t n = receive(clientSocket, buf, sizeof(buf), deadline);
         if (n <= 0) {
-            // Closed or recv timeout (slowloris guard). Drop the
+            // Closed or out of time (slowloris guard). Drop the
             // connection without responding.
             return false;
         }

@@ -35,10 +35,9 @@ using namespace OrderMatcher;
 
 namespace {
 
-// Minimal HTTP GET. Returns the full response or "" on failure.
-std::string httpGet(uint16_t port, const std::string& path) {
+int connectTo(uint16_t port) {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return {};
+    if (fd < 0) return -1;
     int one = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 #ifdef SO_NOSIGPIPE
@@ -50,8 +49,15 @@ std::string httpGet(uint16_t port, const std::string& path) {
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
     if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         ::close(fd);
-        return {};
+        return -1;
     }
+    return fd;
+}
+
+// Minimal HTTP GET. Returns the full response or "" on failure.
+std::string httpGet(uint16_t port, const std::string& path) {
+    const int fd = connectTo(port);
+    if (fd < 0) return {};
     std::string req = "GET " + path + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
     ::send(fd, req.data(), req.size(), MSG_NOSIGNAL);
 
@@ -162,6 +168,30 @@ void scrapeUnderLiveFlow() {
 
 }  // namespace
 
+// A client that sends its request a byte at a time, each well within the time a
+// read may take, held the port for as long as it went on: no probe was answered,
+// and no /controls.
+void probeIsAnsweredBesideADrippingClient(uint16_t port) {
+    const int fd = connectTo(port);
+    assert(fd >= 0 && ::send(fd, "G", 1, MSG_NOSIGNAL) == 1);
+    std::atomic<bool> answered{false};
+    std::thread probe([&] {
+        assert(httpGet(port, "/health").find("\"status\":\"ok\"") != std::string::npos);
+        answered.store(true);
+    });
+    constexpr int kDrips = 100;   // ten seconds of them
+    int drips = 0;
+    for (; drips < kDrips && !answered.load(); ++drips) {
+        (void)::send(fd, "E", 1, MSG_NOSIGNAL);   // fails once the server has hung up
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    const bool inTime = answered.load();
+    ::close(fd);
+    probe.join();
+    assert(inTime && "a dripping client held the probe");
+    std::puts("/health: answered beside a client that drips its request");
+}
+
 int main() {
     MatchingEngine engine;
     engine.start();
@@ -209,6 +239,8 @@ int main() {
         assert(resp.find("\"status\":\"ok\"") != std::string::npos);
         std::puts("/health: ok");
     }
+
+    probeIsAnsweredBesideADrippingClient(port);
 
     // ---- Discovery -------------------------------------------------------
     {

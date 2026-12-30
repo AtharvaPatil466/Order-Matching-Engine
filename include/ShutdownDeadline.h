@@ -5,6 +5,8 @@
 // is then ended as a kill -9 would end it: a checkpoint replaces the journal only
 // by its last rename, so the journal still has every acknowledged order.
 
+#include "StructuredLog.h"
+
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -27,6 +29,7 @@ public:
               std::cerr << "[Engine] FATAL: the last checkpoint or what follows it did not finish, most "
                            "likely stuck in a disk write. Exiting;\n"
                            "         the next start replays the journal (docs/Runbook.md §5)." << std::endl;
+              obSink().flush(kLogFlushLimit);
               std::_Exit(1);
           }) {}
 

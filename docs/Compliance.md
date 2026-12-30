@@ -82,7 +82,7 @@ All endpoints are on OrderEngine's admin port (`src/main.cpp:474`).
 | Health check | Liveness probe | `GET /health` | `src/AdminServer.cpp:337` · `AdminServerEndpointsTest` |
 | Order book snapshot | L2 depth (10 levels) | `GET /book?symbolId=X` | `src/AdminServer.cpp:355` · `EngineReplaysJournalTest` (reads `/book` from the real binary) |
 | OTR monitoring | Per-participant stats, symbol 0 only | `GET /otr?participantId=X` | `src/AdminServer.cpp:352` · no test requests it |
-| Structured logging | `JsonStderrSink` when `log_sink = stderr`; `NullSink` otherwise | N/A (stderr) | `src/main.cpp:132-135` · `StructuredLogTest` |
+| Structured logging | `QueuedLogSink` when `log_sink = stderr`, which drops and counts lines when stderr is not read; `NullSink` otherwise | N/A (stderr) | `src/main.cpp` · `StructuredLogTest` · `EngineStuckLogTest` |
 | Webhook alerts | `AlertDispatcher` with Slack, PagerDuty, Generic formats; `http://` only | N/A (push) | `src/main.cpp:228-268` · `AlertDispatcherTest` |
 
 ## Formal Verification

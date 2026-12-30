@@ -65,6 +65,7 @@ inline void exitIfDeposed(const CommitPoint& commit) {
                  "              now; what it had not acknowledged may be lost. Exit code "
               << kDeposedExitCode << ":\n              start it again and it follows the new primary."
               << std::endl;
+    obSink().flush(kLogFlushLimit);
     std::_Exit(kDeposedExitCode);
 }
 

@@ -24,6 +24,7 @@
 //     before the engine starts. (Adding a shared_mutex around setSink
 //     is trivial if needed; left out to keep the no-op path cheap.)
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -62,6 +63,8 @@ class StructuredSink {
 public:
     virtual ~StructuredSink() = default;
     virtual void log(const LogEvent& event) = 0;
+    // Before the process ends: wait, no longer than this, for what is not written yet.
+    virtual void flush(std::chrono::milliseconds) {}
 };
 
 // Silent default. Zero allocations, one indirect call.
@@ -70,48 +73,58 @@ public:
     void log(const LogEvent&) override {}
 };
 
-// Reference dev backend: one JSON line per event on stderr.
+namespace detail {
+// Values reach the log from the wire — a rejected login's user name, a
+// client-supplied identifier. Written raw, a quote closes the JSON string
+// early and a newline ends the line, so a sender who picks their own name
+// can forge whole log entries and bury the real one. Escaped here, once,
+// rather than asking every call site to sanitise.
+inline void appendJsonEscaped(std::string& out, std::string_view s) {
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8]; std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out += static_cast<char>(c);
+                }
+        }
+    }
+}
+}  // namespace detail
+
+// One event as one line of JSON, its newline included.
+inline std::string jsonLogLine(const LogEvent& e) {
+    std::string line = "{\"severity\":\"";
+    line += e.severity == LogSeverity::Error ? "error" :
+            e.severity == LogSeverity::Warn  ? "warn" : "info";
+    line += "\",\"event\":\"";
+    detail::appendJsonEscaped(line, e.name);
+    line += '"';
+    for (const auto& [k, v] : e.fields) {
+        line += ",\"";
+        detail::appendJsonEscaped(line, k);
+        line += "\":\"";
+        detail::appendJsonEscaped(line, v);
+        line += '"';
+    }
+    line += "}\n";
+    return line;
+}
+
+// Reference dev backend: one JSON line per event on stderr, written by the thread
+// that logs. OrderEngine uses QueuedLogSink, which does not make it wait.
 class JsonStderrSink : public StructuredSink {
 public:
     void log(const LogEvent& e) override {
-        const char* sev =
-            e.severity == LogSeverity::Error ? "error" :
-            e.severity == LogSeverity::Warn  ? "warn" : "info";
-        std::fputs("{\"severity\":\"", stderr);
-        std::fputs(sev, stderr);
-        std::fputs("\",\"event\":\"", stderr);
-        writeEscaped(e.name);
-        std::fputc('"', stderr);
-        for (auto& [k, v] : e.fields) {
-            std::fputs(",\"", stderr);
-            writeEscaped(k);
-            std::fputs("\":\"", stderr);
-            writeEscaped(v);
-            std::fputc('"', stderr);
-        }
-        std::fputs("}\n", stderr);
-    }
-
-private:
-    // Values reach this sink from the wire — a rejected login's user name, a
-    // client-supplied identifier. Written raw, a quote closes the JSON string
-    // early and a newline ends the line, so a sender who picks their own name
-    // can forge whole log entries and bury the real one. Escape here, once,
-    // rather than asking every call site to sanitise: the sink is the only
-    // place that knows it is emitting JSON.
-    static void writeEscaped(std::string_view s) {
-        for (unsigned char c : s) {
-            switch (c) {
-                case '"':  std::fputs("\\\"", stderr); break;
-                case '\\': std::fputs("\\\\", stderr); break;
-                case '\n': std::fputs("\\n",  stderr); break;
-                case '\r': std::fputs("\\r",  stderr); break;
-                case '\t': std::fputs("\\t",  stderr); break;
-                default:
-                    if (c < 0x20) std::fprintf(stderr, "\\u%04x", c);
-                    else          std::fputc(c, stderr);
-            }
-        }
+        const std::string line = jsonLogLine(e);
+        std::fwrite(line.data(), 1, line.size(), stderr);
     }
 };
 
@@ -143,6 +156,10 @@ inline StructuredSink& obSink() { return *obSinkPtr(); }
 // is never built.
 inline bool& obSinkActiveFlag() { static bool active = false; return active; }
 inline bool obSinkActive() { return obSinkActiveFlag(); }
+
+// What an exit waits for the log: ample for a reader that reads, and short beside
+// the time a supervisor gives.
+constexpr std::chrono::milliseconds kLogFlushLimit{1000};
 
 // Install a sink. Caller retains ownership; pass nullptr to revert to
 // the default NullSink.

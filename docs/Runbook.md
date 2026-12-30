@@ -539,7 +539,7 @@ file. Keys `OrderEngine` reads:
 
 | Key | When | Effect |
 |---|---|---|
-| `log_sink` | startup | `stderr` sends structured JSON logs to stderr; `null` (default) discards them |
+| `log_sink` | startup | `stderr` sends structured JSON logs to stderr; `null` (default) discards them. A thread of its own writes them, so a log that is read slowly, or not at all, does not hold trading: up to 4 MiB of lines wait in memory, the next ones are dropped, and the log says how many (`log_lines_dropped`; `logLinesDropped` in `/metrics`). A crash or `kill -9` loses the lines still waiting. The plain-text lines (`[Engine]`, `[Journal]`, `FATAL`) are still written directly by the thread that prints them |
 | `alert_webhook_url`, `alert_webhook_format` (`generic`/`slack`/`pagerduty`), `alert_min_level` (`info`/`warning`/`critical`/`fatal`), `alert_routing_key` | startup | Webhook alerts; an unknown format or level, or an `https://` URL, is fatal |
 | `instrument.<s>.min_price`, `instrument.<s>.max_price` | startup | Required for every symbol 0..S-1 unless `--no-price-band`. The symbol's price band in ticks of 0.0001, `0 < min_price < max_price`, at most 200,000 ticks wide (a book is 200,001 one-tick slots; the tick is fixed), set before replay. An order or replace priced outside it is rejected with `OutOfPriceRange` before it is acked ([MatchingRules.md](MatchingRules.md) Rule 1.4) |
 | `participants`, `participant.<id>.position_limit` | startup | Required unless `--no-risk-limits`: the ids, each below 1024, and each one's position limit (> 0), applied before replay. An order that would take the participant's filled-plus-working position past it is rejected |

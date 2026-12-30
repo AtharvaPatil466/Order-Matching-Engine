@@ -12,10 +12,13 @@
 // one. What changed is that the wait now reports who it is waiting on.
 //
 // GracefulShutdownTest covers that accepted work drains. This covers what
-// happens when it doesn't.
+// happens when it doesn't. And past the drain: a last checkpoint stuck in a disk
+// write ends the process (ShutdownDeadline.h), with the journal whole.
 
 #include "MatchingEngine.h"
+#include "ShutdownDeadline.h"
 #include "StructuredLog.h"
+#include "TempPath.h"
 
 #include <atomic>
 #include <cassert>
@@ -24,6 +27,9 @@
 #include <string>
 #include <string_view>
 #include <thread>
+
+#include <sys/wait.h>
+#include <unistd.h>
 
 using namespace OrderMatcher;
 
@@ -209,11 +215,68 @@ void test_ShutdownStillCompletesAndDrains() {
     PASS();
 }
 
+// Never returns from the point where a checkpoint has written its replacement
+// and not yet put it in the journal's place.
+struct StuckCheckpoint : StructuredSink {
+    void log(const LogEvent& e) override {
+        while (e.name == "checkpoint_prepared")
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+};
+
+[[noreturn]] void stopWithStuckCheckpoint(const std::string& journal) {
+    MatchingEngine engine;
+    engine.addSymbol(kSym);
+    // Every record synced, as it is before OrderEngine acknowledges it.
+    engine.enableJournal(journal, Journal::SyncPolicy::Immediate);
+    engine.start();
+    for (OrderId i = 1; i <= 3; ++i)
+        engine.submitOrder(kSym, i, 1, Side::Buy, kPrice - Price(i) * 10000, 10,
+                           OrderType::Limit, 0, 0, TimeInForce::GTC);
+    StuckCheckpoint stuck;
+    setObSink(&stuck);
+    ShutdownDeadline deadline(std::chrono::milliseconds(300));
+    (void)engine.gracefulShutdown();
+    ::_exit(7);   // the checkpoint was not stuck
+}
+
+void test_StuckLastCheckpointEndsTheProcess() {
+    TEST(StuckLastCheckpointEndsTheProcess);
+    const std::string journal = uniqueTempPath("stuck_checkpoint.journal");
+    const pid_t child = ::fork();
+    assert(child >= 0);
+    if (child == 0) stopWithStuckCheckpoint(journal);
+    int status = 0;
+    assert(::waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 1 && "the stop must end, with exit code 1");
+
+    MatchingEngine restarted;
+    restarted.addSymbol(kSym);
+    restarted.enableJournal(journal);
+    restarted.replayJournal();
+    size_t orders = 0;
+    restarted.getOrderBook(kSym)->forEachOrder([&](const Order&) { ++orders; });
+    assert(orders == 3 && "the journal must still hold every order");
+    std::remove(journal.c_str());
+    std::remove((journal + ".tmp").c_str());
+    PASS();
+}
+
+void test_StopWithinTheLimitIsLeftAlone() {
+    TEST(StopWithinTheLimitIsLeftAlone);
+    const auto limit = std::chrono::milliseconds(200);
+    { ShutdownDeadline deadline(limit); }
+    std::this_thread::sleep_for(2 * limit);   // still here: it was called off
+    PASS();
+}
+
 }  // namespace
 
 int main() {
     std::cout << "\n=== Shutdown Watchdog Tests ===\n\n";
 
+    test_StuckLastCheckpointEndsTheProcess();   // forks: before any thread
+    test_StopWithinTheLimitIsLeftAlone();
     test_CleanShutdownIsSilent();
     test_SlowWorkerIsReportedWithItsCounters();
     test_ReportRepeatsWhileWaiting();

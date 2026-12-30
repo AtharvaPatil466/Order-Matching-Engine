@@ -18,6 +18,7 @@
 #include "ReportRebuild.h"
 #include "SessionScheduler.h"
 #include "QuorumGate.h"
+#include "ShutdownDeadline.h"
 #include "StallWatch.h"
 #include "Standby.h"
 #include "WitnessJournal.h"
@@ -1317,6 +1318,7 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     stopOrderPortOrExit(gateway);
+    const ShutdownDeadline deadline;   // on all that follows
     // The gateway's event thread is joined: main publishes the end of messages.
     // Events still queued in the gateway are not sent; the next start of day
     // resyncs every symbol.

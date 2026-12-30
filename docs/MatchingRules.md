@@ -1974,6 +1974,11 @@ bound to loopback unless configured otherwise. What the journal holds:
   a process crash loses nothing that was sent, and syncing on the thread that acknowledges
   orders is what Rule 13.6 avoids), or numbers sent after the store failed to write.
 
+The port serves 64 connections at a time and closes one past that. A connection has 5 seconds
+to log in, and 10 seconds to take the whole answer to each request; one that does not is closed,
+so that clients which connect and do nothing cannot keep subscribers out. The limits are per
+connection: one host may still hold every slot by logging in and staying.
+
 A re-request names a start and a count (at most 1024 are served per request). A SoupBinTCP
 Sequenced Data packet carries no sequence number, so the subscriber places each message by its
 position, and every answer is one run of consecutive numbers:

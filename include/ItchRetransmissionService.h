@@ -36,7 +36,9 @@
 #include "SoupBinTcpSession.h"
 #include "StopSignal.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -56,6 +58,10 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0  // macOS: SO_NOSIGPIPE is set per socket instead
+#endif
 
 namespace OrderMatcher {
 
@@ -89,6 +95,14 @@ constexpr size_t   ITCH_RETRANSMIT_MAX_CONNECTIONS  = 64;
 constexpr uint64_t ITCH_RETRANSMIT_REQS_PER_SEC     = 50;
 constexpr uint64_t ITCH_RETRANSMIT_REQ_BURST        = 200;
 
+// How long a connection may hold its slot without using it. The cap above made
+// the slots worth holding: with neither limit, that many clients that never
+// logged in, or stopped reading, shut every subscriber out of recovery.
+struct ItchRetransmitLimits {
+    uint64_t loginTimeoutMs = 5000;    // connect to Login Request
+    uint64_t sendTimeoutMs  = 10000;   // the whole answer to one re-request
+};
+
 // Synchronous helper: validate and parse a re-request payload from
 // the wire. Returns true on a well-formed request.
 struct ItchRetransmitRequest {
@@ -119,6 +133,8 @@ public:
     ItchRetransmissionService& operator=(const ItchRetransmissionService&) = delete;
 
     void setLoginValidator(LoginValidator v) { loginValidator_ = std::move(v); }
+
+    void setLimits(ItchRetransmitLimits limits) { limits_ = limits; }   // before start()
 
     // The IPv4 address start() listens on. Loopback by default: it bound every
     // interface (INADDR_ANY), so a host's re-request port was open to any
@@ -185,6 +201,7 @@ public:
     uint64_t requestsThrottled()      const { return requestsThrottled_.load(); }
     uint64_t requestsAgedOut()        const { return requestsAgedOut_.load(); }
     uint64_t connectionsRejected()    const { return connectionsRejected_.load(); }
+    uint64_t connectionsDropped()     const { return connectionsDropped_.load(); }   // over a limit
     size_t   activeConnections()      const { return activeConnections_.load(); }
 
 private:
@@ -252,10 +269,48 @@ private:
         }
     }
 
+    using Clock = std::chrono::steady_clock;
+
+    static bool wouldBlock() { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
+
+    // Send all of `bytes` by `by`, or fail. stop() shuts the socket down, which
+    // ends the wait.
+    static bool sendBy(int fd, std::string_view bytes, Clock::time_point by) {
+        while (!bytes.empty()) {
+            const ssize_t n = ::send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL);
+            if (n > 0) {
+                bytes.remove_prefix(static_cast<size_t>(n));
+                continue;
+            }
+            if (n == 0 || !wouldBlock()) return false;
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(by - Clock::now()).count();
+            if (left <= 0) return false;
+            pollfd p{fd, POLLOUT, 0};
+            ::poll(&p, 1, static_cast<int>(std::min<long long>(left, 1000)));
+        }
+        return true;
+    }
+
+    void drop(const char* event) {
+        ++connectionsDropped_;
+        obSink().log(obEvent(event, LogSeverity::Warn));
+    }
+
     void connectionLoop(int fd) {
+#ifdef SO_NOSIGPIPE
+        const int one = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+        // Non-blocking, so sendBy's deadline can hold.
+        ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+        const std::chrono::milliseconds sendLimit(limits_.sendTimeoutMs);
+        const Clock::time_point loginBy =
+            Clock::now() + std::chrono::milliseconds(limits_.loginTimeoutMs);
+        Clock::time_point sendDeadline = Clock::now() + sendLimit;
+        bool sendFailed = false;   // nothing more is sent, and the loop below ends
         auto soup = std::make_shared<SoupBinTcpSession>(
-            [fd](std::string_view bytes) {
-                ::send(fd, bytes.data(), bytes.size(), 0);
+            [&](std::string_view bytes) {
+                sendFailed = sendFailed || !sendBy(fd, bytes, sendDeadline);
             },
             serverSession_);
         // Always enforce that a re-request names THIS service's session
@@ -285,8 +340,10 @@ private:
 
         soup->setOnAppPayload(
             [journalPtr, requestsCtr, messagesCtr, throttledCtr, agedOutCtr,
-             budget, soupWeak]
+             budget, soupWeak, sendLimit, &sendDeadline, &sendFailed]
             (const uint8_t* p, size_t n, bool /*sequenced*/) {
+                if (sendFailed) return;
+                sendDeadline = Clock::now() + sendLimit;   // for the whole answer
                 ItchRetransmitRequest req;
                 if (!parseRetransmitRequest(p, n, req)) return;
                 ++*requestsCtr;
@@ -359,6 +416,10 @@ private:
         constexpr int kPollTimeoutMs = 100;
         std::vector<char> buf(4096);
         while (running_.load() && !soup->closed()) {
+            if (!soup->loggedIn() && Clock::now() >= loginBy) {
+                drop("itch_retransmit_no_login");
+                break;
+            }
             pollfd pfd{};
             pfd.fd = fd;
             pfd.events = POLLIN;
@@ -367,16 +428,22 @@ private:
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
             if (n < 0) break;
+            sendDeadline = Clock::now() + sendLimit;
             if (n > 0) {
                 if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) break;
                 if (pfd.revents & POLLIN) {
                     ssize_t r = ::recv(fd, buf.data(), buf.size(), 0);
+                    if (r < 0 && wouldBlock()) continue;
                     if (r <= 0) break;
                     if (!soup->feed(buf.data(),
                                     static_cast<size_t>(r), now)) break;
                 }
             }
             if (!soup->tick(now)) break;
+            if (sendFailed) {
+                drop("itch_retransmit_client_dropped");
+                break;
+            }
         }
 
         ::close(fd);
@@ -390,6 +457,7 @@ private:
     std::string              serverSession_;
     LoginValidator           loginValidator_;
     std::string              bindIp_{"127.0.0.1"};
+    ItchRetransmitLimits     limits_;
 
     std::atomic<bool>        running_{false};
     // ponytail: atomic — stop() writes -1 while acceptorLoop() reads it on
@@ -408,6 +476,7 @@ private:
     std::atomic<uint64_t>    requestsAgedOut_{0};
     std::atomic<size_t>      activeConnections_{0};
     std::atomic<uint64_t>    connectionsRejected_{0};
+    std::atomic<uint64_t>    connectionsDropped_{0};
     std::mutex               connsMutex_;
     std::unordered_set<int>  openFds_;
 

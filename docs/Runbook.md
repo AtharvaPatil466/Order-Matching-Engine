@@ -1201,7 +1201,12 @@ whichever copy of a number arrives first and drops the other
 (`MoldUDP64Subscriber` does, given both). On a gap it waits a moment for the
 other line's copy before it re-requests. Re-requests and snapshots serve both
 lines alike. `itchSendFailures` and `itchSendFailuresB` count what the host
-refused to send on each; loss beyond the host shows only at subscribers. Both
+refused to send on each; loss beyond the host shows only at subscribers. The
+engine never waits for a card: one that takes nothing fills its socket's buffer,
+after which its line loses datagrams, and those are counted there. The other line
+and the order port go on. The buffer asked for is 4 MiB, and Linux gives no more
+than `net.core.wmem_max`: raise that if a burst, such as a start of day of many
+orders, counts failures on a healthy card. Both
 lines leave one engine: they do not cover its failure (§10).
 
 **Which port is for what.** Subscribers take the live feed at `--itch-dest`.

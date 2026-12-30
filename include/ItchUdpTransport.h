@@ -153,7 +153,7 @@ public:
     size_t pendingCount() const { return mold_ ? mold_->pendingCount() : 0; }
     // On line A; line B's own are the two below.
     uint64_t datagramsSent() const { return a_.sent.load(std::memory_order_relaxed); }
-    // sendto() refusals (EMSGSIZE, ENOBUFS, unreachable...). The sequence the
+    // sendto() refusals (a full send buffer, EMSGSIZE, unreachable...). The sequence the
     // datagram carried is still consumed, so subscribers see a gap and recover
     // it from the retransmission journal.
     uint64_t sendFailures()  const { return a_.failed.load(std::memory_order_relaxed); }
@@ -180,6 +180,10 @@ private:
             if (!interfaceIp.empty() && ::inet_pton(AF_INET, interfaceIp.c_str(), &from) != 1) return false;
             fd = ::socket(AF_INET, SOCK_DGRAM, 0);
             if (fd < 0) return false;
+            // send() does not wait for room, so there should be some for a burst
+            // (a start of day). The host may allow less (Linux: net.core.wmem_max).
+            const int buffer = 4 << 20;
+            ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof buffer);
             // Harmless on unicast destinations.
             ::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
             if (!interfaceIp.empty() &&
@@ -193,8 +197,11 @@ private:
             if (fd >= 0) ::close(fd);
             fd = -1;
         }
+        // Never waits: the caller answers orders too, and sends on the other line.
+        // A card that takes nothing fills the buffer, and then costs its own line
+        // each datagram, as a loss does.
         void send(std::string_view bytes) {
-            const ssize_t n = ::sendto(fd, bytes.data(), bytes.size(), 0,
+            const ssize_t n = ::sendto(fd, bytes.data(), bytes.size(), MSG_DONTWAIT,
                                        reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
             (n == static_cast<ssize_t>(bytes.size()) ? sent : failed)
                 .fetch_add(1, std::memory_order_relaxed);

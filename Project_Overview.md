@@ -496,7 +496,7 @@ Open on this commit.
 - No conflated (top-of-book) feed.
 - The UDP re-request server answers whatever source address a request carries, so on a routable address it is an amplifier unless the network filters spoofed sources (MatchingRules Rule 13.8). What it sends is budgeted, 0.75 MB/s to one address and 3 MB/s in all, but a forger can use up a subscriber's budget or everybody's. It binds loopback by default. It has no "unavailable" answer: a range it does not hold gets nothing.
 - Without `--itch-store` the re-request window is the last 65536 messages of the engine life, in memory; with it the store is never trimmed (it grows with every message; Runbook §8) and starting a new session means removing it with the sequence file.
-- Both lines of the feed leave from one thread, A then B: a network card that makes the kernel hold a send on one holds the other, and the order port, with it. Two lines have run on loopback only, never on two real networks.
+- Both lines of the feed leave from one thread, A then B. A card that takes nothing costs its own line datagrams, which are counted, and holds neither the other line nor the order port (`scripts/two_line_feed_test.py`, in CI). That test's two networks are on one host: two lines have never run on two real ones.
 - `/orderbook_md` republishes a book only after the gateway dropped one of its reports: a reader lapped by the ring has no snapshot to ask for, and a republished snapshot carries no last trade.
 - The scheduled-transition case of `OrderEngineItchFeedTest` runs on a test-only build of the same `main.cpp` with a fixed session clock; the shipped binary's own clock is not exercised end to end.
 
@@ -516,7 +516,6 @@ Open on this commit.
 **Performance and measurement**
 - One benchmark run, on a shared hosted VM (§5): no bare-metal run, and no before-and-after on one machine for this round's changes.
 - The A/B gate times five workloads (adds; adds and cancels; two 8,000-order queues; an ITCH publisher on the book; a journal under group commit, its file in memory) on one symbol and one thread. None times the async path, the order port or a disk, and the deep queues' P99 is held only to +100%, because it moves by up to 45% on unchanged code.
-- `bench_x86.sh`'s handling of a VM with `perf` but no hardware counters has not run on x86: the one run's VM had counters.
 - The `perf` counters in that run are whole-process totals for one path each (`perf-prod-*.txt`), which include order generation and warm-up; no per-order figure is derived from them.
 - Running all HonestBenchmark paths in one process has an order effect; `--only` runs one path per process.
 

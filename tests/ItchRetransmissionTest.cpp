@@ -356,12 +356,14 @@ void test_ServiceRefusesConnectionsPastTheCap() {
     } END
 }
 
-// Waits up to five seconds for every connection to be let go.
-bool allSlotsFree(const ItchRetransmissionService& svc) {
+// Waits up to five seconds for `count` connections to be dropped and every slot
+// let go. The count too: a client still in the accept queue holds no slot yet.
+bool allDropped(const ItchRetransmissionService& svc, uint64_t count) {
+    const auto done = [&] { return svc.connectionsDropped() == count && svc.activeConnections() == 0; };
     const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (svc.activeConnections() != 0 && std::chrono::steady_clock::now() < by)
+    while (!done() && std::chrono::steady_clock::now() < by)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    return svc.activeConnections() == 0;
+    return done();
 }
 
 // Clients that connect and never log in held every slot for good, so no
@@ -371,12 +373,14 @@ void test_ServiceDropsConnectionsThatNeverLogIn() {
         MoldPacketJournal j;
         ItchRetransmissionService svc(j, "REPLAY");
         svc.setLimits({.loginTimeoutMs = 1000, .sendTimeoutMs = 10000});
-        CHECK(svc.start(0));
+        // Room for all of them: Linux has a client past the accept queue try
+        // again after a second, by when the first have been dropped.
+        CHECK(svc.start(0, /*backlog=*/2 * ITCH_RETRANSMIT_MAX_CONNECTIONS));
         std::vector<int> silent;
         for (size_t i = 0; i < ITCH_RETRANSMIT_MAX_CONNECTIONS; ++i)
             silent.push_back(tcpConnect(svc.boundPort()));
 
-        const bool freed = allSlotsFree(svc);
+        const bool freed = allDropped(svc, ITCH_RETRANSMIT_MAX_CONNECTIONS);
         const int fd = tcpConnect(svc.boundPort());
         const auto login = buildLogin("SUB", "PASS");
         const bool sent = sendAll(fd, login.data(), login.size());
@@ -386,7 +390,6 @@ void test_ServiceDropsConnectionsThatNeverLogIn() {
         for (const int s : silent) ::close(s);
         svc.stop();
         CHECK(freed);
-        CHECK(svc.connectionsDropped() == ITCH_RETRANSMIT_MAX_CONNECTIONS);
         CHECK(sent && ack.size() > 2 && ack[2] == SOUP_PT_LOGIN_ACCEPTED);
     } END
 }
@@ -414,11 +417,10 @@ void test_ServiceDropsASubscriberThatStopsReading() {
         // A megabyte each: more than the socket buffers hold.
         for (int i = 0; i < 50; ++i) CHECK(sendAll(fd, req, sizeof(req)));
 
-        const bool freed = allSlotsFree(svc);
+        const bool freed = allDropped(svc, 1);
         ::close(fd);
         svc.stop();
         CHECK(freed);
-        CHECK(svc.connectionsDropped() == 1);
     } END
 }
 

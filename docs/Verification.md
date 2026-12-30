@@ -150,6 +150,17 @@ The depth of the complete state graph search is 17.
 Finished in 06min 04s   (exit 0)
 ```
 
+The same bound with `MaxQty = 3` was run once, the same day and on the same kind
+of runner; at 47 minutes it is too long for every push:
+
+```
+690294389 states generated, 236578393 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 18.
+Finished in 46min 47s   (exit 0)
+```
+
+TLC puts the chance that a hash collision hid a state from that run at 0.6 to 1%.
+
 (2,732,033 is 5,876 more than the 2,726,157 quoted before: the terminal
 `AllDone` step that replaced `-deadlock` clears `lastTrade`, which adds one
 state per finished behaviour that ended on a fill.)
@@ -185,7 +196,8 @@ middle of a partially filled queue, a replace to the back with orders on both
 sides). `MatchingEngineDeepPrices.cfg` puts the fourth order against three that
 rest on two levels: a sweep through one level into a next that is two deep, and
 a replace between levels with others on both. Its quantities stop at 2, so one
-order fills two others at most there.
+order fills two others at most there; the one run at 3 also covers a sweep that
+empties a level two deep and goes on to the next.
 
 ### Trace validation (first cut)
 

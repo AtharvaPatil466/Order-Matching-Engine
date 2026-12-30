@@ -13,6 +13,7 @@
 #include "Metrics.h"
 #include "MultiplexListener.h"
 #include "ParticipantAuth.h"
+#include "QueuedLogSink.h"
 #include "QuorumCore.h"
 #include "ReplicationNode.h"
 #include "ReportRebuild.h"
@@ -120,6 +121,7 @@ void stopOrderPortOrExit(TcpGateway& gateway) {
     std::cerr << "[Engine] FATAL: a worker or the report store did not finish, most likely stuck in a "
                  "disk write. Exiting without a final checkpoint;\n"
                  "         the next start replays the journal (docs/Runbook.md §5)." << std::endl;
+    obSink().flush(kLogFlushLimit);
     std::_Exit(1);
 }
 
@@ -303,10 +305,12 @@ int main(int argc, char* argv[]) {
     // path, and a LogEvent heap-allocates per .kv(), which measures 5-8x on
     // matching latency. Turning logs on is an operator's decision; what was
     // wrong was that they could not make it.
-    static JsonStderrSink jsonSink;
+    QueuedLogSink* queuedLog = nullptr;
     const std::string logSink = cfg.getString("log_sink", "null");
     if (logSink == "stderr") {
-        setObSink(&jsonSink);
+        queuedLog = &QueuedLogSink::create();
+        setObSink(queuedLog);
+        std::atexit([] { obSink().flush(kLogFlushLimit); });   // main returns in many places
         std::cout << "[Log] Structured sink: stderr (JSON)\n";
     } else if (logSink != "null" && !logSink.empty()) {
         std::cerr << "[Log] WARNING: unknown log_sink '" << logSink
@@ -983,6 +987,7 @@ int main(int argc, char* argv[]) {
                     [&gateway] { return gateway.booksAwaitingResync(); });
     // Report streams (lane dropcopy); 0 without --report-store. Failed: 1 once
     // the store stopped taking reports (disk full); Runbook §4.
+    if (queuedLog) admin.addMetric("logLinesDropped", [queuedLog] { return queuedLog->dropped(); });
     admin.addMetric("gatewayReportsStored", [&gateway] { return gateway.reportsStored(); });
     admin.addMetric("gatewayReportStoreBytes", [&gateway] { return gateway.reportStoreBytes(); });
     admin.addMetric("gatewayReportStoreFailed",

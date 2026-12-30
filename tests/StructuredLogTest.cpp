@@ -15,12 +15,15 @@
 #include "MatchingEngine.h"
 #include "Metrics.h"
 #include "OrderBook.h"
+#include "QueuedLogSink.h"
 #include "StructuredLog.h"
 
 #include <cassert>
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include <unistd.h>
 
@@ -243,6 +246,52 @@ std::string captureJsonLine(const LogEvent& e) {
     return out;
 }
 
+// Two threads log into a pipe nobody reads until lines are dropped: neither waits.
+// Read at last, the pipe has every line that was not dropped, whole, and is told
+// how many were.
+void test_queued_sink_never_waits_and_counts_what_it_drops() {
+    int fds[2];
+    assert(::pipe(fds) == 0);
+    QueuedLogSink& sink = QueuedLogSink::create(fds[1]);
+    constexpr int kEach = 60'000;   // of 100 bytes: more than the queue, the batch and the pipe
+    const std::string value(60, 'x');
+    const auto logAll = [&](const char* name) {
+        for (int i = 0; i < kEach; ++i) sink.log(obEvent(name).kv("v", value));
+    };
+    std::thread other(logAll, "b");
+    logAll("a");
+    other.join();
+    const uint64_t dropped = sink.dropped();
+    assert(dropped > 0 && "the queue has an end");
+    sink.flush(std::chrono::milliseconds(50));   // returns, though nobody reads
+
+    const auto lineOf = [&](const char* name) { return jsonLogLine(obEvent(name).kv("v", value)); };
+    const std::string a = lineOf("a"), b = lineOf("b");
+    uint64_t whole = 0, told = 0;
+    std::string rest;
+    char buf[65536];
+    while (whole + told < 2 * uint64_t{kEach}) {
+        const ssize_t n = ::read(fds[0], buf, sizeof buf);
+        assert(n > 0);
+        rest.append(buf, static_cast<size_t>(n));
+        size_t from = 0;
+        for (size_t end; (end = rest.find('\n', from)) != std::string::npos; from = end + 1) {
+            const std::string line = rest.substr(from, end + 1 - from);
+            const std::string key = "\"event\":\"log_lines_dropped\",\"lines\":\"";
+            if (const size_t at = line.find(key); at != std::string::npos) {
+                told += std::stoull(line.substr(at + key.size()));
+            } else {
+                assert((line == a || line == b) && "a line is whole");
+                ++whole;
+            }
+        }
+        rest.erase(0, from);
+    }
+    assert(told == dropped && sink.dropped() == dropped);
+    sink.flush(std::chrono::seconds(10));
+    ::close(fds[0]);   // the sink lives on, idle, with the other end
+}
+
 void test_json_sink_shape() {
     assert(captureJsonLine(obEvent("trade").kv("price", 1000ll)) ==
            "{\"severity\":\"info\",\"event\":\"trade\",\"price\":\"1000\"}\n");
@@ -298,6 +347,7 @@ int main() {
     test_json_sink_escapes_wire_supplied_values();
     test_json_sink_escapes_backslash_and_control_bytes();
     test_no_events_after_unset();
+    test_queued_sink_never_waits_and_counts_what_it_drops();
     std::puts("StructuredLogTest passed");
     return 0;
 }

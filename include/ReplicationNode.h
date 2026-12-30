@@ -83,6 +83,7 @@ public:
             std::cerr << "[Replication] This node lacked records that the primary has no more, and now has the\n"
                          "              primary's files. This process stops; start it again (exit code "
                       << kRestartExitCode << ")\n              and it goes on from them." << std::endl;
+            obSink().flush(kLogFlushLimit);
             std::_Exit(kRestartExitCode);   // nothing in memory may reach the new files
         };
         options.syncJournal = [&engine] { engine.syncDurableIndex(); };

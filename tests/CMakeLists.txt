@@ -580,6 +580,10 @@ enable_assertions(StructuredLogTest)
 add_test(NAME StructuredLogTest COMMAND StructuredLogTest)
 set_tests_properties(StructuredLogTest PROPERTIES TIMEOUT 30
                      LABELS "project;ops")
+# A log nobody reads must not stop the shipped binary from trading.
+add_test(NAME EngineStuckLogTest
+         COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/engine_stuck_log.py $<TARGET_FILE:OrderEngine>)
+set_tests_properties(EngineStuckLogTest PROPERTIES TIMEOUT 120 LABELS "project;ops;integration")
 
 # Snapshot consistency under concurrent writes
 add_executable(SnapshotConsistencyTest SnapshotConsistencyTest.cpp)

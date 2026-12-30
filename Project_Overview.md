@@ -510,6 +510,7 @@ Open on this commit.
 - TLS 1.0 and 1.1 are refused by the config's `sslVersionMin` and also by Ubuntu 24.04's OpenSSL defaults, so the test of that half would pass without the config line; the cipher half is the config's alone.
 
 **Configuration and deployment**
+- The structured log is written by a thread of its own, so a log nobody reads does not hold trading. The plain-text lines are written by the thread that prints them: with stdout or stderr stuck, the main loop (alerts, reloads, the stop) and an admin control's `[Controls]` line wait for it.
 - Per-instrument tick and lot sizes are not supported (fixed 0.0001 tick).
 - CI's compose job hears the ITCH feed by multicast on the compose network, over a stop and a start, and recovers it from the re-request and snapshot ports. All of it is on one host: Docker's bridge does not carry the group to another.
 

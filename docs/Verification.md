@@ -1,6 +1,6 @@
 # TLA+ Verification Report
 
-> **MatchingEngine.tla** (continuous price-time matching with STP, modify and replace): zero violations at `MatchingEngine.cfg` — 6,982,213 states generated, 2,732,033 distinct, depth 14, complete — and at `MatchingEngineDeep.cfg`, where a fill reaches a level three deep — 29,037,117 generated, 10,637,301 distinct, depth 18, complete · each of the eight broken variants fails with the counterexample its injected bug should produce · checked by CI on every push (`.github/workflows/tla.yml`) <!-- claim:tla-matching-engine -->
+> **MatchingEngine.tla** (continuous price-time matching with STP, modify and replace): zero violations at `MatchingEngine.cfg` — 6,982,213 states generated, 2,732,033 distinct, depth 14, complete — and at `MatchingEngineDeep.cfg`, where a fill reaches a level three deep — 29,037,117 generated, 10,637,301 distinct, depth 18, complete — and at `MatchingEngineDeepPrices.cfg`, four orders at two prices with quantities to 2 — 57,474,649 generated, 24,811,017 distinct, depth 17, complete · each of the eight broken variants fails with the counterexample its injected bug should produce · checked by CI on every push (`.github/workflows/tla.yml`) <!-- claim:tla-matching-engine -->
 
 > **Auction.tla** (session state machine through the enforced transition table): zero violations at `Auction.cfg`, `NoReopenAfterClose` included — 478,401 states generated, 199,348 distinct · four broken cfgs fail as required · 2026-10-22 <!-- claim:tla-auction -->
 
@@ -138,6 +138,29 @@ The depth of the complete state graph search is 18.
 Finished in 01min 54s   (exit 0)
 ```
 
+And one from 2026-12-30, with the `v1.7.4` jar on a GitHub-hosted runner:
+
+```
+MatchingEngineDeepPrices.cfg
+CONSTANTS MaxOrders = 4, MaxReplaces = 1, Participants = {1, 2},
+          Prices = {100, 200}, MaxQty = 2, BUG = "none"
+Model checking completed. No error has been found.
+57474649 states generated, 24811017 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 17.
+Finished in 06min 04s   (exit 0)
+```
+
+The same bound with `MaxQty = 3` was run once, the same day and on the same kind
+of runner; at 47 minutes it is too long for every push:
+
+```
+690294389 states generated, 236578393 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 18.
+Finished in 46min 47s   (exit 0)
+```
+
+TLC puts the chance that a hash collision hid a state from that run at 0.6 to 1%.
+
 (2,732,033 is 5,876 more than the 2,726,157 quoted before: the terminal
 `AllDone` step that replaced `-deadlock` clears `lastTrade`, which adds one
 state per finished behaviour that ended on a fill.)
@@ -170,9 +193,11 @@ fill path that only shows with two orders behind the one filled, such as
 found only at `MatchingEngineDeep.cfg`: one price and four orders, so three
 rest and a fourth sweeps them (a 3-lot through three 1-lots, a fill in the
 middle of a partially filled queue, a replace to the back with orders on both
-sides). Price priority across levels stays `MatchingEngine.cfg`'s job. A
-two-price, four-order bound was not run: one price at four orders already
-takes two minutes.
+sides). `MatchingEngineDeepPrices.cfg` puts the fourth order against three that
+rest on two levels: a sweep through one level into a next that is two deep, and
+a replace between levels with others on both. Its quantities stop at 2, so one
+order fills two others at most there; the one run at 3 also covers a sweep that
+empties a level two deep and goes on to the next.
 
 ### Trace validation (first cut)
 
@@ -245,7 +270,8 @@ were deleted with them.
   guard is in the spec, so the spec could not have found FORMAL-1 and cannot
   show it stays fixed; that evidence is the test.
 - Anything at scale: 2 participants, 2 prices, quantities 1–3, 3 orders and 1
-  replace per behaviour (4 orders at one price in `MatchingEngineDeep.cfg`).
+  replace per behaviour (4 orders at one price in `MatchingEngineDeep.cfg`, and at two prices with
+  quantities 1–2 in `MatchingEngineDeepPrices.cfg`).
 - Anything about the parts listed under "Not modelled" above.
 
 ## Auction.tla
@@ -442,6 +468,7 @@ Its self-test (in `tla.yml`) takes a hand-written run with a deposed primary, a 
 | `spec/MatchingEngine.tla` | Continuous price-time matching with STP, Modify and Replace (section above) |
 | `spec/MatchingEngine.cfg` | The bounds CI checks (MaxOrders=3, MaxReplaces=1) |
 | `spec/MatchingEngineDeep.cfg` | One price, MaxOrders=4: a fill reaches a level three deep |
+| `spec/MatchingEngineDeepPrices.cfg` | Two prices, MaxOrders=4, MaxQty=2: three orders rest on two levels when a fourth arrives |
 | `spec/MatchingEngineDeepBrokenSwap.cfg` | A fill swap-erases: fails at the deep bound, passes at `MatchingEngine.cfg` |
 | `spec/TraceMatchingEngine.tla` | Trace validation: `MatchingEngine.tla` constrained to follow a recorded C++ trace (`tests/TraceValidationTest.cpp`) |
 | `spec/MatchingEngineBroken*.cfg` | Seven non-vacuity variants, one injected bug each; CI requires each to fail on its property |

@@ -31,7 +31,8 @@ name: TLA+ Model Checking
 #
 # MatchingEngine.tla is checked at MatchingEngine.cfg (about a minute) and at
 # MatchingEngineDeep.cfg (one price, four orders: a fill reaches a level
-# three deep; about two minutes), and each of its eight broken variants must
+# three deep; about two minutes) and, in a job of its own, at
+# MatchingEngineDeepPrices.cfg (two prices, four orders), and each of its eight broken variants must
 # fail with the counterexample its injected bug produces;
 # MatchingEngineDeepBrokenSwap.cfg's bug passes at MatchingEngine.cfg.
 #
@@ -60,6 +61,24 @@ on:
   pull_request:
 
 jobs:
+  # A runner of its own: about six minutes beside the rest's twelve.
+  tlc-two-price:
+    name: TLC MatchingEngine, four orders at two prices
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Check MatchingEngine at MatchingEngineDeepPrices.cfg
+        working-directory: spec
+        run: ./check.sh MatchingEngine MatchingEngineDeepPrices.cfg
+
   tlc:
     name: TLC model checking
     runs-on: ubuntu-24.04

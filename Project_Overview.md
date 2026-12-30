@@ -180,7 +180,7 @@ What that leaves:
 **Coverage** of the match path was measured once, by the review on `main`: about 95% of `OrderBook.cpp` lines and 86% of its branches. It has not been measured on this branch.
 
 **TLA+.** Eight specifications, checked by TLC at small bounds; `docs/Verification.md` gives each one's properties, bounds and the code it models. `spec/check.sh` now checks for deadlock (it used to disable that for every spec) and pins the TLC jar by hash.
-- `MatchingEngine.tla`: price-time matching with STP, modify and replace; 2,732,033 distinct states at `MatchingEngine.cfg` (three orders) and 10,637,301 at `MatchingEngineDeep.cfg` (four orders at one price, so a fill reaches a level three deep). Eight broken configurations must fail. <!-- claim:tla-matching-engine -->
+- `MatchingEngine.tla`: price-time matching with STP, modify and replace; 2,732,033 distinct states at `MatchingEngine.cfg` (three orders) and 10,637,301 at `MatchingEngineDeep.cfg` (four orders at one price, so a fill reaches a level three deep), and 24,811,017 at `MatchingEngineDeepPrices.cfg` (four orders at two prices, quantities to 2). Eight broken configurations must fail. <!-- claim:tla-matching-engine -->
 - `Auction.tla` (199,348 distinct), `MpscQueue` (3,672), `EngineConsumer` (323), `SnapshotLocked` (221,140). <!-- claim:tla-concurrency-specs --> The queue property is "nothing invented or duplicated, per-producer FIFO, everything consumed" under sequentially consistent interleavings, not linearizability; the C++ uses weaker atomics. `MpscQueueBroken.cfg` (a slot published before it is written) must fail.
 - `Oco` (198) and `Risk` (800) model library code the binary never calls. <!-- claim:tla-small-specs -->
 - `ReplicatedJournal` models the replicated journal of `docs/HighAvailability.md`, which runs with `--peers` and whose traces from the chaos runs TLC checks against it: one primary per term, one acker per term, every acked record durable on a quorum and held by every later primary, nothing a deposed primary writes acked in its term, resynced replicas a prefix of the primary. A broken configuration per finding of the deleted replication's audit, and one that commits an older term's record by counting replicas, must fail on its property, and three witnesses must fail too, so promotion, acks after it, a deposed primary's writes and a resync that cuts a suffix are all reached; the deleted `Replication.tla` passed only because its backup could never promote. <!-- claim:tla-replicated-journal -->
@@ -313,7 +313,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 2. The auction self-cross and the replace/breaker interaction are covered by tests and stated as outside the specs, not modelled.
 3. Traces are a TLA+ module, not JSON.
 4. `check.sh` pins the TLC jar's hash.
-5. `MatchingEngineDeep` uses one price; price priority across levels stays with `MatchingEngine.cfg`.
+5. `MatchingEngineDeep` uses one price; price priority across levels is checked at `MatchingEngine.cfg` and `MatchingEngineDeepPrices.cfg`.
 
 **Lane tls**
 1. TLS terminates in a stunnel sidecar (`deploy/tls`) in front of a loopback order port; the engine links no TLS library. Native TLS would put OpenSSL's code and its CVE cadence inside the matching process for one port a sidecar already covers; the cost is a second process and a measured round-trip increase.
@@ -520,7 +520,6 @@ Open on this commit.
 - Running all HonestBenchmark paths in one process has an order effect; `--only` runs one path per process.
 
 **Formal methods**
-- The two-price, four-order `MatchingEngine` bound has not been run.
 - Trace validation is sampled, limited to limit orders and their amendments, and drives `OrderBook` only.
 
 **High availability (lane ha)**

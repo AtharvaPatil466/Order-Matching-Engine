@@ -2334,6 +2334,7 @@ missing" is UDP on loopback, which may drop under load, and is not judged.
 | 2026-12-24, planned for 24.5 h | dde8052, Linux container on an Apple laptop, 200 requests/s | **Cut short at 17.6 h, no verdict:** the laptop shut down. Until then 12.6 million requests, no error, no loss counter above 0, and four kill -9 restarts with no acked order's report lost. The end-of-run checks never ran |
 | 2026-12-25, planned for 24.5 h | c325840, the same laptop, 100 requests/s, no session schedule | **Cut short at 11.0 h, no verdict:** the laptop's battery ran out. Until then 3.9 million requests, no error, no loss counter above 0, no ITCH gap, and two kill -9 restarts (order port ready in 0.3 and 0.4 s) with no acked order's report lost. RSS rose from 60 to 76 MB, no more than the report store's index needs (4 bytes a report). The container's clock jumped 13 h during the warm-up, and other tests on the laptop loaded it for a few minutes. The end-of-run checks never ran |
 | 2026-12-28, planned for 24.5 h | 2e06b1d, the same laptop, 100 requests/s, no session schedule | **Cut short at 8.1 h, no verdict:** the container host was shut down, in order, for a reason not found. Until then 2.9 million requests, no error, and two kill -9 restarts (order port ready in 0.2 and 0.4 s) with no acked order's report lost. RSS rose from 58 to 70 MB. The end-of-run checks never ran |
+| 2026-12-29, planned for 24.5 h | b8f60be, the same laptop, 100 requests/s, no session schedule | **Cut short at 21.6 h, no verdict:** the laptop went down with its battery empty. Until then 7.8 million requests, no error, no loss counter above 0, no ITCH gap, and five kill -9 restarts (order port ready in 0.3 to 1.3 s) with no acked order's report lost. RSS rose from 60 to 92 MB, about what the report store's index needs (4 bytes a report). The end-of-run checks never ran |
 
 No run has reached 24 hours yet.
 
@@ -2342,7 +2343,10 @@ After the first shutdown a copy of the files was opened with `c325840`: it repla
 refused. That is one unplanned stop, not a power-cut test: what the clients had
 last been told was not kept, so nothing was compared with it. A copy of the
 second run's files recovered the same way: 9,376 of 9,376 records, 4,408,745
-reports held, a clean stop after.
+reports held, a clean stop after. A copy of the fourth run's files, opened on macOS
+with a later build (8848892), replayed 132,908 of 132,908 records. It made one report
+again from the journal, cancelled the 181 timed orders that had expired while the
+laptop was off, stopped cleanly, and showed the same books after a second start.
 
 **How long a restart takes** grows with the stores, because it reads and checks
 every record in them. The first run's files (5.1 GB of reports, 1.0 GB of ITCH) took

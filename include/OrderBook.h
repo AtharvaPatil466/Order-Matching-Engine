@@ -497,10 +497,10 @@ public:
     // it has been there for the dwell, measured on the CALLER's clock: the
     // first call after the book entered the state starts it. The engine's
     // periodic expiry hook calls this on the owning thread and reopens a due
-    // book through a journaled state change. The dwell clock is not
-    // journaled: after a restart into a volatility auction it starts again at
-    // the first tick. Default 5 minutes, or `volatility_auction_dwell_ms`.
-    bool volatilityAuctionDue(uint64_t now);
+    // book through a journaled state change. `record` is
+    // called before the clock starts, so a restart keeps it; refused, it does
+    // not start. Default 5 minutes, or `volatility_auction_dwell_ms`.
+    bool volatilityAuctionDue(uint64_t now, RecordFn record = {});
     void setVolatilityAuctionDwellNs(uint64_t ns) { volatilityDwellNs_ = ns; }
     uint64_t getVolatilityAuctionDwellNs() const { return volatilityDwellNs_; }
 

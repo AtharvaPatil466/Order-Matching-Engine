@@ -3927,10 +3927,11 @@ AuctionResult OrderBook::computeAuctionState() const {
     return discoverUncrossPrice();
 }
 
-bool OrderBook::volatilityAuctionDue(uint64_t now) {
+bool OrderBook::volatilityAuctionDue(uint64_t now, RecordFn record) {
     std::unique_lock<std::mutex> lock(bookLock_);
     if (tradingState_ != TradingState::VolatilityAuction) return false;
     if (!volatilityClockStarted_) {
+        if (record && !record()) return false;
         volatilityClockStarted_ = true;
         volatilityClockStart_ = now;
     }

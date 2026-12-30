@@ -620,7 +620,8 @@ history. What it keeps:
   reference price (the circuit breaker's), so a restored book trips and crosses
   as the one that wrote it would have;
 - per book, when a volatility auction's dwell started, so a restart reopens
-  it when the live book would have;
+  it when the live book would have. The start is also journaled when it
+  happens, so a restart from the plain journal does too;
 - the engine-wide kill switch (`setKillSwitch`) while it is engaged. Each
   engage and release is also journaled when it happens, so any restart, from
   a checkpoint or from the plain journal, comes back with the switch as it was;

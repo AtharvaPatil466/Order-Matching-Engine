@@ -342,6 +342,16 @@ inline bool countersVolatilityClock(const JournalEntry& e, uint64_t& start) {
     return true;
 }
 
+// The start itself is recorded when it happens, so that a journal with no
+// checkpoint since has it too: a Counters record like the graduated kill's (what
+// an older reader skips) with this mark in newQty, the book in symbolId and the
+// start in displayQty as above.
+inline constexpr Quantity VOLATILITY_CLOCK_MARK = 0x564F4C434C4F434BULL;  // "VOLCLOCK"
+inline bool countersClockStart(const JournalEntry& e, uint64_t& start) {
+    return e.orderId == 0 && e.participantId == 0 && e.quantity == 0 &&
+           e.newQty == VOLATILITY_CLOCK_MARK && countersVolatilityClock(e, start);
+}
+
 // And, when hidden is set, the low end of the price band the book anchored
 // on its first resting order (no configured band) in stopPrice (JOURNAL-2).
 inline bool countersAnchoredRange(const JournalEntry& e, Price& minPrice) {
@@ -656,6 +666,16 @@ public:
         entry.symbolId = symbolId;
         entry.minQty = participant;
         entry.price = std::bit_cast<Price>(fraction);
+        appendEntry(entry);
+    }
+
+    void logVolatilityClock(SymbolId symbolId, uint64_t start) {
+        JournalEntry entry{};
+        entry.entryType = JournalEntry::Type::Counters;
+        entry.timestamp = now();
+        entry.newQty = VOLATILITY_CLOCK_MARK;
+        entry.displayQty = start + 1;
+        entry.symbolId = symbolId;
         appendEntry(entry);
     }
 

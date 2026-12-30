@@ -2167,8 +2167,9 @@ include their effect, and the participants' report streams carry the trades.
 With `--itch-dest-b` each datagram is sent to both destinations, line A then line B, with the
 same bytes: data, heartbeats and End of Session. There is one sequence, so a subscriber feeds
 both lines into one, applies the first copy of each number and drops the second as a duplicate;
-it has a gap only where both lines lost the same number. A line that refuses a datagram counts
-it (`itchSendFailures`, `itchSendFailuresB`) and does not keep it from the other.
+it has a gap only where both lines lost the same number. A line that refuses a datagram, as one does
+whose send buffer is full, counts it (`itchSendFailures`, `itchSendFailuresB`) and neither keeps
+it from the other line nor makes the engine wait.
 
 ### Rule 13.14 — The venue's day is said by its own `S` events
 

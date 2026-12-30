@@ -356,6 +356,74 @@ void test_ServiceRefusesConnectionsPastTheCap() {
     } END
 }
 
+// Waits up to five seconds for `count` connections to be dropped and every slot
+// let go. The count too: a client still in the accept queue holds no slot yet.
+bool allDropped(const ItchRetransmissionService& svc, uint64_t count) {
+    const auto done = [&] { return svc.connectionsDropped() == count && svc.activeConnections() == 0; };
+    const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!done() && std::chrono::steady_clock::now() < by)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return done();
+}
+
+// Clients that connect and never log in held every slot for good, so no
+// subscriber could recover a gap.
+void test_ServiceDropsConnectionsThatNeverLogIn() {
+    TEST(ServiceDropsConnectionsThatNeverLogIn) {
+        MoldPacketJournal j;
+        ItchRetransmissionService svc(j, "REPLAY");
+        svc.setLimits({.loginTimeoutMs = 1000, .sendTimeoutMs = 10000});
+        // Room for all of them: Linux has a client past the accept queue try
+        // again after a second, by when the first have been dropped.
+        CHECK(svc.start(0, /*backlog=*/2 * ITCH_RETRANSMIT_MAX_CONNECTIONS));
+        std::vector<int> silent;
+        for (size_t i = 0; i < ITCH_RETRANSMIT_MAX_CONNECTIONS; ++i)
+            silent.push_back(tcpConnect(svc.boundPort()));
+
+        const bool freed = allDropped(svc, ITCH_RETRANSMIT_MAX_CONNECTIONS);
+        const int fd = tcpConnect(svc.boundPort());
+        const auto login = buildLogin("SUB", "PASS");
+        const bool sent = sendAll(fd, login.data(), login.size());
+        const auto ack = recvSoupPacket(fd);
+
+        ::close(fd);
+        for (const int s : silent) ::close(s);
+        svc.stop();
+        CHECK(freed);
+        CHECK(sent && ack.size() > 2 && ack[2] == SOUP_PT_LOGIN_ACCEPTED);
+    } END
+}
+
+// A subscriber that asks and stops reading held its thread in send() for good:
+// the idle check runs on that thread, so it never came.
+void test_ServiceDropsASubscriberThatStopsReading() {
+    TEST(ServiceDropsASubscriberThatStopsReading) {
+        const std::string message(1000, 'M');
+        MoldPacketJournal j;
+        for (uint64_t seq = 1; seq <= ITCH_RETRANSMIT_MAX_REPLAY; ++seq)
+            j.record(seq, message.data(), static_cast<uint16_t>(message.size()));
+        ItchRetransmissionService svc(j, "REPLAY");
+        svc.setLimits({.loginTimeoutMs = 5000, .sendTimeoutMs = 300});
+        CHECK(svc.start(0));
+
+        const int fd = tcpConnect(svc.boundPort());
+        const auto login = buildLogin("SUB", "PASS");
+        CHECK(sendAll(fd, login.data(), login.size()));
+        CHECK(!recvSoupPacket(fd).empty());
+        uint8_t inner[ITCH_RETRANSMIT_REQUEST_BYTES];
+        buildRetransmitRequest(inner, /*startSeq=*/1, /*count=*/0);
+        uint8_t req[3 + ITCH_RETRANSMIT_REQUEST_BYTES];
+        soupWriteEnvelope(req, SOUP_PT_UNSEQUENCED_DATA, inner, sizeof(inner));
+        // A megabyte each: more than the socket buffers hold.
+        for (int i = 0; i < 50; ++i) CHECK(sendAll(fd, req, sizeof(req)));
+
+        const bool freed = allDropped(svc, 1);
+        ::close(fd);
+        svc.stop();
+        CHECK(freed);
+    } END
+}
+
 // The thread vector used to grow by one entry per connection EVER accepted, so
 // a client reconnecting in a loop exhausted memory while never holding more
 // than one connection open. Finished threads are now reaped by the acceptor.
@@ -688,6 +756,8 @@ int main() {
     test_ServiceCapsOverSizedReplay();
     test_ServiceRefusesConnectionsPastTheCap();
     test_ServiceReapsFinishedConnectionThreads();
+    test_ServiceDropsConnectionsThatNeverLogIn();
+    test_ServiceDropsASubscriberThatStopsReading();
 
     std::cout << "\n" << tests_passed << " passed, "
               << tests_failed << " failed\n";

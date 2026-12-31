@@ -10,7 +10,8 @@
 //
 //   order-port        one session on one symbol and one worker, one request at a time
 //   order-port-async  four sessions, each on a symbol of its own, over two workers,
-//                     each keeping eight requests in flight: orders queue
+//                     each keeping eight requests in flight: orders queue. They
+//                     share a login, so each is also sent the reports of the others
 //
 // The journal is in memory where there is /dev/shm, so that this times our code and
 // not a disk. --dir puts it on one: not a gated workload, because on hosted runners
@@ -155,7 +156,8 @@ SessionResult drive(uint16_t port, const std::vector<OrderRequest>& flow, size_t
         if (!readFrame(c.fd(), f))
             return {{}, "no frame after " + std::to_string(answered) + " answers and " +
                             std::to_string(trades) + " of " + std::to_string(2 * iocs) + " fills"};
-        if (f.r.type == kTrade) ++trades;
+        // Every session hears the fills of all of them: they share their participants.
+        if (f.r.type == kTrade && f.r.trade.symbolId == flow[0].symbolId) ++trades;
         if (!f.isAnswer()) continue;
         const auto now = Clock::now();
         if (f.r.type != kAck || f.header.clientRequestId != answered)

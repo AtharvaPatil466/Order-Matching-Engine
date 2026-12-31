@@ -1201,6 +1201,9 @@ bool MatchingEngine::syncDurableIndex() {
 }
 
 void MatchingEngine::processRequest(size_t threadIndex, const OrderRequest& req) {
+    // DELIBERATE: 20 us on every order, to show that the latency gate catches it. Removed in the next commit.
+    for (const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(20);
+         std::chrono::steady_clock::now() < until;) {}
     // A halted journal writes nothing more, so nothing may move a book either:
     // a cancel, modify, replace, kill, session change or expiry queued before
     // the halt (or posted by the timer after it) would change the live book

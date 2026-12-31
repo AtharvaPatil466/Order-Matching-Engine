@@ -102,6 +102,9 @@ jobs:
       # builds, which is precisely how the previous gate ended up switched off.
       # Change this and the thresholds together, after re-measuring, or neither.
       BENCH_RUNS: 5
+      # The same for the order-port workloads, whose limits were measured at
+      # min-of-10: at min-of-5 identical builds differed by more than half.
+      ORDER_PATH_RUNS: 10
       # DeterministicBenchmark's workloads (its --help says what each is), each
       # compared with the same one of the merge base, never with another.
       # The order-port ones are OrderPathBenchmark's: a client of the OrderEngine
@@ -279,20 +282,24 @@ jobs:
               echo "The merge base's benchmark failed on ${workload} (exit ${rc})."
               exit 1
             fi
-            for run in $(seq 1 "${BENCH_RUNS}"); do
+            case "${workload}" in
+              order-port*) runs=${ORDER_PATH_RUNS} ;;
+              *) runs=${BENCH_RUNS} ;;
+            esac
+            for run in $(seq 1 "${runs}"); do
               run_once "${GITHUB_WORKSPACE}" head "${run}" "${workload}"
               run_once /tmp/base base "${run}" "${workload}"
             done
 
-            # Both sides must have produced exactly BENCH_RUNS files. The binary
+            # Both sides must have produced exactly that many files. The binary
             # exits non-zero if it cannot write its JSON, but assert the count
             # anyway: a partial run that dropped two files on one side would
             # otherwise silently shrink the set that side's minimum is taken
             # over, biasing it slower with no warning anywhere in the log.
             for side in head base; do
               found=$(find "results/${workload}" -name "${side}-*.json" | wc -l)
-              if [ "${found}" -ne "${BENCH_RUNS}" ]; then
-                echo "${workload}: expected ${BENCH_RUNS} ${side} result files, found ${found}."
+              if [ "${found}" -ne "${runs}" ]; then
+                echo "${workload}: expected ${runs} ${side} result files, found ${found}."
                 exit 1
               fi
             done

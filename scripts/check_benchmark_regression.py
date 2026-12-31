@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Compare DeterministicBenchmark runs and fail the build on a latency regression.
+"""Compare DeterministicBenchmark or OrderPathBenchmark runs and fail the build on a
+latency regression.
 
 Both sides are measured on the SAME CI runner inside the SAME job (see
 .github/workflows/benchmark-gate.yml), so the delta reflects the code change and
@@ -80,9 +81,37 @@ DEFAULT_GATES = {
 # write is smaller) and the mean by +28% to +93%. A commit per record moved p50 by
 # +346% or more, a copy of the batch at each append by +48% or more. One more
 # checksum per record (p50 +3% to +9%) passes.
+#
+# order-port and order-port-async time the OrderEngine binary from a client
+# (benchmarks/OrderPathBenchmark.cpp), and are compared by min-of-10
+# (ORDER_PATH_RUNS in the workflow). Measured on 2026-12-31 on 24 hosted runners,
+# 12 each, 40 interleaved pairs of two separate builds of one commit: the worst
+# false delta over every ten consecutive pairs, either side as the base.
+#
+#                            p50       p90       p99
+#     order-port    AMD      +7.2%     +4.6%     +6.2%
+#                   Intel    +8.8%    +19.9%    +19.9%
+#     order-port-   AMD      +3.8%     +3.2%     +8.0%
+#       async       Intel   +33.4%     +3.8%     +8.9%
+#
+# The Intel rows are a Xeon 6975P-C (and one Platinum 8573C), on which a run is now
+# and then much faster than its neighbours; min-of-5 there was off by up to +33%
+# and +52%. order-port-async's p50 cannot be gated even at min-of-10, so it is
+# reported and its p90 is gated instead.
+#
+# What these limits see: a spin added to each order in the worker, on 6 runners. 20 us
+# moved order-port's p50 by +26% or more and order-port-async's p90 by +13% or
+# more, so it fails on each of them. 5 us or less can pass, and 10 us on some machines.
+#
+# The journal on the runner's real disk was measured too (4 runners) and is not a
+# workload: min-of-5 was off by up to +31% at p50 and +29% at p99.
+#
+# A limit of None is printed and never fails.
 WORKLOAD_GATES = {
     "deep-level": {"p50": 10.0, "p99": 100.0},
     "journaled": {"p50": 10.0, "p99": 25.0, "mean": 15.0},
+    "order-port": {"p50": 15.0, "p99": 30.0},
+    "order-port-async": {"p50": None, "p90": 10.0, "p99": 25.0},
 }
 
 # The workload identity of a run. Both sides must agree on all five, or the
@@ -216,7 +245,7 @@ def tsc_ratio_of(runs: list[tuple[str, dict]], side: str) -> float:
 
 
 def compare(base_paths: list[str], head_paths: list[str],
-            gates: dict[str, float] | None = None) -> int:
+            gates: dict[str, float | None] | None = None) -> int:
     """Print a per-metric comparison. Return 0 if all pass, 1 if any regressed."""
     # Parse each file once, up front. Every question below is answered from
     # these two lists rather than by re-reading the files per question.
@@ -247,6 +276,10 @@ def compare(base_paths: list[str], head_paths: list[str],
         base = min_metric(base_runs, metric)
         head = min_metric(head_runs, metric)
         delta_pct = ((head - base) / base) * 100.0
+        if threshold_pct is None:
+            print(f"{metric:>6}: base {base:9.1f} ns -> head {head:9.1f} ns "
+                  f"({delta_pct:+6.1f}%)  [no limit: too noisy to gate]  reported")
+            continue
         verdict = "REGRESSED" if delta_pct > threshold_pct else "ok"
         print(f"{metric:>6}: base {base:9.1f} ns -> head {head:9.1f} ns "
               f"({delta_pct:+6.1f}%)  [limit +{threshold_pct:.0f}%]  {verdict}")
@@ -273,7 +306,7 @@ def selftest() -> int:
         written: list[str] = []
 
         def write(p99: float, p50: float = 100.0, drop: tuple = (),
-                  mean: float = 100.0, **fields) -> str:
+                  mean: float = 100.0, p90: float = 100.0, **fields) -> str:
             """A benchmark JSON. Defaults describe one consistent, calibrated
             run; pass any top-level field as a kwarg to make this run disagree
             with the others, or name it in `drop` to omit it entirely."""
@@ -284,7 +317,7 @@ def selftest() -> int:
             doc.update(fields)
             for key in drop:
                 doc.pop(key, None)
-            doc["latency_ns"] = {"p50": p50, "p99": p99, "mean": mean}
+            doc["latency_ns"] = {"p50": p50, "p90": p90, "p99": p99, "mean": mean}
             with open(path, "w") as handle:
                 json.dump(doc, handle)
             return path
@@ -328,6 +361,19 @@ def _assertions(write) -> int:
     assert compare([wal_base], [write(70.0, mean=110.0, **wal)]) == 0
     assert compare([wal_base], [write(70.0, mean=128.0, **wal)]) == 1
     assert compare([base], [write(100.0, mean=128.0)]) == 0   # nobody else's
+
+    # The order port: a p50 with no limit is reported, whatever it did, and the
+    # p90 that stands in for it is held to its own.
+    port = {"workload": "order-port"}
+    port_base = write(100.0, **port)
+    assert compare([port_base], [write(125.0, p50=112.0, **port)]) == 0
+    assert compare([port_base], [write(100.0, p50=118.0, **port)]) == 1
+    assert compare([port_base], [write(135.0, **port)]) == 1
+    queued = {"workload": "order-port-async"}
+    queued_base = write(100.0, **queued)
+    assert compare([queued_base], [write(100.0, p50=150.0, **queued)]) == 0
+    assert compare([queued_base], [write(100.0, p90=112.0, **queued)]) == 1
+    assert compare([queued_base], [write(130.0, **queued)]) == 1
 
     # Unusable input fails the build rather than passing it. NaN and inf are in
     # this list because they are the quiet ones: json.load accepts the bare NaN

@@ -69,3 +69,8 @@ target_link_libraries(AdminReadBenchmark PRIVATE OrderMatcher)
 add_executable(ReportStoreBenchmark ReportStoreBenchmark.cpp)
 target_link_libraries(ReportStoreBenchmark PRIVATE OrderMatcher)
 target_include_directories(ReportStoreBenchmark PRIVATE ${CMAKE_SOURCE_DIR}/tests)
+
+# What a client waits for its answer: OrderEngine itself, over its order port.
+add_executable(OrderPathBenchmark OrderPathBenchmark.cpp)
+target_link_libraries(OrderPathBenchmark PRIVATE OrderMatcher)
+target_include_directories(OrderPathBenchmark PRIVATE ${CMAKE_SOURCE_DIR}/tests)

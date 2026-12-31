@@ -11,10 +11,10 @@
 //   order-port        one session on one symbol and one worker, one request at a time
 //   order-port-async  four sessions, each on a symbol of its own, over two workers,
 //                     each keeping eight requests in flight: orders queue
-//   order-port-disk   order-port with the journal on a disk (--dir), not in memory
 //
-// The journal of the first two is in memory where there is /dev/shm, so that they
-// time our code and not a disk.
+// The journal is in memory where there is /dev/shm, so that this times our code and
+// not a disk. --dir puts it on one: not a gated workload, because on hosted runners
+// identical builds then differ by up to 31% (scripts/check_benchmark_regression.py).
 //
 // The flow is a function of the seed: 45% orders that rest behind the touch, 45%
 // cancels of one of them, 10% IOCs that fill one lot at the touch. The run fails if
@@ -53,15 +53,13 @@ struct Workload {
     size_t      sessions;   // one symbol each
     size_t      workers;
     size_t      inFlight;   // per session
-    bool        onDisk;
 };
 
 // The gate's limits (scripts/check_benchmark_regression.py) were measured on these:
 // change one, or the flow below, and its noise has to be measured again.
 constexpr Workload kWorkloads[] = {
-    {"order-port", 1, 1, 1, false},
-    {"order-port-async", 4, 2, 8, false},
-    {"order-port-disk", 1, 1, 1, true},
+    {"order-port", 1, 1, 1},
+    {"order-port-async", 4, 2, 8},
 };
 
 constexpr const char* kUser = "bench";
@@ -306,8 +304,7 @@ int usage() {
     std::fprintf(stderr, "Usage: OrderPathBenchmark --engine PATH [--workload NAME] [--orders N]\n"
                          "         [--seed S] [--output PATH] [--dir DIR]\n\n"
                          "  order-port (default)  one session, one request at a time\n"
-                         "  order-port-async      four sessions and symbols, two workers, 8 in flight\n"
-                         "  order-port-disk       order-port, its journal on a disk\n");
+                         "  order-port-async      four sessions and symbols, two workers, 8 in flight\n");
     return 2;
 }
 
@@ -334,9 +331,9 @@ int main(int argc, char** argv) {
     if (o.engine.empty() || o.orders < 100) return usage();
 
     std::error_code ec;
-    const bool memory = !o.workload.onDisk && fs::is_directory("/dev/shm", ec);
-    const fs::path parent = !o.dir.empty() ? fs::path(o.dir)
-                            : memory       ? fs::path("/dev/shm") : fs::temp_directory_path();
+    const fs::path parent = !o.dir.empty()                   ? fs::path(o.dir)
+                            : fs::is_directory("/dev/shm", ec) ? fs::path("/dev/shm")
+                                                               : fs::temp_directory_path();
     const fs::path dir = parent / ("ob-order-path-" + std::to_string(::getpid()));
     if (!fs::create_directory(dir, ec)) {
         std::fprintf(stderr, "cannot make %s\n", dir.c_str());

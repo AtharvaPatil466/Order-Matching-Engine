@@ -70,7 +70,7 @@ constexpr ParticipantId kMaker = 1, kTaker = 2;
 constexpr Price    kBid = 99'990, kAsk = 100'010;    // the touch, inside the band
 constexpr Quantity kTouchQty = 1'000'000;            // more than the IOCs take
 constexpr size_t   kMaxResting = 2000;
-constexpr uint16_t kFirstPort = 30300;
+constexpr uint16_t kFirstPort = 30800;
 constexpr int      kPortTries = 10;
 
 struct Options {

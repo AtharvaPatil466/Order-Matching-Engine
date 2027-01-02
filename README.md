@@ -96,7 +96,7 @@ In `OrderEngine`, self-match prevention (cancel-incoming), the 5% circuit breake
 ### Formal Verification & Fault Injection
 - **TLA+ Specifications**: 10 specs. `MatchingEngine.tla` — price-time matching with STP, modify and replace; 0 violations, 2,732,033 distinct states at `MatchingEngine.cfg` (MaxOrders=3) and 10,637,301 at `MatchingEngineDeep.cfg` (a fill reaches a level three deep), checked in CI with eight broken variants that must fail (see [docs/Verification.md](./docs/Verification.md)). <!-- claim:tla-matching-engine --> Plus `MpscQueue`, `EngineConsumer`, `SnapshotLocked`, `Auction`, `Oco` / `Risk` (library code, but for `Risk`'s position ledger), and `ReplicatedJournal`, `ReplicatedJournalVote` and `ReplicatedJournalReplace` (the quorum of `--peers`: [docs/HighAvailability.md](./docs/HighAvailability.md)).
 - **Shadow Mode**: Dual-book divergence detection — validated against deliberate FIFO violations with trade-level and snapshot-level comparison <!-- claim:shadow-mode -->
-- **Fault Injection**: `FaultInjector` singleton with 10 injection points — journal short-writes, bit-flips, fsync failures, pool exhaustion, gateway fragmentation, spurious queue failures; compiled out unless built with `ENABLE_FAULT_INJECTION` (`OB_ENABLE_FAULT_INJECTION`)
+- **Fault Injection**: `FaultInjector` singleton with 9 injection points — journal short-writes, bit-flips, fsync failures, pool exhaustion, gateway fragmentation, spurious queue failures; compiled out unless built with `ENABLE_FAULT_INJECTION` (`OB_ENABLE_FAULT_INJECTION`)
 - **Coverage-Guided Fuzzing**: two libFuzzer targets. `fuzz_gateway_engine` feeds a client's bytes through `TcpGateway`'s framer into `MatchingEngine::submitOrder` and requires `validateIntegrity` on every book; `fuzz_replication_frames` feeds the replication link's frame decoder. CI's `gateway-engine-fuzz` job runs the first for 10 minutes on every push and PR, and the second briefly. See [fuzz/README.md](./fuzz/README.md)
 
 ## 📊 Performance
@@ -151,7 +151,7 @@ See [docs/ProductionReadiness.md](./docs/ProductionReadiness.md) for the remaini
 ## 🚦 Getting Started
 
 ### Prerequisites
-- Clang 14+ or GCC 11+ (C++20 support)
+- Clang 14+ or GCC 11+ (C++20 support), and CMake
 
 ### Build & Run
 ```bash
@@ -170,32 +170,32 @@ See [docs/ProductionReadiness.md](./docs/ProductionReadiness.md) for the remaini
 #                                                       or --no-price-band
 #   a position limit per participant the port serves (participants = ...,
 #   participant.<id>.position_limit in --config)        or --no-risk-limits
-OB_ADMIN_TOKEN=... ./bin/OrderEngine --threads 4 --port 8080 --symbols 4 \
+OB_ADMIN_TOKEN=... ./build/OrderEngine --threads 4 --port 8080 --symbols 4 \
     --config /etc/orderbook/engine.conf \
     --participant-credentials /etc/orderbook/participants.conf --journal /var/lib/orderbook/engine.wal
 
 # Run tests
-./bin/ManualTest              # Functional tests
-./bin/StressTest              # Multi-threaded stress tests
-./bin/PropertyTest            # Randomized invariant checks
-./bin/JournalCrashTest        # Crash recovery validation
-./bin/GTDReplayTest           # Deterministic expiry replay
-./bin/MdFeedSchemaCompatTest  # Market data feed compatibility
+./build/tests/ManualTest # Functional tests
+./build/tests/StressTest # Multi-threaded stress tests
+./build/tests/PropertyTest # Randomized invariant checks
+./build/tests/JournalCrashTest # Crash recovery validation
+./build/tests/GTDReplayTest # Deterministic expiry replay
+./build/tests/MdFeedSchemaCompatTest # Market data feed compatibility
 
 # Market data
-./build/tests/OrderEngineItchFeedTest # (CMake build) OrderEngine --itch-dest → subscriber book == /book, restart, recovery
-./build/tests/OrderEngineItchTier2Test # (CMake build) late joiner, store across restart, UDP re-request, batching, heartbeats
-./bin/SoupBinTcpTest          # SoupBinTCP envelope, framer, session
-./bin/ItchPublisherTest       # ITCH 5.0 codec + publisher (23 cases)
-./bin/MoldUDP64Test           # MoldUDP64 multicast wrapper + gap detection
-./bin/ItchUdpTransportTest    # ITCH over real UDP loopback
-./bin/ItchRetransmissionTest  # Journal + SoupBinTCP-based gap recovery
-./bin/ItchMarketDataFeedTest  # End-to-end engine → ITCH → UDP + retransmit
+./build/tests/OrderEngineItchFeedTest # OrderEngine --itch-dest → subscriber book == /book, restart, recovery
+./build/tests/OrderEngineItchTier2Test # late joiner, store across restart, UDP re-request, batching, heartbeats
+./build/tests/SoupBinTcpTest # SoupBinTCP envelope, framer, session
+./build/tests/ItchPublisherTest # ITCH 5.0 codec + publisher (23 cases)
+./build/tests/MoldUDP64Test # MoldUDP64 multicast wrapper + gap detection
+./build/tests/ItchUdpTransportTest # ITCH over real UDP loopback
+./build/tests/ItchRetransmissionTest # Journal + SoupBinTCP-based gap recovery
+./build/tests/ItchMarketDataFeedTest # End-to-end engine → ITCH → UDP + retransmit
 
 # Benchmarks
-./build/benchmarks/HonestBenchmark # (CMake build) Per-order latency: book, engine, engine + journal
-./bin/E2EBenchmark            # End-to-end latency (includes queue delay)
-./bin/BinaryCodecBenchmark    # ITCH AddOrder encode rate
+./build/benchmarks/HonestBenchmark # Per-order latency: book, engine, engine + journal
+./build/benchmarks/E2EBenchmark # End-to-end latency (includes queue delay)
+./build/benchmarks/BinaryCodecBenchmark # ITCH AddOrder encode rate
 ```
 
 ### CI / Hardening
@@ -388,7 +388,7 @@ The CTest suite[^1] (`ctest -N` lists every target), by category:
 | **Functional** | ManualTest, UnitTests (GTest) | All order types, matching, cancellation, edge cases |
 | **Stress** | StressTest | 5 multi-threaded scenarios, up to 4 concurrent producers (`SustainedLoadTest` is a benchmark, not a ctest) |
 | **Property** | PropertyTest, JournalReplayPropertyTest, SnapshotConsistencyTest | Randomized invariant checks, replay determinism |
-| **Chaos** | FaultInjectorTest, PoolExhaustionTest, JournalChaosTest, JournalCorruptionTest, GatewayChaosTest, QueueChaosTest, CheckpointChaosTest, CombinedChaosTest | 10 fault-injection points, short-writes, bit-flips, EAGAIN |
+| **Chaos** | FaultInjectorTest, PoolExhaustionTest, JournalChaosTest, JournalCorruptionTest, GatewayChaosTest, QueueChaosTest, CheckpointChaosTest, CombinedChaosTest | 9 fault-injection points, short-writes, bit-flips, EAGAIN |
 | **Integration** | OrderEngineGatewayTest, GatewayIntegrationTest, AdminServerEndpointsTest, ItchUdpTransportTest, ItchMarketDataFeedTest | The real binary over its order port, real-loopback TCP/UDP round-trip, HTTP endpoints |
 | **Protocol** | GatewayIntegrationTest, MarketDataSchemaTest, MdFeedSchemaCompatTest, RejectReasonContractTest, SubmitResultTest | V1/V2 gateway frames, ShmHeader compat, reject strings |
 | **Market data (library)** | ItchPublisherTest, ItchByteLayoutTest, SoupBinTcpTest, MoldUDP64Test | ITCH codec + publisher, SoupBinTCP login/heartbeat, MoldUDP64 gap detection |

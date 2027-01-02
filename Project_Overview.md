@@ -59,7 +59,7 @@ Compared with `main` before this round (`adc7b5b`), this branch **deleted** the 
 | Headers in `include/` | 76 |
 | Sources in `src/` | 11 (`OrderBook.cpp` and `MatchingEngine.cpp` are each over 3,000 lines) |
 | Binaries | `OrderEngine`, plus `MdSubscriber` (a feed reader) and the research library `OrderMatcherResearch` |
-| TLA+ specifications | 9, plus two trace-validation modules; all 9 in `tla.yml` (`ReplicatedJournal` and `ReplicatedJournalVote` model the quorum that runs with `--peers`) |
+| TLA+ specifications | 10, plus two trace-validation modules; all 10 in `tla.yml` (`ReplicatedJournal`, `ReplicatedJournalVote` and `ReplicatedJournalReplace` model the quorum that runs with `--peers`) |
 | Tests | `ctest -N` lists them; 715 on macOS at `a48cc27` (§11) |
 
 ---
@@ -161,7 +161,7 @@ How to read it:
 - **`SustainedLoadTest`** fails when the backlog at the end of the offered window exceeds 100 ms of offered load. At `adc7b5b`, on the other machine, the 400k/s run decayed to about 107k/s; here it held.
 
 What that leaves:
-- **The latency and throughput of the shipped configuration are not measured anywhere.** `OrderEngine` syncs one journal entry per request and its order port waits for it, so its throughput is bounded by the disk's fsync latency; the Path D row (a synchronous engine, not `OrderEngine`) is the nearest measurement.
+- **The latency and throughput of the shipped configuration are not measured anywhere.** `OrderEngine` answers a request once its journal entry is synced, alone or with up to 63 more, so its throughput is bounded by the disk's sync latency; the A/B gate times its order port, and publishes no figure; the Path D row (a synchronous engine, not `OrderEngine`) is the nearest measurement.
 - The lanes of this round ran `HonestBenchmark` before and after their changes on an Apple Silicon laptop to look for regressions. Those runs are indicative only (a ~41 ns clock tick, other lanes loading the machine), their outputs are not in the repository, and none is quoted here.
 - The latency gate in CI (`BenchmarkRegression`) cannot catch a doubling: its thresholds sit far above what it measures, and a hosted runner's single-run P99 moves by about as much on unchanged code. The A/B gate in `benchmark-gate.yml` is the instrument for that, and it is not a required check.
 - `BENCHMARKS.md` keeps the history of earlier measurements with their provenance; `docs/PERF_SOURCES.md` gives every number in these documents its source.
@@ -179,10 +179,10 @@ What that leaves:
 
 **Coverage** of the match path was measured once, by the review on `main`: about 95% of `OrderBook.cpp` lines and 86% of its branches. It has not been measured on this branch.
 
-**TLA+.** Eight specifications, checked by TLC at small bounds; `docs/Verification.md` gives each one's properties, bounds and the code it models. `spec/check.sh` now checks for deadlock (it used to disable that for every spec) and pins the TLC jar by hash.
+**TLA+.** Ten specifications, checked by TLC at small bounds; `docs/Verification.md` gives each one's properties, bounds and the code it models. `spec/check.sh` now checks for deadlock (it used to disable that for every spec) and pins the TLC jar by hash.
 - `MatchingEngine.tla`: price-time matching with STP, modify and replace; 2,732,033 distinct states at `MatchingEngine.cfg` (three orders) and 10,637,301 at `MatchingEngineDeep.cfg` (four orders at one price, so a fill reaches a level three deep), and 24,811,017 at `MatchingEngineDeepPrices.cfg` (four orders at two prices, quantities to 2). Eight broken configurations must fail. <!-- claim:tla-matching-engine -->
 - `Auction.tla` (199,348 distinct), `MpscQueue` (3,672), `EngineConsumer` (323), `SnapshotLocked` (221,140). <!-- claim:tla-concurrency-specs --> The queue property is "nothing invented or duplicated, per-producer FIFO, everything consumed" under sequentially consistent interleavings, not linearizability; the C++ uses weaker atomics. `MpscQueueBroken.cfg` (a slot published before it is written) must fail.
-- `Oco` (198) and `Risk` (800) model library code the binary never calls. <!-- claim:tla-small-specs -->
+- `Oco` (198) models library code the binary never calls. Of `Risk` (800), the binary runs the position ledger and not the tiers. <!-- claim:tla-small-specs -->
 - `ReplicatedJournal` models the replicated journal of `docs/HighAvailability.md`, which runs with `--peers` and whose traces from the chaos runs TLC checks against it: one primary per term, one acker per term, every acked record durable on a quorum and held by every later primary, nothing a deposed primary writes acked in its term, resynced replicas a prefix of the primary. A broken configuration per finding of the deleted replication's audit, and one that commits an older term's record by counting replicas, must fail on its property, and three witnesses must fail too, so promotion, acks after it, a deposed primary's writes and a resync that cuts a suffix are all reached; the deleted `Replication.tla` passed only because its backup could never promote. <!-- claim:tla-replicated-journal -->
 - **Trace validation, first cut.** `TraceValidationTest` runs 300 seeded `OrderBook` flows (limit orders, cancel, modify, replace) and has TLC check each trace against `MatchingEngine.tla`; a reordered sweep is rejected. It covers only what the spec models, drives `OrderBook` directly, and skips without Java.
 - What TLA+ does not give: a refinement proof. The specs model the design at small bounds; the trace check is sampled, not exhaustive.
@@ -309,7 +309,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 5. On a replace the minimum-quantity screen runs before risk, so when both would refuse, the reason is `FOKInsufficientLiquidity`.
 
 **Formal methods (lane h)**
-1. `Oco.tla` and `Risk.tla` are kept as library-only specs.
+1. `Oco.tla` and `Risk.tla` were kept as library-only specs. (The binary has since come to run `Risk`'s position ledger, for position limits.)
 2. The auction self-cross and the replace/breaker interaction are covered by tests and stated as outside the specs, not modelled.
 3. Traces are a TLA+ module, not JSON.
 4. `check.sh` pins the TLC jar's hash.
@@ -335,6 +335,7 @@ Each lane of this round chose a rule where the review did not settle one. They a
 8. `stop()` waits for the workers to run what the port read, syncs once and answers it (Error if that sync fails), then stores and sends its reports; `OrderEngine` stops the gateway before the engine. A request still unread in the kernel gets no answer, as before.
 9. The report store's sync runs on a thread of its own, one sync in flight: the event thread hands it what a pass released and goes on, and sends it once synced, in release order. A store that fails withholds everything, as before. A resume during a sync is answered at the stored end; the report being synced reaches that session live after it.
 10. A kill switch's cancel reports go out as each worker makes them, so they may come before its Ack, which means every book is swept. They used to follow it, which took the event thread waiting for every worker: one stuck worker stopped the port for everybody. A kill switch that finds a worker's queue full is an Error (`QueueBackpressure`) although the other workers sweep; the client sends it again.
+11. Each operator control runs on a thread of its own, because its journal write can wait for the disk before any worker is asked. The admin port waits 5 seconds for it, as long as a checkpoint gives a worker. 202 means not finished; 200 still means made on every book and durable.
 
 **Lane soak**
 1. The soak harness (`tools/SoakHarness`, Runbook §12) is C++ linked against the engine library, so that after a kill -9 it reads a copy of the journal and the report store the way the engine does; it drives `OrderEngine` only through its flags, its order port and its admin port. `scripts/soak_test.sh short|long` runs it.
@@ -472,7 +473,7 @@ Open on this commit.
 
 **Order entry**
 - Without `--report-store` reports to an absent session are lost. With it: a store deleted after a checkpoint cannot be made again, a journal replaced by a copy of itself that went on by itself, or by one written before journals had a number of their own, is noticed at a restart only if it ends before the store's last mark, and a replica started from a checkpoint would need each stream's count to number on (lane reports); a lockstep client still waits for about two syncs per order (below, lane pipeline).
-- Admin reads of a book (`/book`, `/audit`, `/auction`, `/otr`) take that book's lock and wait for the request its worker is running, but for none queued behind it. Under `--journal-sync immediate` that request includes its disk sync, and an expiry sweep includes one per order it expires. The admin port serves one request at a time, the health probes aside. Measured only on a Mac (`benchmarks/AdminReadBenchmark`).
+- Admin reads of a book (`/book`, `/audit`, `/auction`, `/otr`) take that book's lock and wait for the request its worker is running, but for none queued behind it. Under `--journal-sync immediate` that request includes its disk sync, and an expiry sweep includes one per order it expires. The admin port serves one request at a time, the health probes aside. Measured only on a Mac (`benchmarks/AdminReadBenchmark`). A read of a book whose worker is stuck inside a request waits as long as the worker does, and holds the admin port, `/controls` with it.
 - Refusal and "no such order" updates from the engine carry sequence id 0.
 - One MPSC queue serves all workers. A report goes straight to its participant's sessions, but each pass of the event loop still looks at every session (idle check, slow readers, replays).
 - Without `--report-store`, a client owed more than 1 MiB of reports at once (thousands of orders sent without waiting, or a kill of very many) is disconnected although it was reading, and those reports are lost to it. With the store it is sent them as it reads (Runbook §8).
@@ -487,7 +488,7 @@ Open on this commit.
 **Order port pipeline (lane pipeline)**
 - All workers share one journal file and one sync at a time. The sync runs outside the journal's mutex, so more workers mean more records per sync, not more syncs at once. A journal per worker is the next step, and would need a rule for the order of records across files.
 - A session's answers are in request order, so a session whose requests span workers waits for its slowest (head-of-line); a report may pass a later request's answer.
-- A kill switch is not answered while one worker is stuck, nor is anything its session sent after it; other sessions go on (§9, lane pipeline 10). The operator's `POST /controls?block=N` still waits for every worker and holds the admin port meanwhile, the health probes aside.
+- A kill switch is not answered while one worker is stuck, nor is anything its session sent after it; other sessions go on (§9, lane pipeline 10). The operator's `POST /controls` waits 5 seconds for a stuck worker or journal, then answers 202 and frees the admin port: a blocked participant is refused from the start, the other workers have cancelled, and a block's answer names the workers that have not. Asked again, it answers 200 once every book is swept and the change is on disk. Until then that participant cannot be unblocked (409).
 - With `--report-store`, the store's sync now overlaps the next request's journal sync, and on the disks measured the two contend: on the Mac measured a lockstep client with the store still waits about two syncs per order, as before, and under `--journal-sync immediate` a pipelining one is slower than before (Runbook §8).
 - A session whose reads are paused (256 answers waiting) is dropped at once when its connection is reset. A client that closed without a reset cannot be told from one that only ended its sending side, so it is found when something is sent to it, when it is read again, or by the idle timeout.
 - `stop()` gives up on a worker that finishes nothing for 60 seconds, or on a report-store sync that takes that long, and `OrderEngine` then exits 1 without a final checkpoint (Runbook §5). A running engine is not stopped: a worker, store sync or checkpoint that gets no further for a minute is printed, logged and alerted. What follows the drain, the final checkpoint above all, has two minutes; past them it exits 1 as well. A worker that sticks while a checkpoint takes its copy holds the others for 5 seconds, after which the checkpoint gives up.
@@ -578,7 +579,7 @@ benchmarks/     HonestBenchmark, RealisticFlow, CoordinatedOmission, ColdCache,
                 SustainedLoadTest and others
 fuzz/           fuzz_gateway_engine, fuzz_replication_frames (libFuzzer) and a
                 standalone driver
-spec/           8 TLA+ specifications, their broken configurations, trace module
+spec/           10 TLA+ specifications, their broken configurations, trace module
 tools/          journal replay CLI, journal mutation fuzzer, ITCH replay, time machine
 config/         engine.conf.example
 docs/           Runbook, MatchingRules, Compliance, Verification, CLAIMS,

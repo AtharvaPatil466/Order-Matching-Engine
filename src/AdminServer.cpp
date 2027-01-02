@@ -234,6 +234,7 @@ void AdminServer::stop() {
         listenThread_.join();
     }
     if (serveThread_.joinable()) serveThread_.join();
+    controlChanges_.clear();   // waits for each: the engine must outlive them
     ::close(serverSocket_);
     for (const Request& r : queue_) ::close(r.socket);   // as those still in the backlog
     queue_.clear();

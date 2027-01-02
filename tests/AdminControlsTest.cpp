@@ -3,6 +3,10 @@
 // orders go and its new ones are refused, a halt stops a symbol or all of them,
 // releasing one releases only that one, a restart keeps them, and nobody
 // without the token, no replica and no deposed primary gets anything done.
+// Behind a worker, or a journal, that does not finish, a control is answered 202
+// all the same: what it refuses is refused, the other workers' cancels are made,
+// the port goes on, and asking again says 200 only once it is done and stored.
+// Threads are held on latches, so nothing here is a race won by sleeping.
 
 #include "AdminServer.h"
 #include "MatchingEngine.h"
@@ -10,16 +14,30 @@
 
 #include <cerrno>
 #include <arpa/inet.h>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <latch>
+#include <mutex>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
+
+namespace OrderMatcher {
+struct AdminServerTestAccess {
+    static void setControlWait(AdminServer& a, std::chrono::milliseconds wait) { a.controlWait_ = wait; }
+};
+struct MatchingEngineTestAccess {
+    static std::mutex& journalMutex(MatchingEngine& e) { return e.journalMutex_; }
+};
+}  // namespace OrderMatcher
 
 using namespace OrderMatcher;
 
@@ -81,9 +99,126 @@ size_t resting(MatchingEngine& e, SymbolId s) {
     return n;
 }
 
+// Each ask waits for the change again, so this is no busy loop.
+void untilDone(uint16_t port, const std::string& query, const std::string& state) {
+    std::string reply;
+    for (int i = 0; i < 600 && !has(reply, "HTTP/1.1 200 OK"); ++i) reply = post(port, query);
+    said(reply, state);
+}
+
+// Two workers, a journal, and a step-end hook that syncs, as the order port has
+// them; worker 0 (symbol 2) can be held at its step end.
+struct Venue {
+    std::string journal = uniqueTempPath("controls_stuck.journal");
+    MatchingEngine engine;
+    std::latch reached{1}, released{1};
+    std::atomic<bool> armed{false};
+    AdminServer admin{engine, 0};
+    uint16_t port{0};
+
+    Venue() {
+        engine.addSymbol(1);
+        engine.addSymbol(2);
+        require(engine.enableJournal(journal, Journal::SyncPolicy::GroupCommit), "journal");
+        engine.setStepEndHook([this](size_t w) {
+            if (w == engine.workerOf(2) && armed.exchange(false)) {
+                reached.count_down();
+                released.wait();
+            }
+            (void)engine.syncJournalForReports();
+        });
+        engine.startAsync(2);
+        require(engine.workerOf(1) != engine.workerOf(2), "a worker each");
+        admin.setAdminToken(kToken);
+        AdminServerTestAccess::setControlWait(admin, std::chrono::milliseconds(200));
+        admin.setReady(true);
+        require(admin.start(), "admin start");
+        port = admin.port();
+    }
+    ~Venue() {
+        admin.stop();
+        engine.stopAsync();
+        std::remove(journal.c_str());
+    }
+    RejectReason submit(SymbolId s, OrderId id, ParticipantId p) {
+        return engine.submitOrder(s, id, p, Side::Buy, kPx, 10, OrderType::Limit).rejectReason;
+    }
+    void hold() {
+        armed = true;
+        require(submit(2, 100, 9) == RejectReason::None, "the order the worker sticks in");
+        reached.wait();
+    }
+};
+
+void aStuckWorkerDoesNotHoldTheAdminPort() {
+    Venue v;
+    require(buy(v.engine, 1, 1, 7) == RejectReason::None && buy(v.engine, 2, 2, 7) == RejectReason::None,
+            "orders before the block");
+    v.hold();
+    const std::string reply = post(v.port, "?block=7");
+    refused(reply, "202", "a block behind a stuck worker");
+    require(has(reply, "\"pending\":\"block 7\"") && has(reply, "\"blockedParticipants\":[7]"), reply);
+    // The other worker may be slow as well, on a busy host; the stuck one is stuck.
+    const std::string stuck = std::to_string(v.engine.workerOf(2));
+    require(has(reply, "\"unsweptWorkers\":[" + stuck + "]") || has(reply, "\"unsweptWorkers\":[0,1]"), reply);
+    require(v.submit(1, 3, 7) == RejectReason::KillSwitchActive, "blocked at once");
+    for (int i = 0; i < 600 && resting(v.engine, 1) != 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    require(resting(v.engine, 1) == 0, "the worker that can has cancelled");
+    require(resting(v.engine, 2) == 2, "the stuck one has not");
+
+    // The port goes on, for the next participant too.
+    said(get(v.port, "/controls"), R"("blockedParticipants":[7])");
+    refused(post(v.port, "?block=8"), "202", "a second block");
+    require(v.submit(1, 4, 8) == RejectReason::KillSwitchActive, "and it is in force");
+    refused(post(v.port, "?block=7"), "202", "asked again, still not done");
+    // Released now, its sweep would cancel what it sends afterwards.
+    refused(post(v.port, "?unblock=7"), "409", "an unblock before the block is done");
+
+    v.released.count_down();
+    untilDone(v.port, "?block=7", R"("blockedParticipants":[7,8])");
+    require(resting(v.engine, 2) == 1, "200: every book is swept, participant 9's order left");
+    untilDone(v.port, "?unblock=7", R"("blockedParticipants":[8])");
+    std::puts("PASS aStuckWorkerDoesNotHoldTheAdminPort");
+}
+
+// A halt and its release, both behind the stuck worker, end as asked last.
+void aHaltAndItsReleaseBehindAStuckWorker() {
+    Venue v;
+    v.hold();
+    const std::string reply = post(v.port, "?halt=2");
+    refused(reply, "202", "a halt behind a stuck worker");
+    require(has(reply, "\"pending\":\"halt 2\"") && !has(reply, "unsweptWorkers"), reply);
+    require(v.submit(2, 3, 8) == RejectReason::KillSwitchActive, "halted for new orders at once");
+    refused(post(v.port, "?resume=2"), "202", "its release");
+    v.released.count_down();
+    untilDone(v.port, "?resume=2", R"("haltedSymbols":[])");
+    require(v.engine.getOrderBook(2)->getTradingState() == TradingState::Continuous, "the book trades again");
+    std::puts("PASS aHaltAndItsReleaseBehindAStuckWorker");
+}
+
+// A write that does not return, under a policy that holds the journal for it.
+void aStuckJournalDoesNotHoldTheAdminPort() {
+    Venue v;
+    require(buy(v.engine, 1, 1, 7) == RejectReason::None, "an order before the block");
+    {
+        std::lock_guard<std::mutex> disk(MatchingEngineTestAccess::journalMutex(v.engine));
+        const std::string reply = post(v.port, "?block=7");
+        refused(reply, "202", "a block the journal has not taken");
+        require(has(reply, "\"unsweptWorkers\":[0,1]"), "no worker has swept: " + reply);
+        require(v.submit(1, 2, 7) == RejectReason::KillSwitchActive, "blocked at once");
+    }
+    untilDone(v.port, "?block=7", R"("blockedParticipants":[7])");
+    require(resting(v.engine, 1) == 0, "200: swept");
+    std::puts("PASS aStuckJournalDoesNotHoldTheAdminPort");
+}
+
 }  // namespace
 
 int main() {
+    aStuckWorkerDoesNotHoldTheAdminPort();
+    aHaltAndItsReleaseBehindAStuckWorker();
+    aStuckJournalDoesNotHoldTheAdminPort();
     const std::string journal = uniqueTempPath("controls.journal");
     {
         MatchingEngine engine;

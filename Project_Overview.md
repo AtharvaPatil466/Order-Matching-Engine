@@ -482,7 +482,7 @@ Open on this commit.
 - Under GroupCommit (`OrderEngine`'s default since lane pipeline, and the library's) a batch whose write or sync fails is cut whole, and the operations in it stay applied in memory until restart (LOW: contained by the halt freeze, answered Error, and dropped by the restart).
 - Only one write-and-fdatasync chain can be outstanding under GroupCommit (`PERF-4`). The other workers append while it runs and share the next one <!-- claim:journal-shared-sync -->; on an io_uring build they still wait for it under the journal's mutex.
 - Concurrent synchronous submitters can journal out of apply order (`JOURNAL-8`, library sync mode).
-- A report store whose file is removed or replaced while the engine runs fails the store within a second: every request is refused, and no checkpoint is written (Runbook §8). A journal's file replaced by another on an idle standby is noticed only at its next record. If the file cannot be put back and the journal has been checkpointed, the reports stored before are lost.
+- A report store whose file is removed or replaced while the engine runs fails the store within a second: every request is refused, and no checkpoint is written (Runbook §8). An idle standby, replica or witness whose journal's file is removed or replaced halts within about a second, lets go of its primary and is not promoted; only a restart on the right file ends that (Runbook §10). <!-- claim:standby-journal-file --> A replica or witness that cannot reach its peers' hosts can take some seconds longer. If the file cannot be put back and the journal has been checkpointed, the reports stored before are lost.
 - Kill-switch throttle credit is not persisted.
 
 **Order port pipeline (lane pipeline)**

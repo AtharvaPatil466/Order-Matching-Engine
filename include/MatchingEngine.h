@@ -998,6 +998,11 @@ private:
     GraduatedKillSwitch killSwitch_;
     // Books the kill switch halted, so it resumes only those. Under bookMutex_.
     std::vector<SymbolId> killHalted_;
+    // One bringing of the books in line at a time, its wait for the workers
+    // included: one that began while another's halt or resume was still queued
+    // would read a state about to change. Taken before bookMutex_; no worker
+    // needs it.
+    std::mutex killHaltsMutex_;
     void syncKillSwitchHalts();
     // The switch's participant and symbol scopes survive a restart, as
     // setKillSwitch's flag does: journaled on every change (the ChangeFn),

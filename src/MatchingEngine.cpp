@@ -225,6 +225,7 @@ void MatchingEngine::restoreGraduatedKill(const JournalEntry& e, GraduatedKillRe
 // that it halted, goes back to the state it left. A book halted for any other
 // reason is left alone either way. Control plane: waits for the workers.
 void MatchingEngine::syncKillSwitchHalts() {
+    std::lock_guard<std::mutex> oneAtATime(killHaltsMutex_);
     std::vector<SymbolId> toHalt;
     std::vector<std::pair<SymbolId, TradingState>> toResume;
     {

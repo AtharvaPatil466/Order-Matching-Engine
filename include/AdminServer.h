@@ -4,10 +4,13 @@
 #include "ReplicationLink.h"
 #include "StopSignal.h"
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <future>
+#include <list>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -118,6 +121,7 @@ public:
     static constexpr size_t kMaxQueued = 16;
 
 private:
+    friend struct AdminServerTestAccess;
     // The probe thread accepts, reads each request, and answers /health and
     // /readyz itself, so that neither waits for a read of a busy book, a
     // promotion or a checkpoint. The admin thread serves the rest, one at a time.
@@ -149,6 +153,19 @@ private:
     // AdminControls.cpp. `query` names the one change, `from` the caller.
     std::string generateControlsResponse() const;
     std::string handleControls(const std::string& query, const std::string& from);
+    // One change to the trading controls, made on a thread of its own: it waits
+    // for workers and for the disk, and either may not come back.
+    struct ControlChange {
+        bool aboutSymbols{false};
+        std::string action, target;
+        // A block's sweep: its end in each worker's ring (submitKill), 0 where
+        // the ring had no room. Read only once `sweepQueued`.
+        std::vector<uint64_t> sweepEnds;
+        std::atomic<bool> sweepQueued{false};
+        std::future<bool> stored;   // last: its destructor waits for that thread
+    };
+    bool runControl(ControlChange& change, uint64_t id, const std::string& from);
+    std::string unsweptWorkers(const ControlChange& change) const;
     bool auditPromotion(const char* event, const std::string& from, const std::string& detail) const;
     // Chaos-only order injection (guarded by OB_CHAOS_INJECT=1 env
     // AND, if OB_CHAOS_TOKEN is set, a matching X-Chaos-Token header).
@@ -168,6 +185,14 @@ private:
     std::mutex queueMutex_;
     std::condition_variable queueCv_;   // a request came, or running_ fell
     std::deque<Request> queue_;
+
+    // The changes not known to be finished, oldest first. The admin thread's
+    // only, and stop()'s once that is joined.
+    // ponytail: a thread for each; an operator has a handful at a time.
+    std::list<ControlChange> controlChanges_;
+    // How long the port waits for a change before it answers 202: as long as a
+    // checkpoint gives a worker.
+    std::chrono::milliseconds controlWait_{5000};
 
     // Captured at construction from OB_CHAOS_INJECT — guards the
     // /chaos/order endpoint at parse time. Compiled in unconditionally

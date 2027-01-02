@@ -17,6 +17,9 @@
 //     the order the halt left without a record on disk.
 //   * /health and /readyz answer while a read waits; what else is asked queues
 //     behind it, and past kMaxQueued is refused at once.
+//   * A read of a book whose worker does not come back is answered book_busy
+//     after a while, and holds nothing else that is asked; once the worker is
+//     back the book is served again.
 
 #include "AdminServer.h"
 #include "GatewayProcess.h"
@@ -25,11 +28,18 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <functional>
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace OrderMatcher {
+struct AdminServerTestAccess {
+    static void setStuckWait(AdminServer& a, std::chrono::milliseconds wait) { a.stuckWait_ = wait; }
+};
+}  // namespace OrderMatcher
 
 using namespace OrderMatcher;
 
@@ -201,6 +211,23 @@ void probesDoNotWaitForARead() {
     assert(served.load() == static_cast<int>(AdminServer::kMaxQueued) && refused.load() == kTooMany);
 }
 
+void aReadOfAStuckBookLetsThePortGo() {
+    Venue v(Side::Buy);
+    AdminServerTestAccess::setStuckWait(v.admin, std::chrono::milliseconds(50));
+    v.start();
+    v.gate.armed.store(true);
+    v.submit(1, kBuyer, Side::Buy, 1);
+    until([&] { return v.gate.held.load(); });
+    // Were the port held, each of these would hang: the gate is shut.
+    for (const char* path : {"/book?symbolId=0", "/audit?symbolId=0", "/auction?symbolId=0", "/otr?participantId=8"})
+        assert(gwtest::httpGet(v.admin.port(), path).find("book_busy") != std::string::npos);
+    assert(gwtest::httpGet(v.admin.port(), "/controls").find("allHalted") != std::string::npos);
+    v.gate.open.store(true);
+    until([&] {
+        return gwtest::httpGet(v.admin.port(), "/book?symbolId=0").find("\"orders\":1}") != std::string::npos;
+    });
+}
+
 }  // namespace
 
 int main() {
@@ -208,6 +235,7 @@ int main() {
     aKillSwitchHandsOverBetweenCancels();
     aReadThatWaitedOutAHaltRefuses();
     probesDoNotWaitForARead();
+    aReadOfAStuckBookLetsThePortGo();
     std::puts("AdminReadHandoverTest passed");
     return 0;
 }

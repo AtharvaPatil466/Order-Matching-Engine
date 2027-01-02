@@ -430,6 +430,12 @@ public:
         if (!lock) return std::nullopt;
         return !journal_ || journal_->fileIsThere();
     }
+    // Journal::haltIfIdleFileGone, for a standby. False too when the journal is
+    // in use just now. Any thread.
+    bool haltIfIdleJournalGone() {
+        std::unique_lock<std::mutex> lock(journalMutex_, std::try_to_lock);
+        return lock && journal_ && journal_->haltIfIdleFileGone();
+    }
 
     // ── C4: durable client acknowledgements ─────────────────────────────────
     //

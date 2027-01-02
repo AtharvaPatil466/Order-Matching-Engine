@@ -316,6 +316,11 @@ void QuorumCore::leaveForCopy(const std::string& from, const repl::CopyBegin& c)
                    " take the place of its own, and it has to restart", err);
 }
 
+bool QuorumCore::journalIsThere(std::string& err) {
+    const bool engineLeads = !journalOnly_ && (role() == Role::Primary || role() == Role::Deposed);
+    return engineLeads || !fault_.empty() || sink_.check(err);
+}
+
 bool QuorumCore::applyCommitted(std::string& err) {
     if (role() != Role::Follower || !fault_.empty()) return fault_.empty() || ((err = fault_), false);
     const uint64_t through = commitIndex();

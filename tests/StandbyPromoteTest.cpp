@@ -15,6 +15,9 @@
 //   idle      while it follows it admits nothing, expires nothing and journals
 //             nothing of its own (invariant 6)
 //   day sweep a session's end cancels DAY orders by the primary's records alone
+//   gone      with no record coming, it notices that its journal's file was
+//             removed or replaced, and is not promoted on it
+//   own files its own checkpoints and its promotion are no such thing
 
 #include "ParticipantAuth.h"
 #include "StandbyNode.h"
@@ -23,6 +26,7 @@
 #include <atomic>
 #include <csignal>
 #include <filesystem>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -427,6 +431,80 @@ void itLeavesTheDaySweepToThePrimary() {
     std::puts("PASS day sweep");
 }
 
+// The journal's name is given to a copy, or to nothing. What it writes goes on
+// into the file it has open, which a restart would not find.
+void takeTheFileAway(const Files& f, bool replaced) {
+    if (replaced) fs::copy_file(f.journal, f.journal + ".tmp");
+    fs::rename(f.journal, f.journal + ".torn");   // names that clear() knows
+    if (replaced) fs::rename(f.journal + ".tmp", f.journal);
+}
+
+void anIdleStandbyNoticesThatItsJournalIsGone() {
+    for (const bool replaced : {true, false}) {
+        for (const bool ownerLooks : {true, false}) {   // or the promotion comes first
+            Files f("gone");
+            Node n(f);
+            CHECK(n.ok(), n.err.c_str());
+            n.takeLog();
+            n.standby->stopLinkIfFaulted();
+            CHECK(n.standby->fault().empty() && !n.linkStopped, "a healthy one is left alone");
+            takeTheFileAway(f, replaced);
+            if (ownerLooks) {
+                n.standby->stopLinkIfFaulted();
+                CHECK(n.standby->fault().find("removed or replaced") != std::string::npos,
+                      "no record comes, and it says nothing");
+                CHECK(n.linkStopped && n.engine.getJournal()->halted(), "it takes nothing more");
+            }
+            uint64_t term = 0;
+            std::string err;
+            CHECK(!n.standby->promote(term, err) && err.find("removed or replaced") != std::string::npos,
+                  "promoted on a journal that no restart finds");
+            CHECK(!n.standby->promoted() && n.opened == 0 && termOnDisk(f) == 1 &&
+                      fs::exists(Standby::markPath(f.journal)), "nothing of a new term is there");
+            CHECK(n.standby->status().lastRefusal.find("removed or replaced") != std::string::npos, "and it shows");
+        }
+    }
+    std::puts("PASS gone");
+}
+
+// It puts another file under the name at each checkpoint, with the owner's
+// thread looking all the time.
+void itsOwnFilesAreNoAlarm() {
+    NodeFiles primary("own_primary");
+    (void)livePrimary(primary, 7, 300, false);
+    const std::vector<JournalEntry> log = logOf(primary.journal);
+    Files f("own");
+    StandbyNode n(f.journal, f.store, [](std::string&) { return true; }, 40);
+    CHECK(n.ok(), n.err.c_str());
+    std::atomic<bool> quit{false};
+    std::atomic<uint64_t> looks{0};
+    std::thread owner([&] {
+        while (!quit) {
+            n.standby->stopLinkIfFaulted();
+            ++looks;
+        }
+    });
+    const auto inode = [&] {
+        struct stat st{};
+        return ::stat(f.journal.c_str(), &st) == 0 ? st.st_ino : 0;
+    };
+    size_t replaced = 0;
+    for (size_t i = 0; i < log.size(); i += 10) {
+        const auto was = inode();
+        CHECK(n.standby->append({log.data() + i, std::min<size_t>(10, log.size() - i)}, n.err), n.err.c_str());
+        replaced += inode() != was;
+    }
+    CHECK(replaced > 3, "its checkpoints replaced the file");
+    uint64_t term = 0;
+    CHECK(n.standby->promote(term, n.err), n.err.c_str());
+    for (const uint64_t seen = looks; looks < seen + 3;) std::this_thread::yield();
+    quit = true;
+    owner.join();
+    CHECK(n.standby->fault().empty() && !n.engine.getJournal()->halted(), "a false alarm");
+    std::printf("PASS own files: %zu checkpoints, %llu looks\n", replaced,
+                static_cast<unsigned long long>(looks.load()));
+}
+
 }  // namespace
 
 int main() {
@@ -439,5 +517,7 @@ int main() {
     noReportNumberIsUsedTwice();
     whileItFollowsItDoesNothingOfItsOwn();
     itLeavesTheDaySweepToThePrimary();
+    anIdleStandbyNoticesThatItsJournalIsGone();
+    itsOwnFilesAreNoAlarm();
     return 0;
 }

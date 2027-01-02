@@ -234,6 +234,12 @@ add_test(NAME QuorumRehearsalTest
          COMMAND python3 ${CMAKE_SOURCE_DIR}/scripts/quorum_rehearsal.py $<TARGET_FILE:OrderEngine>)
 set_tests_properties(QuorumRehearsalTest PROPERTIES TIMEOUT 300 LABELS "project"
                      RESOURCE_LOCK quorum_ports)
+# An idle standby, replica and witness notice that their journal's file is gone.
+# The same nodes on the same ports.
+add_test(NAME EngineIdleStandbyJournalTest
+         COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/engine_idle_standby_journal.py $<TARGET_FILE:OrderEngine>)
+set_tests_properties(EngineIdleStandbyJournalTest PROPERTIES TIMEOUT 300 LABELS "project;recovery"
+                     RESOURCE_LOCK quorum_ports)
 
 # The admin port listens on loopback unless --admin-bind / OB_ADMIN_BIND widens
 # it; it used to bind INADDR_ANY. Probed from one of the host's non-loopback

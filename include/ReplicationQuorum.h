@@ -156,6 +156,12 @@ public:
         journal_.flush();
         return true;
     }
+    bool check(std::string& err) override {
+        (void)journal_.haltIfIdleFileGone();
+        if (!journal_.halted()) return true;
+        err = "the journal has halted: a write failed, or its file was removed or replaced";
+        return false;
+    }
 
 private:
     Journal& journal_;

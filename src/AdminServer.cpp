@@ -235,6 +235,7 @@ void AdminServer::stop() {
     }
     if (serveThread_.joinable()) serveThread_.join();
     controlChanges_.clear();   // waits for each: the engine must outlive them
+    bookReads_.clear();        // as above
     ::close(serverSocket_);
     for (const Request& r : queue_) ::close(r.socket);   // as those still in the backlog
     queue_.clear();
@@ -479,19 +480,19 @@ void AdminServer::handleRequest(int clientSocket, std::string& request) {
         ::send(clientSocket, readyzResp.c_str(), readyzResp.size(), MSG_NOSIGNAL);
         return;
     } else if (path == "/otr") {
-        ParticipantId pid = parseQueryUInt<ParticipantId>(query, "participantId");
-        body = generateOtrResponse(pid);
+        const auto pid = parseQueryUInt<ParticipantId>(query, "participantId");
+        body = readBook(0, [this, pid] { return generateOtrResponse(pid); });
     } else if (refusedView()) {
         return;
     } else if (path == "/book") {
-        SymbolId sym = parseQueryUInt<SymbolId>(query, "symbolId");
-        body = generateBookResponse(sym);
+        const auto sym = parseQueryUInt<SymbolId>(query, "symbolId");
+        body = readBook(sym, [this, sym] { return generateBookResponse(sym); });
     } else if (path == "/auction") {
-        SymbolId sym = parseQueryUInt<SymbolId>(query, "symbolId");
-        body = generateAuctionResponse(sym);
+        const auto sym = parseQueryUInt<SymbolId>(query, "symbolId");
+        body = readBook(sym, [this, sym] { return generateAuctionResponse(sym); });
     } else if (path == "/audit") {
-        SymbolId sym = parseQueryUInt<SymbolId>(query, "symbolId");
-        body = generateAuditResponse(sym);
+        const auto sym = parseQueryUInt<SymbolId>(query, "symbolId");
+        body = readBook(sym, [this, sym] { return generateAuditResponse(sym); });
     } else if (path == "/journal/head") {
         body = generateJournalHeadResponse();
     } else if (path == "/replication") {
@@ -517,8 +518,26 @@ void AdminServer::handleRequest(int clientSocket, std::string& request) {
 
     // Asked again: the read may have waited for the request that halted it.
     if (refusedView()) return;
-    std::string resp = buildHttpResponse(body, contentType);
+    std::string resp = body.empty() ? serviceUnavailable("{\"error\":\"book_busy\"}")
+                                    : buildHttpResponse(body, contentType);
     ::send(clientSocket, resp.c_str(), resp.size(), MSG_NOSIGNAL);
+}
+
+// Empty when the book's worker does not let the read in. That read stays behind
+// until it does, so there is one of them a book at most, and the next read of the
+// book is refused at once meanwhile.
+std::string AdminServer::readBook(SymbolId sym, const std::function<std::string()>& read) {
+    const auto stuck = bookReads_.find(sym);
+    if (stuck != bookReads_.end()) {
+        if (stuck->second.wait_for(std::chrono::seconds(0)) == std::future_status::timeout) return {};
+        bookReads_.erase(stuck);   // what it read is old
+    }
+    // Without a thread to spare, std::async reads on this one, at get(). Never
+    // handed an rvalue: libstdc++ then reads with what its first try moved from.
+    std::future<std::string> body = std::async(read);
+    if (body.wait_for(stuckWait_) != std::future_status::timeout) return body.get();
+    bookReads_.emplace(sym, std::move(body));
+    return {};
 }
 
 std::string AdminServer::buildHttpResponse(const std::string& body,

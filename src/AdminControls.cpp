@@ -6,7 +6,7 @@
 //
 // A change waits for the workers and the disk, and a stuck one must not hold the
 // port just when an operator needs it. So each runs on a thread of its own, and
-// after controlWait_ the answer is 202: in force, but not finished. 200 still
+// after stuckWait_ the answer is 202: in force, but not finished. 200 still
 // means that it is made and durable.
 
 #include "AdminServer.h"
@@ -140,10 +140,12 @@ std::string AdminServer::handleControls(const std::string& query, const std::str
         change->aboutSymbols = aboutSymbols;
         change->action = action;
         change->target = name;
-        change->stored = std::async(std::launch::async,
-                                    [this, &c = *change, id, from] { return runControl(c, id, from); });
+        // Without a thread to spare, std::async makes it on this one, at get(). By
+        // name, not moved in: AdminServer::readBook says why.
+        const auto make = [this, &c = *change, id, from] { return runControl(c, id, from); };
+        change->stored = std::async(make);
     }
-    const bool finished = change->stored.wait_for(controlWait_) == std::future_status::ready;
+    const bool finished = change->stored.wait_for(stuckWait_) != std::future_status::timeout;
     bool refused = false;
     std::string pending;
     if (finished) {

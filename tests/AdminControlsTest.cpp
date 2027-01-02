@@ -33,7 +33,7 @@
 
 namespace OrderMatcher {
 struct AdminServerTestAccess {
-    static void setControlWait(AdminServer& a, std::chrono::milliseconds wait) { a.controlWait_ = wait; }
+    static void setControlWait(AdminServer& a, std::chrono::milliseconds wait) { a.stuckWait_ = wait; }
 };
 struct MatchingEngineTestAccess {
     static std::mutex& journalMutex(MatchingEngine& e) { return e.journalMutex_; }

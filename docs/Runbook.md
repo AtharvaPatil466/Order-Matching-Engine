@@ -440,7 +440,9 @@ curl -sf -X POST -H "$H" "http://127.0.0.1:8080/controls?unblock=7"
   cancelled, and a restart may not have the change. Every other worker has
   cancelled. A halt or a release names
   no workers. The change goes on by itself: send the same request again until it
-  answers 200. Until a block has, its `?unblock` answers 409. The `[Controls]`
+  answers 200, after a restart too. Halts and releases are made one at a time: behind an
+  unfinished one the next refuses orders at once, or takes them again, but its book
+  changes state later, and a scheduled uncross may run on it before that. Until a block has, its `?unblock` answers 409. The `[Controls]`
   line says `is NOT finished`, and a second one without that comes at the end.
 - **Check the number.** A participant id nobody uses is accepted, and blocks
   nobody.

@@ -94,6 +94,9 @@ void aReplicaBehindACheckpointGetsTheFiles() {
     uint64_t term = 0;
     std::string err;
     assert(!t[2].quorum->requestPromotion(term, err) && err.find("has to restart") != std::string::npos);
+    // The copy has its journal's name now, which is no failure of the disk.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    assert(!t[2].journal->halted());
 
     t.halt(2);
     assert(coveredBy(t[2].path) == covered);

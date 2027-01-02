@@ -63,6 +63,10 @@ struct ReplicationSink {
     // This node was elected: put the term on the journal (Journal::setTerm) and
     // make a TermStart record durable. No call follows a true return.
     virtual bool beginTerm(uint64_t, std::string& err) { return notHere(err); }
+    // Asked several times a second while this node does not lead, records or
+    // none: can it still take one? False, `err` saying why, when its journal's
+    // file was removed or replaced.
+    virtual bool check(std::string&) { return true; }
 
 private:
     static bool notHere(std::string& err) {

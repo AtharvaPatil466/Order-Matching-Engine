@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <set>
 
@@ -188,6 +189,38 @@ void aWitnessThatLeadsTradesNothing() {
     assert(!holdsOrder(t[1].path, 77) && !holdsOrder(t[2].path, 77));
 }
 
+// No record comes, and the witness's file is another one or none. It lets go of
+// the primary, which goes on with the other replica, and does not lead.
+void anIdleWitnessNoticesThatItsJournalIsGone() {
+    for (const bool replaced : {true, false}) {
+        Trio t("gone", 2);
+        t.promote(0);
+        t[0].write(1, 5);
+        t.settle(0);
+        until([&] { return t[0].quorum->status().peers[1].connected; });
+        assert(!t[2].journal->halted());
+        const std::string path = t[2].path, away = path + ".away";
+        std::filesystem::rename(path, away);
+        if (replaced) std::filesystem::copy_file(away, path);
+        until([&] { return t[2].journal->halted() && !t[0].quorum->status().peers[1].connected; });
+        assert(t[2].quorum->status().lastRefusal.find("removed or replaced") != std::string::npos);
+        t[0].write(100, 5);
+        until([&] { return t[0].committed() == t[0].journal->lastIndex(); });
+        const uint64_t term = t[2].quorum->status().term;
+        uint64_t won = 0;
+        std::string err;
+        assert(!t[2].quorum->requestPromotion(won, err) && err.find("removed or replaced") != std::string::npos);
+        assert(t[2].quorum->status().term == term && !t[0].commit->deposed() && "and disturbs nobody");
+        // The file put back, a restart goes on from it.
+        t.halt(2);
+        std::filesystem::rename(away, path);
+        t.boot(2);
+        t.settle(0);
+        for (int i = 0; i < 3; ++i) t.halt(i);
+        sameLogs(pathsOf(t));
+    }
+}
+
 void noQuorumNoPromotion() {
     Trio t("lonely");
     t.halt(0);
@@ -292,6 +325,8 @@ int main() {
     std::puts("a witness hands its records to an engine: ok");
     aWitnessThatLeadsTradesNothing();
     std::puts("a witness that leads trades nothing: ok");
+    anIdleWitnessNoticesThatItsJournalIsGone();
+    std::puts("an idle witness notices that its journal is gone: ok");
     noQuorumNoPromotion();
     std::puts("no quorum, no promotion: ok");
     strangersChangeNothing();

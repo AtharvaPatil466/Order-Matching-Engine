@@ -142,6 +142,18 @@ def main(home):
         url + "/metrics", headers={"Authorization": "Bearer " + TOKEN}), timeout=20).read()
     if json.loads(metrics)["gatewayReportStoreFailed"] != 1:
         sys.exit("FAIL: the store did not fail, so requests are still taken")
+
+    # The standby from the start, which never had a primary: another file under
+    # its journal's name halts it, as it would an engine that trades.
+    del alerts[:]
+    wal = os.path.join(home, "standby.wal")
+    shutil.copyfile(wal, wal + ".copy")
+    os.rename(wal, wal + ".aside")
+    os.rename(wal + ".copy", wal)
+    until("an alert that the standby's journal halted", standbyLog, lambda: of("Journal"))
+    time.sleep(1)
+    if len(of("Journal")) != 1 or "HALTED" not in of("Journal")[0]["message"]:
+        sys.exit("FAIL: not one alert that the standby's journal halted: %s" % alerts)
     print("PASS: a halted journal, a standby without a primary and a removed or replaced file each send one alert")
 
 

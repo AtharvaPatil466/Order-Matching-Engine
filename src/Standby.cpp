@@ -163,10 +163,25 @@ bool Standby::beginTerm(uint64_t term, std::string& err) {
     return true;
 }
 
+bool Standby::stopIfJournalGone(std::string& err) {
+    if (!engine_.haltIfIdleJournalGone()) return false;
+    (void)stop("the journal cannot be written: its file was removed or replaced", err);
+    return true;
+}
+
+bool Standby::check(std::string& err) {
+    if (leaving_.load(std::memory_order_acquire)) return true;   // promoted or closing
+    return !stopIfJournalGone(err) && (err = fault()).empty();
+}
+
 bool Standby::stop(const std::string& why, std::string& err) {
     err = "this standby has stopped applying: " + why;
     {
         std::lock_guard<std::mutex> lock(faultMutex_);
+        if (!fault_.empty()) {   // the owner's thread and the link's found the same halt
+            err = fault_;
+            return false;
+        }
         fault_ = err;
     }
     obSink().log(obEvent("standby_stopped", LogSeverity::Error)
@@ -246,6 +261,7 @@ bool Standby::advance(std::string& err) {
     }
     if (step_ == Step::LinkStopped) {
         // Asked again: the append that was running may be the one that failed.
+        if (stopIfJournalGone(err)) return false;
         if (err = fault(); !err.empty()) return false;
         const uint64_t next = terms_.term() + 1;
         if (!terms_.advanceTo(next, err)) return false;
@@ -281,7 +297,9 @@ bool Standby::advance(std::string& err) {
 
 void Standby::stopLinkIfFaulted() {
     std::lock_guard<std::mutex> lock(promoteMutex_);
-    if (closed_ || leaving_.load(std::memory_order_acquire) || fault().empty()) return;
+    if (closed_ || leaving_.load(std::memory_order_acquire)) return;
+    if (std::string err; !commitPoint_) (void)stopIfJournalGone(err);
+    if (fault().empty()) return;
     leaving_.store(true, std::memory_order_release);
     if (owner_.stopLink) owner_.stopLink();
 }

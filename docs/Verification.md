@@ -4,7 +4,7 @@
 
 > **Auction.tla** (session state machine through the enforced transition table): zero violations at `Auction.cfg`, `NoReopenAfterClose` included — 478,401 states generated, 199,348 distinct · four broken cfgs fail as required · 2026-10-22 <!-- claim:tla-auction -->
 
-> **Library-only specs**: Oco.tla · Risk.tla — each verified with a broken-variant sanity check (TLC finds a violation in under 1,000 states); 198 and 800 distinct states. They model code `OrderEngine` never calls (see Scope) <!-- claim:tla-small-specs -->
+> **Oco and Risk**: Oco.tla · Risk.tla — each verified with a broken-variant sanity check (TLC finds a violation in under 1,000 states); 198 and 800 distinct states. They model library code, but for Risk's position ledger, which `OrderEngine` runs (see Scope) <!-- claim:tla-small-specs -->
 
 > **ReplicatedJournal.tla** (the replicated journal of [HighAvailability.md](HighAvailability.md) §5; the code is `QuorumCore`): zero violations at `ReplicatedJournal.cfg` (301,500 distinct states) and `ReplicatedJournalTerms.cfg` (579,685), and, run by hand, `ReplicatedJournalDeep.cfg` (15,672,623) · each of six broken cfgs, one per finding of the deleted replication's audit and one that commits an older term's record by count, fails on its property, and each of three witnesses fails, so promotion, acks after it, a deposed primary's writes and a resync that cuts a suffix are all reached · checked by CI on every push <!-- claim:tla-replicated-journal -->
 
@@ -14,22 +14,22 @@
 
 "Runs" means the shipped binary `OrderEngine` (`src/main.cpp`) executes that
 code in a production-shaped configuration, not that some test reaches it.
-Checked by reading every caller in `src/` on 2026-11-14.
+Checked by reading every caller in `src/` on 2027-01-02.
 
 | Spec | Code it models | Run by `OrderEngine`? |
 |---|---|---|
 | `MatchingEngine.tla` | `OrderBook::match`, `modifyOrder`, `cancelReplace` (Limit orders, default STP) | Yes: every order the gateway accepts |
-| `Auction.tla` | `OrderBook::transitionAllowed`, `setTradingStateLocked`, the uncross | Partly by default: the volatility breaker (on, 5%) enters and leaves `VolatilityAuction`; the session table runs only with `--session-schedule` |
+| `Auction.tla` | `OrderBook::transitionAllowed`, `setTradingStateLocked`, the uncross | Partly by default: the volatility breaker (on, 5%) enters and leaves `VolatilityAuction`; an operator's `POST /controls` halts and resumes; the session phases run only with `--session-schedule` |
 | `MpscQueue.tla` | `include/MpscQueue.h`, the per-worker request queue | Yes: `startAsync` (`main.cpp`) |
 | `EngineConsumer.tla` | `MatchingEngine::workerLoop` wake-up protocol | Yes |
 | `SnapshotLocked.tla` | `OrderBook::getSnapshot` under `bookLock_` | Yes, when the admin server serves `GET /book` or `/audit` |
 | `Oco.tla` | `ContingencyManager` behind `MatchingEngine::registerOco` | **No.** Nothing in `src/` outside `MatchingEngine.cpp` calls `registerOco`; no gateway message or admin route creates an OCO pair. Library code, exercised by tests |
-| `ReplicatedJournal.tla`, `ReplicatedJournalVote.tla` | The replication protocol of [HighAvailability.md](HighAvailability.md) §5: `QuorumCore` (`src/QuorumCore.cpp`) | Only on a node with `--peers`. `QuorumModelTest` checks the models' properties on the code after every step of random runs |
-| `Risk.tla` | `HierarchicalRiskManager` and the position ledger (`tryReserveWorking`) | **No.** `mapParticipant`, `setRiskTierLimits` and `setPositionLimit` have no caller in `src/`, so `riskActive_` and `positionLimitsActive_` stay false and the checks return at their first line. Library code, exercised by tests. The spec has two tiers; the code has four |
+| `ReplicatedJournal.tla`, `ReplicatedJournalVote.tla`, `ReplicatedJournalReplace.tla` | The replication protocol of [HighAvailability.md](HighAvailability.md) §5: `QuorumCore` (`src/QuorumCore.cpp`) | Only on a node with `--peers`. `QuorumModelTest` checks the models' properties on the code after every step of random runs |
+| `Risk.tla` | `HierarchicalRiskManager` and the position ledger (`tryReserveWorking`) | Partly. `OrderEngine` calls `setPositionLimit` for each configured participant, so the position ledger runs. `mapParticipant` and `setRiskTierLimits` have no caller in `src/`, so `riskActive_` stays false and no tier is checked; the tiers are exercised by tests only. The spec has two tiers; the code has four |
 
 `Oco.tla` and `Risk.tla` stay in CI, in their own step labelled library-only,
-because they are cheap and the code they model is public API with tests; they
-say nothing about the binary. `Snapshot.tla`, which modelled the lockless
+because they are cheap and the code they model is public API with tests; the
+binary runs only Risk's position ledger. `Snapshot.tla`, which modelled the lockless
 `getSnapshot` that no longer exists, is deleted; `SnapshotLockedBroken.cfg`
 (`BUG = "reader_unlocked"`) is that model now, and CI requires it to fail.
 
@@ -70,7 +70,7 @@ One symbol's continuous book, as `OrderBook::match`, `modifyOrder` and
   order's price.
 - **StpCancelIncoming**: the front order is the aggressor's own participant's,
   so the aggressor's remainder is cancelled and nothing trades. This is
-  `STPMode::DefaultCancelIncoming`, the only mode either binary runs (neither
+  `STPMode::DefaultCancelIncoming`, the only mode `OrderEngine` runs (it never
   calls `setSTPMode`).
 - **Rest**: the aggressor crosses nothing, and its remainder joins the back of
   its level.
@@ -259,7 +259,7 @@ were deleted with them.
 
 - That the C++ does what the spec does, in general. No refinement mapping
   links the two (`Refinement.tla`, which claimed to be one, never parsed and
-  has been deleted). Trace validation (below) checks sampled runs of the
+  has been deleted). Trace validation (above) checks sampled runs of the
   C++ book against the spec; it is testing, not proof.
 - Anything about the price band or the volatility breaker. The spec's
   Replace re-aggresses through the same Match steps as Submit, and since
@@ -457,7 +457,7 @@ At `ReplicatedJournal.cfg` (terms 1–2, two records) one promotion can happen, 
 
 With `OB_REPLICATION_TRACE` set, a node writes a line for each protocol step it takes. `spec/replication_trace.py` puts three nodes' files in one order, each line after what caused it (host clock where nothing did), and TLC runs `spec/TraceReplicatedJournal.tla`, in which a step fires only as the `ReplicatedJournalVote.tla` action the line names, with its arguments. A step the spec cannot take stops TLC. A run is cut into windows of 40 lines, numbered from their own smallest index; each must end in the state the next begins in, so together they are one behaviour. `scripts/chaos_ha.sh` does this after every run: seed 2's five minutes of faults are 89,238 lines, and all are steps of the spec (2026-12-23, on the dev box).
 
-Its self-test (in `tla.yml`) takes a hand-written run with a deposed primary, a cut, three kills and a replaced node, and must refuse 20 falsified copies, among them a commit nobody acknowledged, a vote for a shorter journal, a cut that was not made, a restart in an older term and a witness that writes an order.
+Its self-test (in `tla.yml`) takes a hand-written run with a deposed primary, a cut, three kills and a replaced node, and must refuse 22 falsified copies, among them a commit nobody acknowledged, a vote for a shorter journal, a cut that was not made, a restart in an older term and a witness that writes an order.
 
 **What it does not show.** Only steps the code says it took: a step that leaves no line is caught when a later line disagrees with it. A kill can lose the last line, so what the restart reports, its length and term, supplies that step. A node replaced with a copy of the primary's journal (the harness does it when a checkpoint has passed a node, writes a `Copy` line and counts it in the summary) is taken as that primary sending it every record. A message delivered after its sender stepped down is taken as delivered before. The invariants about acknowledged records start again in each window.
 
@@ -482,18 +482,20 @@ Its self-test (in `tla.yml`) takes a hand-written run with a deposed primary, a 
 | `spec/Auction.cfg`, `spec/AuctionBroken*.cfg` | The bounds CI checks; four broken variants CI requires to fail |
 | `spec/Oco.tla` | OCO (one-cancels-other) atomicity — cancel sibling on fill. Library only |
 | `spec/Oco.cfg` / `spec/OcoBroken.cfg` | Config + broken variant |
-| `spec/Risk.tla` | Risk limit enforcement, two tiers: one Firm over Traders T1, T2. Library only |
+| `spec/Risk.tla` | Risk limit enforcement, two tiers: one Firm over Traders T1, T2. The tiers are library only |
 | `spec/Risk.cfg` / `spec/RiskBroken.cfg` | Config + broken variant |
 | `spec/ReplicatedJournal.tla` | The replicated journal of HighAvailability.md (section above) |
 | `spec/ReplicatedJournal.cfg`, `spec/ReplicatedJournalTerms.cfg` | The two bounds CI checks |
+| `spec/ReplicatedJournalVote.tla`, `spec/ReplicatedJournalVote*.cfg` | The same with the vote in steps and a witness's handover (top of this page) |
+| `spec/ReplicatedJournalReplace.tla`, `spec/ReplicatedJournalReplace*.cfg` | That, with a voter that lost its disk and comes back empty. CI checks `ReplicatedJournalReplace.cfg`, and requires four broken variants and two that show what is reached to fail; `ReplicatedJournalReplaceTerms.cfg` is run by hand |
 | `spec/TraceReplicatedJournal.tla`, `spec/replication_trace.py` | Trace validation: `ReplicatedJournalVote.tla` constrained to follow three nodes' traces |
 | `spec/ReplicatedJournalDeep.cfg` | The deeper bound, run by hand |
 | `spec/ReplicatedJournalBroken*.cfg` | Six non-vacuity variants, one per audit finding and one for the own-term commit rule; CI requires each to fail on its property |
 | `spec/ReplicatedJournalWitness*.cfg` | Three witnesses; CI requires each invariant to fail |
 
-## Library-only specs: Oco and Risk
+## Oco and Risk
 
-Each has a committed broken cfg, with one safety property's enforcement removed, that `tla.yml` requires to fail on that property, so the correct spec's pass is not vacuous for it. The bounds are small: the correct cfgs reach 800 (Risk) and 198 (Oco) distinct states. Neither models code `OrderEngine` runs (Scope, above). <!-- claim:tla-small-specs -->
+Each has a committed broken cfg, with one safety property's enforcement removed, that `tla.yml` requires to fail on that property, so the correct spec's pass is not vacuous for it. The bounds are small: the correct cfgs reach 800 (Risk) and 198 (Oco) distinct states. Of what they model, `OrderEngine` runs only Risk's position ledger (Scope, above). <!-- claim:tla-small-specs -->
 
 | Spec | Property Verified | Broken Variant |
 |------|------------------|----------------|

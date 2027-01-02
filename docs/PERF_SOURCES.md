@@ -54,11 +54,11 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 
 | Where | Numbers | Source | Raw artifact |
 |---|---|---|---|
-| README.md:55 | 1472 bytes | PARAM | n/a: not a measurement |
-| README.md:41,67 | 40% | CODE | the LMM/DMM floor constant |
-| README.md:62,64 | 5% | CODE | `cbThreshold_`, `marketProtectionPct_` |
-| README.md:106 | 143 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path A, median of five |
-| README.md:107 | 95 µs | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path D, median of five |
+| README.md:56 | 1472 bytes | PARAM | n/a: not a measurement |
+| README.md:42,68 | 40% | CODE | the LMM/DMM floor constant |
+| README.md:63,65 | 5% | CODE | `cbThreshold_`, `marketProtectionPct_` |
+| README.md:107 | 143 ns | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path A, median of five |
+| README.md:108 | 95 µs | X86-71B332F-VM | `results/71b332f…/honest-prod-*.txt` Path D, median of five |
 
 ### BENCHMARKS.md
 
@@ -261,7 +261,7 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 
 | Where | Numbers | Source | Raw artifact |
 |---|---|---|---|
-| README.md:366 | 60 s | CODE | `TcpGateway::idleTimeout_` |
+| README.md:368 | 60 s | CODE | `TcpGateway::idleTimeout_` |
 | Project_Overview.md:106 | 1 MiB · 60 s | CODE | `TcpGateway::kMaxWriteBufBytes`, `TcpGateway::idleTimeout_` |
 | Project_Overview.md:330,478 | 1 MiB | CODE | `TcpGateway::kMaxWriteBufBytes` |
 | Project_Overview.md:135 | 4 bytes | CODE | `ReportStore` index: one `uint32_t` record number per report |

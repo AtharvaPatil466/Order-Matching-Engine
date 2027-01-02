@@ -489,9 +489,9 @@ minute
 The other books trade on. A worker that sticks just as a checkpoint takes its copy
 holds them for 5 seconds: the checkpoint then gives up (`checkpoint_gave_up_on_worker`)
 and is tried again. **A kill switch does not get past a stuck
-worker:** it cancels on every other worker's books at once, but its answer waits for
-all of them, and until it has it the order port answers nobody (with
-`POST /controls?block=N`, the admin port). Look at the disk (`dmesg`, `iostat`).
+worker:** it cancels on every other worker's books at once, but its answer, and that
+of whatever its session sent after it, waits for all of them. Other sessions go on.
+`POST /controls?block=N` waits the same way, and holds the admin port. Look at the disk (`dmesg`, `iostat`).
 If it does not come back, stop the engine: `SIGTERM`, exit code 1 after a minute or two as above, or `kill -9`, to the
 same effect. If it does, the engine goes on by itself; nothing says so but the
 answers.
@@ -835,7 +835,10 @@ does not mean the book took the order: a reject decided while matching
 and the execution report that follows says what happened.
 
 A participant's `KillSwitch` message (type 5) cancels all of that
-participant's resting orders. Each cancel is journaled. It is a one-shot sweep,
+participant's resting orders. Each cancel is journaled. The cancels' reports may
+come before its Ack, which says that every book is swept. An Error
+`QueueBackpressure` says that a worker's queue was full and its books were not:
+send it again. It is a one-shot sweep,
 not a halt: the participant can send new orders straight away. To keep it out,
 an operator blocks it (§4, "Stopping trading by hand").
 

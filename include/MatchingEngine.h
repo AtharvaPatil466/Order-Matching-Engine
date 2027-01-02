@@ -293,6 +293,11 @@ public:
 
     // Kill switch: cancel all orders for a participant across ALL symbols
     uint64_t killSwitch(ParticipantId participantId);
+    // Async only, and without waiting: queue that sweep on every worker, behind
+    // everything queued before it, with ends[w] its position + 1 in worker w's
+    // ring (see lastQueuedEnd). Refused if a worker had no room for it, or the
+    // engine is stopping; the workers that took it sweep their books all the same.
+    SubmitResult submitKill(ParticipantId participantId, std::vector<uint64_t>& ends);
 
     // Risk management
     void setRiskLimits(SymbolId symbolId, ParticipantId participantId, const RiskLimits& limits);

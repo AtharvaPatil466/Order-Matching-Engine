@@ -1049,6 +1049,8 @@ void TcpGateway::processMessage(int fd, ClientState& state, const OrderRequest& 
     }
 
     SubmitResult result = SubmitResult::rejected(RejectReason::EngineStopped);
+    const bool pipelined = engine_.isAsync() && reports_;
+    std::vector<uint64_t> sweepEnds;   // a pipelined kill switch: its place on each worker
 
     // Ownership enforcement is only meaningful once the identity is verified.
     // With auth off, req.participantId is an unchecked claim, so enforcing
@@ -1076,8 +1078,12 @@ void TcpGateway::processMessage(int fd, ClientState& state, const OrderRequest& 
                                                 req.newPrice, req.newQty, requester);
             break;
         case OrderRequest::Type::KillSwitch:
-            engine_.killSwitch(req.participantId);
-            result = SubmitResult::accepted(0);
+            if (pipelined) {
+                result = engine_.submitKill(req.participantId, sweepEnds);
+            } else {
+                engine_.killSwitch(req.participantId);
+                result = SubmitResult::accepted(0);
+            }
             break;
         default:
             result = SubmitResult::rejected(RejectReason::InvalidQuantity);
@@ -1097,13 +1103,11 @@ void TcpGateway::processMessage(int fd, ClientState& state, const OrderRequest& 
     // the next frame and every other session. Without them there is no step
     // end to wait for, and it waits out the drain as it always did.
     //
-    // The kill switch drains every worker inside killSwitch() already; it is
-    // answered once the journal is synced, from this thread (rare).
+    // A kill switch is a request of every worker: its answer waits for the last
+    // of them, so one that is stuck keeps that answer and nobody else's.
     // The halt check runs on a sync engine too: its kill switch has no result
     // of its own, and on a halted journal it cancels nothing (DA-1).
-    const bool kill = req.type == OrderRequest::Type::KillSwitch;
-    const bool deferred = engine_.isAsync() && reports_ && result.isAccepted() && !kill;
-    const auto owe = [&] {
+    if (pipelined && result.isAccepted()) {
         ClientState::Owed answer;
         answer.waiting = true;
         answer.answerNo = ++state.answersOwed;
@@ -1112,50 +1116,46 @@ void TcpGateway::processMessage(int fd, ClientState& state, const OrderRequest& 
         answer.version = state.protocolVersion;
         state.owed.push_back(answer);
         ++state.waiting;
-        return answer.answerNo;
-    };
-    if (deferred) {
-        const size_t worker = engine_.workerOf(req.symbolId);
-        if (worker >= awaited_.size()) {
-            awaited_.resize(worker + 1);
-            syncedThrough_.resize(worker + 1, 0);
-            syncedDurable_.resize(worker + 1, 1);
-        }
-        const uint64_t answerNo = owe();
         // Its exact position: a report of it may pass this session's later
         // answers (sendResponse), so its own must be out by its step end.
-        awaited_[worker].push_back(
-            {fd, state.connId, answerNo, MatchingEngine::lastQueuedEnd()});
-        // Already covered: a step end this thread has seen ran it (it cannot
-        // have, as the event thread pumps no step end in between, but nothing
-        // must wait for a step end that has been).
-        if (awaited_[worker].back().target <= syncedThrough_[worker])
-            releaseAnswers(worker, syncedThrough_[worker], syncedDurable_[worker] != 0);
+        Awaited a{fd, state.connId, answer.answerNo, MatchingEngine::lastQueuedEnd(), nullptr};
+        if (sweepEnds.empty()) {
+            await(engine_.workerOf(req.symbolId), std::move(a));
+        } else {
+            a.sweep = std::make_shared<Sweep>(Sweep{sweepEnds.size(), RejectReason::None});
+            sweepShares_ += sweepEnds.size() - 1;
+            for (size_t w = 0; w < sweepEnds.size(); ++w) {
+                a.target = sweepEnds[w];
+                await(w, a);
+            }
+        }
         if (state.waiting >= kMaxWaitingAnswers && !state.readsPaused)
             setReadInterest(fd, state, false);
         return;
     }
     if (result.isAccepted()) {
-        if (engine_.isAsync()) {
-            engine_.waitForDrain();
-            if (kill && reports_ && !engine_.syncJournalForReports())
-                result = SubmitResult::rejected(RejectReason::JournalHalted);
-        }
+        if (engine_.isAsync()) engine_.waitForDrain();
         if (const Journal* j = engine_.getJournal(); j && j->halted()) {
             result = SubmitResult::rejected(RejectReason::JournalHalted);
         }
     }
-    if (commit_ && result.isAccepted()) {   // the kill, synced: a quorum has yet to take it
-        const uint64_t answerNo = owe();
-        awaitedCommit_.push_back({fd, state.connId, answerNo, engine_.durableIndex()});
-        if (state.waiting >= kMaxWaitingAnswers && !state.readsPaused)
-            setReadInterest(fd, state, false);
-        pumpReports();
-        return;
-    }
     sendResponse(fd, answerTo(wireReq.orderId, result));
-    // The request has run (waitForDrain above): its reports follow its answer.
-    if (engine_.isAsync()) pumpReports();
+}
+
+// The request ending at a.target in `worker`'s ring is answered by its step end.
+void TcpGateway::await(size_t worker, Awaited a) {
+    if (worker >= awaited_.size()) {
+        awaited_.resize(worker + 1);
+        syncedThrough_.resize(worker + 1, 0);
+        syncedDurable_.resize(worker + 1, 1);
+    }
+    const uint64_t target = a.target;
+    awaited_[worker].push_back(std::move(a));
+    // Already covered: a step end this thread has seen ran it (it cannot
+    // have, as the event thread pumps no step end in between, but nothing
+    // must wait for a step end that has been).
+    if (target <= syncedThrough_[worker])
+        releaseAnswers(worker, syncedThrough_[worker], syncedDurable_[worker] != 0);
 }
 
 // The Ack or Error for a request: the client's own order id, and the reason as
@@ -1493,14 +1493,7 @@ void TcpGateway::releaseInJournalOrder() {
         }
     }
     if (watermark != 0) releasedThrough_ = std::max(releasedThrough_, watermark - 1);
-    if (commit_) {
-        while (!awaitedCommit_.empty() && awaitedCommit_.front().target <= point) {
-            const Awaited a = awaitedCommit_.front();
-            awaitedCommit_.pop_front();
-            settleAnswer(a.fd, a.connId, a.answerNo, RejectReason::None);
-        }
-        noteCommitState(durable, point);
-    }
+    if (commit_) noteCommitState(durable, point);
     if (haltedAt_ == kNever) return;
     for (size_t w = 0; w < laneCount_; ++w)
         while (!lanes_[w].events.empty() && lanes_[w].events.back().index >= haltedAt_) {
@@ -1512,9 +1505,10 @@ void TcpGateway::releaseInJournalOrder() {
 // What a node without a quorum shows of itself, and what it holds.
 void TcpGateway::noteCommitState(uint64_t durable, uint64_t point) {
     heldItems_ = 0;
-    size_t answers = awaitedCommit_.size();
+    size_t answers = 0;
     for (size_t w = 0; w < laneCount_; ++w) heldItems_ += lanes_[w].events.size() + lanes_[w].steps.size();
     for (const auto& q : awaited_) answers += q.size();
+    answers -= sweepShares_;
     const auto now = std::chrono::steady_clock::now();
     if (point != lastPoint_ || durable <= point) {
         lastPoint_ = point;
@@ -1576,8 +1570,7 @@ void TcpGateway::pumpReports() {
         }
         held.clear();
     }
-    // No reaping here: processMessage() calls this while feedBytes() still
-    // holds its session. The event loop reaps between passes. Nor, with a
+    // No reaping here: the event loop does that between passes. Nor, with a
     // report store, sending: the reports wait in released_ for the pass's one
     // releaseReports(), so the requests a pass runs share one sync.
 }
@@ -1594,10 +1587,18 @@ void TcpGateway::releaseAnswers(size_t worker, uint64_t taken, bool durable) {
     }
     std::deque<Awaited>& q = awaited_[worker];
     while (!q.empty() && q.front().target <= taken) {
-        const Awaited a = q.front();
+        const Awaited a = std::move(q.front());
         q.pop_front();
-        settleAnswer(a.fd, a.connId, a.answerNo,
-                     durable ? RejectReason::None : RejectReason::JournalHalted);
+        RejectReason refused = durable ? RejectReason::None : RejectReason::JournalHalted;
+        if (a.sweep) {
+            if (refused != RejectReason::None) a.sweep->refused = refused;
+            if (--a.sweep->left != 0) {
+                --sweepShares_;
+                continue;
+            }
+            refused = a.sweep->refused;
+        }
+        settleAnswer(a.fd, a.connId, a.answerNo, refused);
     }
 }
 

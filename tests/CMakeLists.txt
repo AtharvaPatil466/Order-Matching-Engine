@@ -2279,6 +2279,14 @@ add_test(NAME EngineStandbyTest
          COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/engine_standby.py $<TARGET_FILE:OrderEngine>)
 set_tests_properties(EngineStandbyTest PROPERTIES TIMEOUT 900 LABELS "project;integration;recovery")
 
+# The shipped binary's own session clock, through the real time (the ITCH test
+# above it has a test-only build whose clock stands still). On a weekend it
+# checks that nothing fires. Nearly all of its minute and a half is sleep.
+add_test(NAME EngineSessionClockTest
+         COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/engine_session_clock.py $<TARGET_FILE:OrderEngine>)
+set_tests_properties(EngineSessionClockTest PROPERTIES TIMEOUT 300 LABELS "project;integration"
+                     SKIP_RETURN_CODE 77)  # skip-ok: exits 77 only within minutes of midnight UTC
+
 # Lane gate (phase 2): nothing leaves for a record no quorum has, a deposed
 # primary tells nobody anything, and a replica applies committed records only.
 add_executable(QuorumAckTest QuorumAckTest.cpp)

@@ -229,6 +229,36 @@ void aRestartBeforeAStuckHaltOrReleaseIsMade(bool release) {
     std::printf("PASS aRestartBeforeAStuckHaltOrReleaseIsMade (%s)\n", release ? "release" : "halt");
 }
 
+// The process dies once one worker has halted its book and the other, stuck, has
+// not. The restart must know whose halt that was, or nobody could release it.
+void aHaltHalfMadeAtARestartCanBeReleased() {
+    const std::string copy = uniqueTempPath("controls_half_copy.journal");
+    {
+        Venue v;
+        v.hold();
+        refused(post(v.port, "?halt=all"), "202", "behind a stuck worker");
+        while (v.engine.getOrderBook(1)->getTradingState() != TradingState::Halted) std::this_thread::yield();
+        require(v.engine.syncJournalForReports(), "the journal takes it");
+        std::filesystem::copy_file(v.journal, copy, std::filesystem::copy_options::overwrite_existing);
+        v.released.count_down();
+    }
+    MatchingEngine engine;
+    engine.addSymbol(1);
+    engine.addSymbol(2);
+    require(engine.enableJournal(copy, Journal::SyncPolicy::GroupCommit), "the journal as it was");
+    engine.replayJournal();
+    engine.startAsync(2);
+    const auto state = [&](SymbolId s) { return engine.getOrderBook(s)->getTradingState(); };
+    require(state(1) == TradingState::Halted, "the halt that was made is kept");
+    engine.getKillSwitch().globalHalt();
+    require(state(1) == TradingState::Halted && state(2) == TradingState::Halted, "asked again, all are halted");
+    engine.getKillSwitch().releaseGlobalHalt();
+    require(state(1) == TradingState::Continuous && state(2) == TradingState::Continuous, "released, all trade");
+    engine.stopAsync();
+    std::remove(copy.c_str());
+    std::puts("PASS aHaltHalfMadeAtARestartCanBeReleased");
+}
+
 // A write that does not return, under a policy that holds the journal for it.
 void aStuckJournalDoesNotHoldTheAdminPort() {
     Venue v;
@@ -252,6 +282,7 @@ int main() {
     aHaltAndItsReleaseBehindAStuckWorker();
     aRestartBeforeAStuckHaltOrReleaseIsMade(false);
     aRestartBeforeAStuckHaltOrReleaseIsMade(true);
+    aHaltHalfMadeAtARestartCanBeReleased();
     aStuckJournalDoesNotHoldTheAdminPort();
     const std::string journal = uniqueTempPath("controls.journal");
     {

@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <latch>
 #include <mutex>
 #include <netinet/in.h>
@@ -143,9 +144,9 @@ struct Venue {
     RejectReason submit(SymbolId s, OrderId id, ParticipantId p) {
         return engine.submitOrder(s, id, p, Side::Buy, kPx, 10, OrderType::Limit).rejectReason;
     }
-    void hold() {
+    void hold(SymbolId s = 2) {
         armed = true;
-        require(submit(2, 100, 9) == RejectReason::None, "the order the worker sticks in");
+        require(submit(s, 100, 9) == RejectReason::None, "the order the worker sticks in");
         reached.wait();
     }
 };
@@ -197,6 +198,37 @@ void aHaltAndItsReleaseBehindAStuckWorker() {
     std::puts("PASS aHaltAndItsReleaseBehindAStuckWorker");
 }
 
+// The process dies with a halt, or its release, still queued for the stuck
+// worker, and another change journaled since. That record must not call the book
+// halted, or released: asked again after the restart, 200 has to mean it.
+void aRestartBeforeAStuckHaltOrReleaseIsMade(bool release) {
+    const std::string copy = uniqueTempPath("controls_stuck_copy.journal");
+    {
+        Venue v;
+        if (release) untilDone(v.port, "?halt=2", R"("haltedSymbols":[2])");
+        v.hold(0);   // on the same worker, and not halted
+        refused(post(v.port, release ? "?resume=2" : "?halt=2"), "202", "behind a stuck worker");
+        v.engine.getKillSwitch().throttle(7, 0.0);   // what ?block=7 does first
+        require(v.engine.syncJournalForReports(), "the journal takes it");
+        std::filesystem::copy_file(v.journal, copy, std::filesystem::copy_options::overwrite_existing);
+        v.released.count_down();
+    }
+    MatchingEngine engine;
+    engine.addSymbol(1);
+    engine.addSymbol(2);
+    require(engine.enableJournal(copy, Journal::SyncPolicy::GroupCommit), "the journal as it was");
+    engine.replayJournal();
+    engine.startAsync(2);
+    require(engine.getKillSwitch().isThrottled(7), "the later change is there");
+    release ? engine.getKillSwitch().unhaltSymbol(2) : engine.getKillSwitch().haltSymbol(2);
+    require(engine.getOrderBook(2)->getTradingState() ==
+                (release ? TradingState::Continuous : TradingState::Halted),
+            release ? "released again, the book trades" : "halted again, the book is halted");
+    engine.stopAsync();
+    std::remove(copy.c_str());
+    std::printf("PASS aRestartBeforeAStuckHaltOrReleaseIsMade (%s)\n", release ? "release" : "halt");
+}
+
 // A write that does not return, under a policy that holds the journal for it.
 void aStuckJournalDoesNotHoldTheAdminPort() {
     Venue v;
@@ -218,6 +250,8 @@ void aStuckJournalDoesNotHoldTheAdminPort() {
 int main() {
     aStuckWorkerDoesNotHoldTheAdminPort();
     aHaltAndItsReleaseBehindAStuckWorker();
+    aRestartBeforeAStuckHaltOrReleaseIsMade(false);
+    aRestartBeforeAStuckHaltOrReleaseIsMade(true);
     aStuckJournalDoesNotHoldTheAdminPort();
     const std::string journal = uniqueTempPath("controls.journal");
     {

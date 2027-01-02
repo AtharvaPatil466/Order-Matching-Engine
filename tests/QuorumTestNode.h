@@ -35,6 +35,7 @@ struct QuorumSink : ReplicationSink {
         journal.flush();
         return true;
     }
+    bool check(std::string& err) override { return JournalOnlySink(journal).check(err); }
 };
 
 // One direction of dialling: `from` dials port(), and reaches `to`'s port. Cut,

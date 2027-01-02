@@ -533,7 +533,10 @@ struct QuorumNode::Impl {
         milliseconds backoff = options.minBackoff;
         size_t turn = 0;
         while (!stop.raised()) {
-            if (!canFollow()) {
+            std::string why;
+            const bool there = journalIsThere(why);
+            if (!there) refused(why);
+            if (!there || !canFollow()) {
                 if (core.role() == QuorumCore::Role::Primary) announce();
                 stop.waitFor(kStalledPoll);
                 continue;
@@ -622,6 +625,11 @@ struct QuorumNode::Impl {
         }
     }
 
+    bool journalIsThere(std::string& why) {
+        std::lock_guard<std::mutex> lock(mu);
+        return core.journalIsThere(why);
+    }
+
     bool canFollow() {
         if (core.role() != QuorumCore::Role::Follower) return false;
         std::lock_guard<std::mutex> lock(mu);
@@ -695,6 +703,10 @@ struct QuorumNode::Impl {
                 conn.queue(encode(repl::Refuse{core.term(), why}));
                 (void)conn.push();
                 return;
+            }
+            if (!journalIsThere(why)) {
+                refused(why);
+                return conn.refuse(core.term(), why);
             }
             const bool open = conn.pull();
             repl::Append all;
@@ -838,6 +850,7 @@ struct QuorumNode::Impl {
                     newTerm = core.term();
                     return true;
                 }
+                if (!core.journalIsThere(err)) return false;   // before a vote is asked for
                 if (!core.campaign(ballot.term, ballot.last, err)) return false;
             }
             if (hold(ballot)) {

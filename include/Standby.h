@@ -100,6 +100,7 @@ public:
     bool truncateTo(uint64_t index, std::string& err) override;
     bool commit(uint64_t index, std::string& err) override;
     bool beginTerm(uint64_t term, std::string& err) override;
+    bool check(std::string& err) override;
     uint64_t applied() const { return applied_.load(std::memory_order_acquire); }
 
     // Makes this node the primary of a new term. True once its order port is
@@ -116,7 +117,10 @@ public:
     std::string fault() const;
 
     // The owner's thread, now and then: a standby that has stopped applying
-    // lets go of the link, so the primary holds nothing for it.
+    // lets go of the link, so the primary holds nothing for it. A pair's looks
+    // here whether its journal's file is still there, since no record may come
+    // for hours. A quorum's does so in check(), where no copy of the primary's
+    // files can be taking the journal's place (QuorumCopy.h).
     void stopLinkIfFaulted();
     // The process is stopping: waits out a promotion, then refuses any other,
     // and stops the link.
@@ -129,6 +133,7 @@ private:
 
     bool stop(const std::string& why, std::string& err);   // sets fault_; false
     bool following(std::string& err) const;
+    bool stopIfJournalGone(std::string& err);   // true when it is gone
     bool advance(std::string& err);
     bool advanceByVote(std::string& err);    // Follow to MarkGone, in a quorum
     bool apply(const JournalEntry& e, std::string& err);

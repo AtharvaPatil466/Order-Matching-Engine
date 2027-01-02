@@ -1227,6 +1227,17 @@ public:
         int err = 0;
         return !file_ || isNamed(fileno(file_), filePath_, err);
     }
+    // For a node that only takes another's records, and has no commit of its own
+    // to notice: halts as the next commit would. True when this call halted it.
+    // An error other than "no such file" proves nothing and is left to the next
+    // commit. Under the append lock.
+    bool haltIfIdleFileGone() {
+        int err = 0;
+        if (!file_ || halted() || isNamed(fileno(file_), filePath_, err) || (err != 0 && err != ENOENT))
+            return false;
+        haltIfFileGone();
+        return halted();
+    }
 
     // Group commit is bounded in TIME as well as count (roadmap 1.4-D3, JRN-3):
     // an append commits the batch once its oldest entry has waited this long.

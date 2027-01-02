@@ -110,6 +110,10 @@ public:
     void leaveForCopy(const std::string& from, const repl::CopyBegin& c);
     bool lastDurable(LogPosition& out, std::string& err);
 
+    // Is its journal still the file a restart would find? Not asked of an engine
+    // that leads, which writes the journal itself, nor of a node that has
+    // stopped: a copy of the primary's files takes the journal's place then.
+    bool journalIsThere(std::string& err);
     // Hand the sink what is committed and it has not had. After the reply.
     bool applyCommitted(std::string& err);
 

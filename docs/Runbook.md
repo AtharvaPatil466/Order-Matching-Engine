@@ -393,7 +393,7 @@ starts, and again only after it was over:
 
 | Source | Level | When |
 |---|---|---|
-| `Journal` | fatal | The journal halted: no order is taken until a restart (§7). Or its file was removed or replaced, seen within a second: the next order halts it (§7, "Write failures") |
+| `Journal` | fatal | The journal halted: no order is taken until a restart (§7). Or its file was removed or replaced, seen within a second: the next order halts it (§7, "Write failures"). A standby, replica or witness halts at once (§10) |
 | `ReportStore` | fatal | The report store failed: the same (§8). A removed or replaced file is seen within a second |
 | `Replication` | fatal | On a standby or replica: it has had no primary for 10 s, so perhaps nobody trades. On the primary of a pair: another node was promoted, stop this one (§10) |
 | `Standby` | critical | On a primary: a standby or peer has been away for 10 s. Sent again when a second peer goes |
@@ -788,8 +788,9 @@ look for where the file was moved to. Before it halts, `ls -l /proc/PID/fd` show
 N: the journal's path, marked `(deleted)` if it was removed. An idle engine sends the `Journal` alert
 (§4) within a second. The same file moved back before the next order halts
 nothing and needs no restart; a copy put there does, since the engine goes on
-writing into the old one. On a standby only a removal is noticed so early, not a
-replacement. Never rotate or clean up the journal by
+writing into the old one. A standby, replica or witness is stricter: within about a
+second, records or none, it halts and takes nothing more, and only a restart ends
+that (§10, "A standby that has stopped"). Never rotate or clean up the journal by
 hand; checkpoints keep it small.
 
 **If you ran an earlier build:** before `851a1ae` (2026-12-24) an engine whose
@@ -1784,6 +1785,13 @@ standby** until it is made again.
 |---|---|
 | The books refuse a record, or the reports are not the stored ones | The two nodes differ. Keep its files, check that both run the same build (`GET /version`), and set it up again from a copy |
 | The journal or the report store cannot be written | Free the disk and restart it: it goes on from its last record |
+| The journal's file was removed or replaced | Seen within about a second, records or none. Before you stop it, find the file it has open (§7, "Write failures"). Stop it, put that file back under its name, and start it: it goes on from its last record. If the file is gone, set the node up again: a standby from a copy, a replica or witness on an empty disk ("A node that was down for long, or lost its disk") |
+
+A replica of a quorum and a witness stop in the same way, with the reason in
+`lastRefusal`. Each looks between two attempts to reach its peers, so with both
+hosts unreachable it can take some seconds longer. The other two nodes go on, and
+the next loss stops the venue. A node that replaces its own file, at a checkpoint or
+with the primary's files (exit code 75), does not count as this.
 
 ### Failover
 

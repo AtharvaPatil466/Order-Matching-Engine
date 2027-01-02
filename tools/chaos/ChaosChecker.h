@@ -22,6 +22,10 @@
 //   witness_spoke           a witness answered, reported, published or took a client's
 //                           connection, leading or not
 //   two_primaries_in_term   two nodes called themselves primary of one term
+//   kill_incomplete         an order that rested when its client's kill switch was
+//                           sent was still open, by its report stream, when the
+//                           client's next order began: the Ack came too early, or
+//                           a book was not swept
 //   order_twice             one new order is in a journal twice: a client sent it
 //                           again when it was committed after all
 //   md_session_broken       a feed used a number twice in one session, or a session
@@ -49,6 +53,7 @@ using Participant = uint64_t;
 using ClientOrder = std::pair<Participant, uint64_t>;   // the client's own order id
 
 struct AckSeen    { ClientOrder order; bool isNew; int node; double sentAt, gotAt; };
+struct KillSeen   { Participant who; int node; double sentAt, gotAt; };   // an Ack
 struct ReportSeen { ClientOrder order; uint64_t seq, digest; int node; double gotAt; };
 struct MdSeen     { ClientOrder order; int node; double gotAt; };
 struct CutOff     { int node; double from, to; };             // no other node reachable
@@ -57,6 +62,8 @@ struct Elected    { int node; uint64_t term; double seenAt; };// primary of `ter
 struct History {
     std::map<ClientOrder, double> sentAt;   // new orders
     std::vector<AckSeen> acks;
+    std::vector<KillSeen> kills;
+    std::vector<std::string> killsBroken;
     std::vector<ReportSeen> reports;
     std::vector<MdSeen> md;
     std::vector<CutOff> cutOffs;
@@ -102,6 +109,7 @@ public:
         for (const std::string& r : h_.streamsBroken) add("stream_broken", r);
         for (const std::string& r : h_.witnessTook) add("witness_spoke", r);
         for (const std::string& r : h_.duplicates) add("order_twice", r);
+        for (const std::string& r : h_.killsBroken) add("kill_incomplete", r);
         for (const std::string& r : h_.feedBroken) add("md_session_broken", r);
         subscriber();
         silent(h_.acks, "answered");
@@ -256,6 +264,8 @@ private:
 
     void toldTooEarly() {
         for (const AckSeen& a : h_.acks) judge("ack", a.order, a.node, a.sentAt, a.gotAt);
+        // Sent only with orders resting, so each has cancels a quorum must take.
+        for (const KillSeen& k : h_.kills) judge("ack", {k.who, 0}, k.node, k.sentAt, k.gotAt);
         const auto each = [&](const char* what, const auto& seen) {
             for (const auto& s : seen)
                 if (const auto sent = h_.sentAt.find(s.order); sent != h_.sentAt.end())
@@ -393,6 +403,9 @@ inline std::string selfTest() {
         for (NodeEnd& n : c.nodes) n.log.push_back({5, 2, 101, {7, 1}, true, true});
     });
     must("order_twice", [](Case& c) { c.h.duplicates.push_back("x"); });
+    must("kill_incomplete", [](Case& c) { c.h.killsBroken.push_back("x"); });
+    must("ack_from_deposed", [](Case& c) { c.h.kills.push_back({7, 0, 13, 21}); });
+    must("ack_without_quorum", [](Case& c) { c.h.kills.push_back({7, 0, 6, 7}); });
     must("md_session_broken", [](Case& c) { c.h.feedSessions[2] = 0; });
     must("md_session_broken", [](Case& c) { c.h.feedBroken.push_back("x"); });
     must("subscriber_differs", [](Case& c) { c.h.subscriberBook = "x"; });

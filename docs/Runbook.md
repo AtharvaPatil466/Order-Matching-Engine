@@ -2077,7 +2077,8 @@ replaced witness and a hung primary on one machine in about ten seconds.
 `scripts/chaos_ha.sh` puts three nodes under load for five minutes and kills,
 stops, cuts off and slows them, and stalls their disks, in an order given by
 `SEED`; then it checks all that any client was told against every node's files, and
-every node's own trace against the protocol's specification. CI runs both on
+every node's own trace against the protocol's specification. The clients send kill
+switches too: what rested must have ended before the client's next order. CI runs both on
 every push, with two more minutes on journals so small that nodes need the primary's
 files, and an hour of new seeds each night. `scripts/chaos_ha.sh regress`
 reruns the seeds that found a bug. The second line of each summary, `WITNESS

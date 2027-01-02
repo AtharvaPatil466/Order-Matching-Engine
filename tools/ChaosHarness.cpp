@@ -20,6 +20,8 @@
 //
 // --phase1 runs the asynchronous pair of phase 1 through one partition and one
 // promotion instead. It must FAIL: that build loses acknowledged orders there.
+// --no-kills sends no kill switch: the order flow of the seeds from before they
+// were sent. --phase1 never sends one.
 // --quiet injects nothing, in either mode, and must PASS: the checker finds
 // nothing wrong with nodes nothing happened to.
 //
@@ -37,7 +39,7 @@ namespace {
 struct Options {
     ClusterConfig cluster;
     double seconds{300};
-    bool selfTest{false}, quiet{false};
+    bool selfTest{false}, quiet{false}, kills{true};
 };
 
 bool parse(int argc, char** argv, Options& o) {
@@ -49,6 +51,10 @@ bool parse(int argc, char** argv, Options& o) {
         }
         if (a == "--quiet") {
             o.quiet = true;
+            continue;
+        }
+        if (a == "--no-kills") {
+            o.kills = false;
             continue;
         }
         if (a == "--phase1") {
@@ -134,6 +140,7 @@ void Run::startLoad() {
     for (int i = 0; i < cluster_.size(); ++i)
         venue_.orderPorts.push_back(cluster_.node(i).hasBook ? cluster_.node(i).engine.gatewayPort : 0);
     venue_.symbols = o_.cluster.symbols;
+    venue_.kills = o_.kills && !o_.cluster.phase1;
     venue_.ratePerClient = o_.cluster.rate / double(o_.cluster.clients);
     venue_.seed = o_.cluster.seed;
     int turn = 0;
@@ -380,6 +387,7 @@ void Run::vacuity(const History& h, const std::vector<NodeEnd>& nodes) {
     need(h.acks.size() > size_t(o_.seconds), "hardly any order was acknowledged");
     need(!h.reports.empty() && !h.md.empty(), "no report or no feed message was heard");
     if (o_.quiet || o_.cluster.phase1 || o_.seconds < 240) return;
+    need(!o_.kills || !h.kills.empty(), "no kill switch was acknowledged");
     need(late > 0, "no order was sent while a primary was cut off");
     need(cluster_.stepDowns > 0, "no old primary ever stepped down");
     need(sentAgain_ > 0, "no unanswered order was sent again to a new primary");
@@ -437,7 +445,7 @@ int Run::finish() {
             << " failovers; it led and handed its records on " << cluster_.handovers << " times\n";
     out << "seed: " << o_.cluster.seed << "\nseconds of faults: " << o_.seconds << "\nnodes: "
         << (o_.cluster.phase1 ? "phase 1 pair" : o_.cluster.witness ? "two and a witness" : "three books")
-        << "\nacknowledged: " << h.acks.size() << "\nunanswered: " << unanswered
+        << "\nacknowledged: " << h.acks.size() << "\nkill switches acknowledged: " << h.kills.size() << "\nunanswered: " << unanswered
         << "\n  of them found committed by their reports: " << committed << ", sent again under a later term: " << sentAgain_
         << "\nfeed sessions a subscriber followed: " << feeds_.subscriber().sessionsTaken() << ", messages it asked for again: "
         << feeds_.subscriber().recoveredMessages()
@@ -494,7 +502,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: ChaosHarness --engine PATH --slow-disk LIB --out DIR [--seconds S] [--seed N]\n"
                      "         [--engines 2|3] [--rate R] [--clients C] [--journal-max-mb MB]\n"
-                     "         [--port-base B] [--phase1] [--quiet]\n"
+                     "         [--port-base B] [--phase1] [--quiet] [--no-kills]\n"
                      "       ChaosHarness --self-test [--port-base B]\n");
         return 2;
     }

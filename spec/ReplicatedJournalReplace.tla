@@ -1,6 +1,6 @@
 ------------------------ MODULE ReplicatedJournalReplace ------------------------
 \* A voting node that lost its disk and comes back empty under the same node id
-\* (docs/HighAvailability.md 5.6). It has forgotten what it acknowledged and whom
+\* (docs/HighAvailability.md 11). It has forgotten what it acknowledged and whom
 \* it voted for. The rule, in the engine's steps (src/QuorumCore.cpp):
 \*   * Lose(n): the disk goes. The node starts empty and is `blank`, durably.
 \*   * Ask(n, o): a blank node asks EVERY other node for its term, and moves to

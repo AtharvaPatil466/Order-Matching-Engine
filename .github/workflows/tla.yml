@@ -10,10 +10,10 @@ name: TLA+ Model Checking
 #   - MpscQueue        : the per-worker request queue (include/MpscQueue.h)  (runs)
 #   - EngineConsumer   : MatchingEngine::workerLoop wake-up protocol      (runs)
 #   - SnapshotLocked   : OrderBook::getSnapshot under bookLock_   (runs: admin /book)
-#   - Oco, Risk        : ContingencyManager, HierarchicalRiskManager + the
-#                        position ledger: LIBRARY ONLY. OrderEngine never calls
-#                        registerOco, mapParticipant, setRiskTierLimits or
-#                        setPositionLimit, so it never executes this code.
+#   - Oco              : ContingencyManager: LIBRARY ONLY, OrderEngine never
+#                        calls registerOco.
+#   - Risk             : the position ledger (runs: participant.<id>.position_limit)
+#                        and HierarchicalRiskManager's tiers (LIBRARY ONLY).
 #   - ReplicatedJournal: the replicated journal of docs/HighAvailability.md
 #                        (runs with --peers). Six broken cfgs (one per finding
 #                        of the deleted replication's audit, one for Raft's

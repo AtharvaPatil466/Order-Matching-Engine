@@ -10,7 +10,8 @@
 //   GlobalHalt:   Stop all matching, accept cancels only.
 //   Kill:         Terminate process after writing checkpoint.
 //
-// Each level has a distinct admin endpoint and alert severity.
+// An operator reaches the halts, and a throttle to nothing ("block"), with
+// POST /controls (AdminControls.cpp). Nothing in OrderEngine sets the last level.
 //
 // Wired (roadmap 1.9 I6, GW-9): MatchingEngine consults it on every new order
 // and every replace that grows or reprices — one relaxed load (engaged()) while

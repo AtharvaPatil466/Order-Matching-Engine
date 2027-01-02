@@ -59,6 +59,10 @@ participant.101.position_limit = 1000000
 # node_id          = node-a
 # replicate_listen = 127.0.0.1:9100
 # standby_of       = 127.0.0.1:9100
+# Or a quorum of three voting nodes, which loses no acknowledged order to one lost
+# disk: the other two, and where to dial each. Takes node_id, cluster_id and
+# replicate_listen as well.
+# peers            = node-b=127.0.0.1:9101,node-c=127.0.0.1:9102
 
 # ── Per-symbol memory ────────────────────────────────────────────────────────
 # Both are allocated AND touched when a book is created, so they are resident
@@ -80,6 +84,12 @@ order_pool_capacity    = 10000
 # two. Only affects getTradeHistory(); the journal/market-data feeds are
 # unaffected.
 trade_history_capacity = 65536
+
+# ── Journal and reports ──────────────────────────────────────────────────────
+# The journal's path is a flag or environment only: --journal, OB_JOURNAL_PATH.
+# journal_sync = group          # group | immediate (a sync for every record)
+# Every execution report, numbered per participant, for resume and drop copy.
+# report_store = /var/lib/orderengine/reports.store
 
 # ── Networking ───────────────────────────────────────────────────────────────
 # The admin port is a flag only: --port.

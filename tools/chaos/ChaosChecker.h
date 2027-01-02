@@ -24,8 +24,8 @@
 //   two_primaries_in_term   two nodes called themselves primary of one term
 //   kill_incomplete         an order that rested when its client's kill switch was
 //                           sent was still open, by its report stream, when the
-//                           client's next order began: the Ack came too early, or
-//                           a book was not swept
+//                           client's next order began: a book was not swept. (An
+//                           Ack a moment early passes: GatewayPipelineTest `kill`)
 //   order_twice             one new order is in a journal twice: a client sent it
 //                           again when it was committed after all
 //   md_session_broken       a feed used a number twice in one session, or a session

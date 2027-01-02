@@ -500,7 +500,7 @@ Open on this commit.
 - Without `--itch-store` the re-request window is the last 65536 messages of the engine life, in memory; with it the store is never trimmed (it grows with every message; Runbook §8) and starting a new session means removing it with the sequence file.
 - Both lines of the feed leave from one thread, A then B. A card that takes nothing costs its own line datagrams, which are counted, and holds neither the other line nor the order port (`scripts/two_line_feed_test.py`, in CI). That test's two networks are on one host: two lines have never run on two real ones.
 - `/orderbook_md` republishes a book only after the gateway dropped one of its reports: a reader lapped by the ring has no snapshot to ask for, and a republished snapshot carries no last trade.
-- The scheduled-transition case of `OrderEngineItchFeedTest` runs on a test-only build of the same `main.cpp` with a fixed session clock; the shipped binary's own clock is not exercised end to end.
+- The ITCH messages of a scheduled transition are tested on a test-only build of the same `main.cpp` with a fixed session clock (`OrderEngineItchFeedTest`). The shipped binary's own clock is tested without the feed, through the real time (`EngineSessionClockTest`); on a weekend that test can only check that nothing fires.
 
 **Transport security (lane tls)**
 - The engine's admin port is plain HTTP, on loopback unless `--admin-bind` widens it, in the Docker image too. Compose puts TLS in front of it. A k8s `httpGet` probe needs it widened, and then whoever reads the pod network's traffic can read the bearer token of a request sent there.

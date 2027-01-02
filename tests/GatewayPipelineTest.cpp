@@ -52,6 +52,12 @@
 //   gone:    a session that is not being read (256 answers waiting) and resets
 //            its connection is seen to leave at once; one that only ends its
 //            sending side stays and gets its answers.
+//   pause:   a session with 256 answers waiting is not read further, and is
+//            read again once they have gone out: every request is answered.
+//   full:    many sessions pipelining at once fill one worker's ring: what
+//            finds no room is answered Error (QueueBackpressure), in its
+//            place, every other request Ack, and the book holds the acked
+//            orders alone. Another worker's session is answered meanwhile.
 // Each case's 5-second receive timeout only turns a hang into a failure.
 
 #include "GatewayStreamClient.h"
@@ -67,6 +73,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <csignal>
 #include <string>
@@ -609,8 +616,8 @@ void aKillSwitchThatOneWorkerHasNoRoomForIsRefused() {
     Plain b(v.gateway.port());
     GatewayResponse r{};
     CHECK(b.c.sendOrder(restingBuy(2, 1, 11)) && b.answer(r) && r.type == kAck, "b rests");
-    // Sweeps of somebody with no orders fill the ring to its last slot, which
-    // orders, refused at the backpressure threshold, would not.
+    // Sweeps of somebody with no orders fill the ring without a record each to
+    // sync once the worker is let go.
     std::vector<uint64_t> ends;
     (void)v.engine.submitKill(3, ends);
     hold.awaitArrival();
@@ -799,6 +806,72 @@ void aSessionNotBeingReadIsSeenToLeave(bool halfClose) {
     std::printf("PASS aSessionNotBeingReadIsSeenToLeave (%s)\n", halfClose ? "half close" : "reset");
 }
 
+void aSessionWithManyAnswersWaitingIsNotRead() {
+    constexpr OrderId kSent = 600;
+    constexpr uint64_t kReadPause = 256;     // kMaxWaitingAnswers
+    Venue v(/*withStore=*/false, Journal::SyncPolicy::GroupCommit);
+    Hold hold;
+    std::atomic<bool> armed{true};
+    const size_t w0 = v.engine.workerOf(0);
+    TcpGatewayTestAccess::setStepEndWindow(v.gateway, [&](size_t w) {
+        if (w == w0 && armed.exchange(false)) hold.arrive();
+    });
+    v.start();
+    Plain s(v.gateway.port()), other(v.gateway.port());
+    for (OrderId id = 1; id <= kSent; ++id) CHECK(s.c.sendOrder(restingBuy(1, 0, id)), "send");
+    hold.awaitArrival();
+    awaitTrue([&] { return v.engine.requestsQueued(w0) >= kReadPause; }, "256 requests read");
+    GatewayResponse r{};
+    // Passes of the event loop, each of which could have read more.
+    for (OrderId id = 1; id <= 5; ++id)
+        CHECK(other.c.sendOrder(restingBuy(2, 1, id)) && other.answer(r) && r.type == kAck, "another session");
+    const uint64_t read = v.engine.requestsQueued(w0);
+    hold.release();
+    CHECK(read == kReadPause, "no request past the 256th is read while they wait");
+    for (OrderId id = 1; id <= kSent; ++id)
+        CHECK(s.answer(r) && r.type == kAck && r.orderId == id, "every request is answered, in order");
+    std::puts("PASS aSessionWithManyAnswersWaitingIsNotRead");
+}
+
+void aFullRingRefusesInItsPlace() {
+    constexpr size_t kSessions = 40;         // 256 each: more than a ring of 8192
+    constexpr OrderId kEach = 256;
+    Venue v(/*withStore=*/false, Journal::SyncPolicy::GroupCommit);
+    Hold hold;
+    std::atomic<bool> armed{true};
+    const size_t w0 = v.engine.workerOf(0);
+    TcpGatewayTestAccess::setStepEndWindow(v.gateway, [&](size_t w) {
+        if (w == w0 && armed.exchange(false)) hold.arrive();
+    });
+    v.start();
+    std::vector<std::unique_ptr<Plain>> sessions;
+    for (size_t i = 0; i < kSessions; ++i) {
+        sessions.push_back(std::make_unique<Plain>(v.gateway.port()));
+        for (OrderId id = 1; id <= kEach; ++id)
+            CHECK(sessions[i]->c.sendOrder(restingBuy(static_cast<ParticipantId>(i + 1), 0, id)), "send");
+    }
+    hold.awaitArrival();
+    awaitTrue([&] { return v.engine.getDroppedCount() > 0; }, "the ring is full");
+    Plain other(v.gateway.port());
+    GatewayResponse r{};
+    const bool served = other.c.sendOrder(restingBuy(500, 1, 1)) && other.answer(r) && r.type == kAck;
+    hold.release();
+    CHECK(served, "the other worker's session is answered while the ring is full");
+    size_t acked = 0, refused = 0;
+    for (const auto& s : sessions)
+        for (OrderId id = 1; id <= kEach; ++id) {
+            CHECK(s->answer(r) && r.orderId == id, "every request is answered once, in order");
+            if (r.type == kAck) ++acked;
+            else if (r.rejectReason == RejectReason::QueueBackpressure) ++refused;
+        }
+    CHECK(refused > 0 && acked + refused == kSessions * kEach, "Ack, or Error (QueueBackpressure)");
+    v.engine.waitForDrain();
+    size_t resting = 0;
+    v.engine.getOrderBook(0)->forEachOrderLocked([&](const Order&) { ++resting; });
+    CHECK(resting == acked, "the book holds the acked orders and no refused one");
+    std::printf("PASS aFullRingRefusesInItsPlace (%zu acked, %zu refused)\n", acked, refused);
+}
+
 }  // namespace
 
 // Stopping with market data still to deliver: stop()'s caller delivers it, after
@@ -866,6 +939,8 @@ int main(int argc, char** argv) {
              aSessionNotBeingReadIsSeenToLeave(/*halfClose=*/false);
              aSessionNotBeingReadIsSeenToLeave(/*halfClose=*/true);
          }},
+        {"pause", aSessionWithManyAnswersWaitingIsNotRead},
+        {"full", aFullRingRefusesInItsPlace},
         {"handover", theFeedIsHandedOverBeforeAStopDeliversTheRest},
     };
     for (const auto& [name, run] : cases)

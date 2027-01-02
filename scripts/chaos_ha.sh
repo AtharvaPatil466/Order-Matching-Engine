@@ -91,14 +91,15 @@ traces() {   # NAME
 # Seed 2, 100 s, a witness:
 #   witness-ahead             the witness alone had the last orders, and with the
 #                             old primary gone nobody could be promoted
+# They were found before clients sent kill switches, so they send none.
 regress() {
     local name=regress-two-primaries-after-heal-and-voter-stays-with-old
-    SECONDS_OF_FAULTS=100 run "$name" 1 "$@" || return 1
+    SECONDS_OF_FAULTS=100 run "$name" 1 --no-kills "$@" || return 1
     # The harness asks again, so the second would pass unseen: here it may not.
     grep -q '^votes won with no quorum yet (asked again): 0$' "$OUT/$name/summary.txt" ||
         { echo "FAIL: $name: a node won a vote and then waited for a quorum" >&2; return 1; }
     name=regress-witness-ahead
-    SECONDS_OF_FAULTS=100 run "$name" 2 "$@" || return 1
+    SECONDS_OF_FAULTS=100 run "$name" 2 --no-kills "$@" || return 1
     grep -q 'handed its records on [1-9]' "$OUT/$name/summary.txt" ||
         { echo "FAIL: $name: the witness was never ahead, so this run shows nothing" >&2; return 1; }
 }

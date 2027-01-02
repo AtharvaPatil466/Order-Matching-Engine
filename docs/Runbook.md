@@ -39,10 +39,9 @@ nothing after it, before doing anything else:
 `--help` prints every flag it accepts, generated from the same table the check
 uses. A flag always wins over its environment variable.
 
-`OrderEngine` writes progress lines to stdout without flushing (the order
-port's `listening` line is the exception) and FATAL lines to stderr. Under systemd or with stdout redirected to a file, stdout is block
-buffered, so progress lines can arrive late; the commands below run
-`OrderEngine` under `stdbuf -oL` (coreutils) to get them line by line.
+`OrderEngine` writes progress lines to stdout, flushed as they are written, and
+FATAL lines to stderr. The commands below still run it under `stdbuf -oL`
+(coreutils), which this build no longer needs.
 
 The commands below assume the binaries are on `PATH`. A CMake build puts
 `OrderEngine` and `MdSubscriber` in the build directory and
@@ -344,6 +343,9 @@ one sync; an expiry sweep there syncs once per order it expires before a read
 gets in. The admin port serves one request at a time and lets 16 more wait; past
 that it answers 503 `{"error":"busy"}`. `/health` and `/readyz` wait for none of
 them, so neither says that a worker is stuck: the `STALLED` alert does (below).
+A read of a book whose worker is stuck inside a request, or inside that sync,
+waits as long as the worker does and holds the port, `/controls` with it: while a
+worker is `STALLED`, do not poll these four.
 Each read costs a busy worker the time it takes to
 wake the admin thread: poll these views, do not loop on them. A read that was
 waiting when the journal halted answers 503 like any later one.
@@ -425,11 +427,23 @@ curl -sf -H "$H" http://127.0.0.1:8080/controls | grep '"blockedParticipants":\[
 curl -sf -X POST -H "$H" "http://127.0.0.1:8080/controls?unblock=7"
 ```
 
-- The answer, the state as `GET /controls` shows it, comes once the change is
-  journaled and synced on this node. A restart keeps it, and so does a standby
+- The answer 200, the state as `GET /controls` shows it, comes once the change is
+  made on every book, journaled and synced on this node. A restart keeps it, and so does a standby
   that has its records. Nothing but these requests releases it: alert on
   `controlsAllHalted`, `controlsHaltedSymbols` and `controlsBlockedParticipants`
   (`/metrics`, `/prometheus`).
+- **Only 200 means done.** A change that has not finished in 5 seconds, most
+  likely behind a stuck worker or disk (§5), is answered 202. `curl -f` takes that
+  for a success, so look at the body:
+  `{"pending":"block 7","unsweptWorkers":[0],"controls":{...}}`. What a
+  block or a halt refuses is refused by then, but the workers it names have not
+  cancelled, and a restart may not have the change. Every other worker has
+  cancelled. A halt or a release names
+  no workers. The change goes on by itself: send the same request again until it
+  answers 200, after a restart too. Halts and releases are made one at a time: behind an
+  unfinished one the next refuses orders at once, or takes them again, but its book
+  changes state later, and a scheduled uncross may run on it before that. Until a block has, its `?unblock` answers 409. The `[Controls]`
+  line says `is NOT finished`, and a second one without that comes at the end.
 - **Check the number.** A participant id nobody uses is accepted, and blocks
   nobody.
 - A replica or a replaced primary answers 409: ask the primary. A port without a
@@ -491,7 +505,8 @@ holds them for 5 seconds: the checkpoint then gives up (`checkpoint_gave_up_on_w
 and is tried again. **A kill switch does not get past a stuck
 worker:** it cancels on every other worker's books at once, but its answer, and that
 of whatever its session sent after it, waits for all of them. Other sessions go on.
-`POST /controls?block=N` waits the same way, and holds the admin port. Look at the disk (`dmesg`, `iostat`).
+`POST /controls` waits 5 seconds, then answers 202 and which workers have not
+cancelled, and the admin port goes on (§4). Look at the disk (`dmesg`, `iostat`).
 If it does not come back, stop the engine: `SIGTERM`, exit code 1 after a minute or two as above, or `kill -9`, to the
 same effect. If it does, the engine goes on by itself; nothing says so but the
 answers.
@@ -554,7 +569,8 @@ file. Keys `OrderEngine` reads:
 | `worker_cores` | startup | The CPU each async worker pins itself to, in worker order, numbered as `taskset -c` numbers them (`2,3,4,5`). Unset, worker i takes the i-th CPU the process may run on (its `taskset`, systemd `CPUAffinity=` or cpuset mask), which is CPU i when every CPU is allowed. The `engine_start` log line names each worker's CPU (`worker_cores`, `-` = unpinned). A non-number, a repeat, a CPU outside the process's mask, fewer entries than `--threads`, or any list on macOS (no affinity mask) is fatal |
 | `order_pool_capacity`, `trade_history_capacity` | book creation | Book sizing. Read from the file named by `OB_CONFIG_PATH` and from `OB_<KEY>`, **not** from `--config` |
 
-`config/engine.conf.example` holds these keys and no others.
+`config/engine.conf.example` also holds `session_schedule` and
+`volatility_auction_dwell_ms`, the replication keys (§10) and the `itch_*` keys (§8).
 
 `SIGHUP` re-reads the `--config` file and applies only the rate limit. A file
 that no longer loads, or a bad rate, is logged as `[Config] ERROR` and changes
@@ -2077,7 +2093,8 @@ replaced witness and a hung primary on one machine in about ten seconds.
 `scripts/chaos_ha.sh` puts three nodes under load for five minutes and kills,
 stops, cuts off and slows them, and stalls their disks, in an order given by
 `SEED`; then it checks all that any client was told against every node's files, and
-every node's own trace against the protocol's specification. CI runs both on
+every node's own trace against the protocol's specification. The clients send kill
+switches too: what rested must have ended before the client's next order. CI runs both on
 every push, with two more minutes on journals so small that nodes need the primary's
 files, and an hour of new seeds each night. `scripts/chaos_ha.sh regress`
 reruns the seeds that found a bug. The second line of each summary, `WITNESS
@@ -2259,7 +2276,7 @@ the way §3, §5 and §8 do and keeps it under order flow for as long as asked:
   replays a copy of the journal into a book of its own and reads a copy of the
   report store. Each client resumes after the last report it holds, takes the
   reports stored before the crash, then sets its orders to the replayed book.
-  What the crash window lost (§8, "What it does not hold") is counted, not
+  What the crash window lost (§8, "What can still be lost") is counted, not
   hidden.
 - **Session schedule** (`--session-schedule auto`, the default): pre-open,
   open, closing auction and close at whole minutes inside the run, the close

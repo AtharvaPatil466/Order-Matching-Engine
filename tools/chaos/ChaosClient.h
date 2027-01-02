@@ -33,6 +33,7 @@ struct Venue {   // what the harness tells the clients
     Price mid{100000};
     double ratePerClient{50};
     uint64_t seed{1};
+    bool kills{true};                   // clients send kill switches too
     std::atomic<bool> stop{false}, load{false};
 };
 
@@ -40,6 +41,8 @@ class Recorder {
 public:
     void sent(const ClientOrder& o, double at) { with([&](History& h) { h.sentAt[o] = at; }); }
     void ack(const AckSeen& a) { with([&](History& h) { h.acks.push_back(a); }); }
+    void kill(const KillSeen& k) { with([&](History& h) { h.kills.push_back(k); }); }
+    void killBroken(const std::string& what) { with([&](History& h) { h.killsBroken.push_back(what); }); }
     void report(const ReportSeen& r) { with([&](History& h) { h.reports.push_back(r); }); }
     void md(const MdSeen& m) { with([&](History& h) { h.md.push_back(m); }); }
     void streamBroken(const std::string& why) { with([&](History& h) { h.streamsBroken.push_back(why); }); }
@@ -98,7 +101,8 @@ public:
     static constexpr int kMaxLifeMs = 4000;   // of an order that expires
     Client(Venue& v, Recorder& rec, ParticipantId id, std::string secret, int pinnedTo)
         : v_(v), rec_(rec), id_(id), secret_(std::move(secret)), pinned_(pinnedTo),
-          node_(pinnedTo >= 0 ? pinnedTo : 0), rng_(v.seed * 1000003u + id) {}
+          node_(pinnedTo >= 0 ? pinnedTo : 0), rng_(v.seed * 1000003u + id),
+          killRng_(v.seed * 1000033u + id) {}
     ~Client() { join(); }
     void start() { th_ = std::thread([this] { run(); }); }
     void join() {
@@ -145,6 +149,7 @@ private:
         if (s == Said::Error) {   // the node does not hold what another one told us
             rec_.streamBroken("participant " + std::to_string(id_) + " after report " +
                                std::to_string(last_) + " on node " + std::to_string(node_) + ": " + error_);
+            killed_.clear();
             last_ = 0;            // the phase 1 build: take the new stream from the start
             conn_.close();
             return false;
@@ -199,14 +204,25 @@ private:
                               std::to_string(f.stream.streamSeq) + " after " + std::to_string(last_) +
                               " from node " + std::to_string(node_));
         if (resumed_) last_ = f.stream.streamSeq;
+        // The stream is in journal order, and the cancels were in the journal
+        // before the kill switch's Ack, which was before this order was sent.
+        if (resumed_ && f.r.orderId > killedBefore_ && !killed_.empty()) {
+            rec_.killBroken("participant " + std::to_string(id_) + ": order " + std::to_string(*killed_.begin()) +
+                            " and " + std::to_string(killed_.size() - 1) + " more were open after its kill switch, at report " +
+                            std::to_string(f.stream.streamSeq) + " of order " + std::to_string(f.r.orderId) +
+                            " from node " + std::to_string(node_));
+            killed_.clear();
+        }
         foundCommitted += unsettled_.erase(f.r.orderId);
         inFlightReported_ = inFlightReported_ || f.r.orderId == inFlight_;
         const OrderUpdate& u = f.r.orderUpdate;
         if (f.r.rejectReason == RejectReason::DuplicateOrderId || u.rejectReason == RejectReason::DuplicateOrderId)
             rec_.duplicate("participant " + std::to_string(id_) + " is told by node " + std::to_string(node_) +
                            " that its order " + std::to_string(f.r.orderId) + " is already there");
-        if (f.r.type == kTrade ? u.status == OrderStatus::Filled : isTerminalStatus(u.status))
+        if (f.r.type == kTrade ? u.status == OrderStatus::Filled : isTerminalStatus(u.status)) {
             resting_.erase(std::remove(resting_.begin(), resting_.end(), f.r.orderId), resting_.end());
+            killed_.erase(f.r.orderId);
+        }
     }
 
     void read(double sec) {
@@ -227,6 +243,10 @@ private:
                 ++sentAgain;
                 return submit(q);
             }
+        // By a generator of its own: with kills off, a seed's orders are what they were.
+        if (v_.kills && resting_.size() >= kRestingToKill &&
+            std::uniform_int_distribution<int>(0, 199)(killRng_) == 0)
+            return kill();
         const auto pick = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng_); };
         OrderRequest q{};
         q.participantId = id_;
@@ -254,6 +274,24 @@ private:
             }
         }
         submit(q);
+    }
+
+    // Every order that rests must end, and its report come before any of an
+    // order sent later (heard). Unanswered, it may or may not have run.
+    void kill() {
+        GatewayRequestV2 frame{};
+        frame.header.clientRequestId = nextRequest_++;
+        frame.request.type = OrderRequest::Type::KillSwitch;
+        frame.request.participantId = id_;
+        const double at = monoSec();
+        const Said s = ask(frame);
+        if (s != Said::Ack) {
+            ++(s == Said::Error ? refused : unanswered);
+            return;
+        }
+        rec_.kill({id_, node_, at, monoSec()});
+        killed_.insert(resting_.begin(), resting_.end());   // those not heard to end yet
+        killedBefore_ = lastOrder_;
     }
 
     void submit(const OrderRequest& q) {
@@ -301,6 +339,12 @@ private:
     OrderId inFlight_{0};
     bool inFlightReported_{false};
     std::vector<OrderId> resting_;
+    // Enough that they cannot all have ended unheard: a kill switch with nothing
+    // to cancel writes no record, and its Ack waits for no quorum.
+    static constexpr size_t kRestingToKill = 10;
+    std::mt19937_64 killRng_;
+    std::set<OrderId> killed_;         // open when a kill switch was acknowledged, not heard to end
+    OrderId killedBefore_{0};          // the last order sent before it
 };
 
 // Every order the ITCH feeds name: one UDP socket for each node, so that it is

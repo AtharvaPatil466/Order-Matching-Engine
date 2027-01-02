@@ -172,8 +172,19 @@ void MatchingEngine::journalGraduatedKill() {
     std::lock_guard<std::mutex> books(bookMutex_);   // killHalted_
     std::lock_guard<std::mutex> lock(journalMutex_);
     if (!journal_) return;
-    writeGraduatedKill(*journal_, killSwitch_.persistentState(), killHalted_);
+    writeGraduatedKill(*journal_, killSwitch_.persistentState(), recordedKillHalts());
     journal_->flush();
+}
+
+// Caller holds bookMutex_. The books the switch halted, and those it let go whose
+// worker has yet to resume them: after a restart nobody else would.
+std::vector<SymbolId> MatchingEngine::recordedKillHalts() const {
+    std::vector<SymbolId> recorded = killHalted_;
+    for (SymbolId s : killResuming_) {
+        const OrderBook* book = getOrderBook(s);
+        if (book && book->getTradingState() == TradingState::Halted) recorded.push_back(s);
+    }
+    return recorded;
 }
 
 void MatchingEngine::writeGraduatedKill(Journal& journal,
@@ -225,6 +236,7 @@ void MatchingEngine::restoreGraduatedKill(const JournalEntry& e, GraduatedKillRe
 // that it halted, goes back to the state it left. A book halted for any other
 // reason is left alone either way. Control plane: waits for the workers.
 void MatchingEngine::syncKillSwitchHalts() {
+    std::lock_guard<std::mutex> oneAtATime(killHaltsMutex_);
     std::vector<SymbolId> toHalt;
     std::vector<std::pair<SymbolId, TradingState>> toResume;
     {
@@ -241,14 +253,23 @@ void MatchingEngine::syncKillSwitchHalts() {
                 }
             } else if (mine != killHalted_.end()) {
                 // Not if the session closed it, and maybe opened it again, meanwhile.
-                if (book->getTradingState() == TradingState::Halted)
+                if (book->getTradingState() == TradingState::Halted) {
                     toResume.emplace_back(s, book->preHaltState());
+                    killResuming_.push_back(s);
+                }
                 killHalted_.erase(mine);
             }
         }
     }
-    if (!toHalt.empty()) (void)setTradingStateBatch(toHalt, TradingState::Halted);
+    if (!toHalt.empty()) {
+        // First, so no restart finds a halted book and not whose halt it was.
+        // One that finds the claim and no halt drops it (finishReplay).
+        journalGraduatedKill();
+        (void)setTradingStateBatch(toHalt, TradingState::Halted);
+    }
     for (const auto& [s, state] : toResume) (void)setTradingStateBatch({s}, state);
+    std::lock_guard<std::mutex> lock(bookMutex_);
+    killResuming_.clear();
 }
 
 MatchingEngine::~MatchingEngine() {
@@ -3395,6 +3416,13 @@ void MatchingEngine::finishReplay() {
     endReplay();
     setReplayModeAllBooks(false);
     replayScansAllBooks_ = true;
+    // A claim whose halt was never made, or is over: the next change of the
+    // switch would pass the book by (syncKillSwitchHalts).
+    std::lock_guard<std::mutex> lock(bookMutex_);
+    std::erase_if(killHalted_, [this](SymbolId s) {
+        const OrderBook* book = getOrderBook(s);
+        return !book || book->getTradingState() != TradingState::Halted;
+    });
 }
 
 bool MatchingEngine::appendReplicated(std::span<const JournalEntry> entries, std::string& err) {
@@ -3703,7 +3731,7 @@ void MatchingEngine::checkpointInternal(bool alreadyDrained, bool waitIfBusy) {
                 killed = killSwitchActive_.load(std::memory_order_acquire);
             }
             graduated = killSwitch_.persistentState();
-            switchHalted = killHalted_;   // under bookMutex_
+            switchHalted = recordedKillHalts();
             for (SymbolId symbolId : symbolIds_) {
                 const OrderBook* book = getOrderBook(symbolId);
                 if (!book) {

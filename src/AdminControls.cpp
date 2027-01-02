@@ -3,6 +3,11 @@
 // changes one thing. They are the engine's graduated kill switch
 // (GraduatedKillSwitch.h): journaled, so a restart and a promoted standby keep
 // them, until they are released here.
+//
+// A change waits for the workers and the disk, and a stuck one must not hold the
+// port just when an operator needs it. So each runs on a thread of its own, and
+// after controlWait_ the answer is 202: in force, but not finished. 200 still
+// means that it is made and durable.
 
 #include "AdminServer.h"
 #include "StructuredLog.h"
@@ -38,6 +43,52 @@ std::string AdminServer::generateControlsResponse() const {
            ",\"haltedSymbols\":" + list(s.haltedSymbols) + ",\"blockedParticipants\":" + list(blocked) + "}";
 }
 
+// On the change's own thread. What it refuses, it refuses from its first step on.
+bool AdminServer::runControl(ControlChange& change, uint64_t id, const std::string& from) {
+    GraduatedKillSwitch& controls = engine_.getKillSwitch();
+    const bool all = change.target == "all";
+    if (change.action == "halt") {
+        all ? controls.globalHalt() : controls.haltSymbol(static_cast<SymbolId>(id));
+    } else if (change.action == "resume") {
+        all ? controls.releaseGlobalHalt() : controls.unhaltSymbol(static_cast<SymbolId>(id));
+    } else if (change.action == "unblock") {
+        controls.clearThrottle(id);
+    } else {
+        // Refuse its orders first, so none lands behind the sweep.
+        controls.throttle(id, 0.0);
+        // Queued on every worker before any is waited for, so a full ring does
+        // not keep the sweep from the workers after it, and a 202 can name who
+        // has not swept. killSwitch() sweeps again, and counts what is left.
+        if (engine_.isAsync()) {
+            (void)engine_.submitKill(id, change.sweepEnds);
+            change.sweepQueued.store(true, std::memory_order_release);
+        }
+        engine_.killSwitch(id);
+    }
+    const bool stored = engine_.syncJournalForReports();
+    obSink().log(obEvent("trading_control", LogSeverity::Warn)
+                     .kv("action", change.action)
+                     .kv("target", change.target)
+                     .kv("from", from)
+                     .kv("stored", static_cast<long long>(stored)));
+    // One write: another change's thread may print as well.
+    std::cerr << "[Controls] " + change.action + " " + change.target + " by " + from +
+                     (stored ? "\n" : " (NOT stored: the journal is halted)\n")
+              << std::flush;
+    return stored;
+}
+
+// Every worker until the sweep is queued: none has it yet.
+std::string AdminServer::unsweptWorkers(const ControlChange& change) const {
+    const bool queued = change.sweepQueued.load(std::memory_order_acquire);
+    std::vector<size_t> unswept;
+    for (size_t w = 0; w < engine_.workerCount(); ++w)
+        if (!queued || w >= change.sweepEnds.size() || change.sweepEnds[w] == 0 ||
+            engine_.requestsDone(w) < change.sweepEnds[w])
+            unswept.push_back(w);
+    return list(unswept);
+}
+
 std::string AdminServer::handleControls(const std::string& query, const std::string& from) {
     const auto refuse = [](const char* status, const std::string& why) {
         return httpResponse(status, "{\"error\":\"" + why + "\"}");
@@ -70,30 +121,47 @@ std::string AdminServer::handleControls(const std::string& query, const std::str
     if (!aboutSymbols && id >= MatchingEngine::MAX_PARTICIPANTS)
         return refuse("404 Not Found", "no such participant");
 
-    GraduatedKillSwitch& controls = engine_.getKillSwitch();
-    if (action == "halt") {
-        all ? controls.globalHalt() : controls.haltSymbol(static_cast<SymbolId>(id));
-    } else if (action == "resume") {
-        all ? controls.releaseGlobalHalt() : controls.unhaltSymbol(static_cast<SymbolId>(id));
-    } else if (action == "unblock") {
-        controls.clearThrottle(id);
-    } else {
-        // Refuse its orders first, so none lands behind the sweep.
-        controls.throttle(id, 0.0);
-        engine_.killSwitch(id);
+    controlChanges_.remove_if([](const ControlChange& c) {
+        return c.stored.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    });
+    const std::string name = all ? target : std::to_string(id);
+    auto change = controlChanges_.end();   // the last unfinished one about the same
+    for (auto it = controlChanges_.begin(); it != controlChanges_.end(); ++it)
+        if (it->aboutSymbols == aboutSymbols && it->target == name) change = it;
+    const bool found = change != controlChanges_.end();
+    // Its sweep may still be to come, and would cancel what the participant sends
+    // once it is released.
+    if (found && action == "unblock" && change->action == "block")
+        return refuse("409 Conflict", "block " + name + " is not finished: unblock it once ?block=" + name +
+                                          " answers 200");
+    // Asked again, an unfinished change is waited for, not made twice.
+    if (!found || change->action != action) {
+        change = controlChanges_.emplace(controlChanges_.end());
+        change->aboutSymbols = aboutSymbols;
+        change->action = action;
+        change->target = name;
+        change->stored = std::async(std::launch::async,
+                                    [this, &c = *change, id, from] { return runControl(c, id, from); });
     }
-    const bool stored = engine_.syncJournalForReports();
-    obSink().log(obEvent("trading_control", LogSeverity::Warn)
-                     .kv("action", action)
-                     .kv("target", target)
-                     .kv("from", from)
-                     .kv("stored", static_cast<long long>(stored)));
-    std::cerr << "[Controls] " << action << " " << target << " by " << from
-              << (stored ? "" : " (NOT stored: the journal is halted)") << std::endl;
-    if (!stored)
+    const bool finished = change->stored.wait_for(controlWait_) == std::future_status::ready;
+    bool refused = false;
+    std::string pending;
+    if (finished) {
+        refused = !change->stored.get();
+        controlChanges_.erase(change);
+    } else {
+        pending = "{\"pending\":\"" + action + " " + name + "\"" +
+                  (action == "block" ? ",\"unsweptWorkers\":" + unsweptWorkers(*change) : "") +
+                  ",\"controls\":" + generateControlsResponse() + "}";
+        // Read after the workers: once the journal halts they pass a sweep by.
+        refused = journalHalted();
+    }
+    if (refused)
         return refuse("503 Service Unavailable", "the journal refused it: nothing trades until a restart, "
                                                  "which will not have it. Ask again then");
-    return httpResponse("200 OK", generateControlsResponse());
+    if (finished) return httpResponse("200 OK", generateControlsResponse());
+    std::cerr << "[Controls] " + action + " " + name + " by " + from + " is NOT finished\n" << std::flush;
+    return httpResponse("202 Accepted", pending);
 }
 
 }  // namespace OrderMatcher

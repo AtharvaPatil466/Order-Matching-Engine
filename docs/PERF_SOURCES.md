@@ -263,9 +263,9 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 |---|---|---|---|
 | README.md:366 | 60 s | CODE | `TcpGateway::idleTimeout_` |
 | Project_Overview.md:106 | 1 MiB · 60 s | CODE | `TcpGateway::kMaxWriteBufBytes`, `TcpGateway::idleTimeout_` |
-| Project_Overview.md:330,477 | 1 MiB | CODE | `TcpGateway::kMaxWriteBufBytes` |
+| Project_Overview.md:330,478 | 1 MiB | CODE | `TcpGateway::kMaxWriteBufBytes` |
 | Project_Overview.md:135 | 4 bytes | CODE | `ReportStore` index: one `uint32_t` record number per report |
-| Project_Overview.md:362 | 16 bytes | CODE | `JournalEntry::term` and `logIndex`, two `uint64_t` |
+| Project_Overview.md:363 | 16 bytes | CODE | `JournalEntry::term` and `logIndex`, two `uint64_t` |
 | Project_Overview.md:285 | 100 ms · 400k/s | PARAM | n/a: `SustainedLoadTest --max-backlog-ms` default and the offered rate |
 | Project_Overview.md:165 | ~41 ns | ARM-M3 | none: a property of the M3 clock |
 | Project_Overview.md:180 | 95% · 86% | NOT-PERF | line and branch coverage of `OrderBook.cpp`, measured by the adversarial review on `main` (its §8) |
@@ -283,14 +283,14 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 | Project_Overview.md:160 | 119 ns · 152 ns · 28.9k orders/s | X86-71B332F-VM | `results/71b332f…/honest-pgo-*.txt` and `honest-native-*.txt` Path A, median of five; `honest-native-3.txt` Path C |
 | Project_Overview.md:161 | 100 ms · 400k/s · 107k/s | PARAM, X86-ADC7B5B-VM | `SustainedLoadTest --max-backlog-ms` default and the offered rate; the decayed rate is from the review copy `benchx86/bench-x86-adc7b5b…/sustained-400k.txt`, outside the repository |
 | Project_Overview.md:103 | 60 s · 60 s | CODE | `TcpGateway::idleTimeout_` |
-| Project_Overview.md:379,435 | 60 s | CODE | `TcpGateway::idleTimeout_` |
-| Project_Overview.md:124,411 | 5 s · 5 s · 256 MiB | CODE | `ReplicationShipperOptions::checkpointWait`, `checkpointHoldBytes` |
-| Project_Overview.md:434 | 5 s | CODE | `MatchingEngine::commitWait_` |
-| Project_Overview.md:492 | 60 seconds · 5 seconds | CODE | `TcpGateway::kStopWait`; `MatchingEngine::kCutWait` |
-| Project_Overview.md:497 | 0.75 MB/s · 3 MB/s | CODE, ARITH | `MoldRequestLimits` × 1472 bytes a datagram |
-| Project_Overview.md:519 | 100% · 45% | CODE | `WORKLOAD_GATES` and its noise table, `scripts/check_benchmark_regression.py` |
-| Project_Overview.md:520 | 15% · 30% · 10% · 25% · 33% · 20 µs · 5 µs | CODE | `WORKLOAD_GATES` and the noise and slowdown figures above it, `scripts/check_benchmark_regression.py`; measured on hosted runners by runs 52920608583, 52921972705 (noise) and 52920844594 (slowdowns), whose artifacts expire |
-| Project_Overview.md:521 | 31% | CODE | the same comment; run 52920608583, its `order-port-disk` jobs |
+| Project_Overview.md:380,436 | 60 s | CODE | `TcpGateway::idleTimeout_` |
+| Project_Overview.md:124,412 | 5 s · 5 s · 256 MiB | CODE | `ReplicationShipperOptions::checkpointWait`, `checkpointHoldBytes` |
+| Project_Overview.md:435 | 5 s | CODE | `MatchingEngine::commitWait_` |
+| Project_Overview.md:493 | 60 seconds · 5 seconds | CODE | `TcpGateway::kStopWait`; `MatchingEngine::kCutWait` |
+| Project_Overview.md:498 | 0.75 MB/s · 3 MB/s | CODE, ARITH | `MoldRequestLimits` × 1472 bytes a datagram |
+| Project_Overview.md:520 | 100% · 45% | CODE | `WORKLOAD_GATES` and its noise table, `scripts/check_benchmark_regression.py` |
+| Project_Overview.md:521 | 15% · 30% · 10% · 25% · 33% · 20 µs · 5 µs | CODE | `WORKLOAD_GATES` and the noise and slowdown figures above it, `scripts/check_benchmark_regression.py`; measured on hosted runners by runs 52920608583, 52921972705 (noise) and 52920844594 (slowdowns), whose artifacts expire |
+| Project_Overview.md:522 | 31% | CODE | the same comment; run 52920608583, its `order-port-disk` jobs |
 
 ### docs/CapacityPlanning.md
 

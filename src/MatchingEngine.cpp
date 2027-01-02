@@ -315,15 +315,17 @@ bool MatchingEngine::pushWithBackpressure(size_t threadIndex, const OrderRequest
 
 // C5: never-drop control-plane enqueue. See the header for why this shares the
 // order ring rather than using a side channel.
-// Bounded sibling of enqueueControl, for the one caller that must not spin
-// forever: stopAsync's Shutdown, pushed after the admission gates are closed,
-// so it deliberately does not pass through them.
+// Bounded sibling of enqueueControl, for the callers that must not spin
+// forever: submitKill, which passes the admission gate itself, and stopAsync's
+// Shutdown, pushed after the gates are closed, so deliberately not through them.
 // Does the submitted/wakeup bookkeeping ONLY on success: counting a message
 // that was never queued would keep a worker's backstop exit waiting for it.
 bool MatchingEngine::tryEnqueueControl(size_t threadIndex, const OrderRequest& req,
                                        uint64_t maxSpins) {
     for (uint64_t spins = 0; spins < maxSpins; ++spins) {
-        if (requestQueues_[threadIndex]->push(req)) {
+        size_t claimed = 0;
+        if (requestQueues_[threadIndex]->push(req, &claimed)) {
+            tlsQueuedEnd_ = claimed + 1;
             threadStats_[threadIndex].submitted.fetch_add(1, std::memory_order_relaxed);
             queueWakeups_[threadIndex].fetch_add(1, std::memory_order_release);
             queueWakeups_[threadIndex].notify_one();
@@ -2857,6 +2859,32 @@ uint64_t MatchingEngine::killSwitch(ParticipantId participantId) {
     // journaled and its exposure released (D6). cancelAllForParticipant did
     // neither: a restart replayed the killed orders back onto the book.
     return cancelAllRestingOrders(participantId);
+}
+
+// One pass, no recount: each worker's ring is first in, first out, so the sweep
+// runs after every order queued before it, and a recount would take the book
+// lock a stuck worker may hold.
+// ponytail: a ring that stays full for about a million spins refuses; the order
+// port would have to keep the unqueued part and retry it to do better.
+SubmitResult MatchingEngine::submitKill(ParticipantId participantId, std::vector<uint64_t>& ends) {
+    if (journalHalted()) return rejectedAsync(RejectReason::JournalHalted);
+    OrderRequest req{};
+    req.type = OrderRequest::Type::KillSwitch;
+    req.participantId = participantId;
+    ends.assign(numThreads_, 0);
+    bool everywhere = true;
+    for (size_t w = 0; w < numThreads_; ++w) {
+        if (!admit(w)) return rejectedAsync(RejectReason::EngineStopped);
+        const bool queued = tryEnqueueControl(w, req);
+        leave(w);
+        if (queued) ends[w] = lastQueuedEnd();
+        everywhere &= queued;
+    }
+    if (everywhere) return SubmitResult::accepted(0);
+    obSink().log(obEvent("kill_switch_incomplete", LogSeverity::Error)
+                     .kv("participant", (long long)participantId)
+                     .kv("reason", "a worker's queue is full"));
+    return rejectedAsync(enqueueRejectReason());
 }
 
 void MatchingEngine::setRiskLimits(SymbolId symbolId, ParticipantId participantId,

@@ -35,9 +35,14 @@
 //   stop:    stop() with a request read and its worker still on it answers
 //            it, and sends its stored report, before the close.
 //   wedged:  stop() with a worker that does not finish gives up and says so,
-//            whether it waits for the worker itself or for an event thread
-//            that a kill switch has waiting for it. The unfinished request is
-//            not answered; a later stop() finishes the job.
+//            with a kill switch waiting for that worker too or without. The
+//            unfinished request is not answered; a later stop() finishes the job.
+//   kill:    a kill switch while a worker does not finish: every other session
+//            is answered meanwhile and, without a store, the other worker's
+//            cancels are reported;
+//            its one Ack comes when the last worker has swept its books. A
+//            worker whose ring is full makes it an Error at once, and the
+//            other workers' books are swept all the same.
 //   storewedged: the same with a report-store sync that does not return: what
 //            was acknowledged stays acknowledged, the unsynced report is told to
 //            nobody, and a later stop() stores and sends it.
@@ -527,9 +532,100 @@ void aStopAnswersWhatItRead() {
     std::puts("PASS aStopAnswersWhatItRead");
 }
 
+OrderRequest killOf(ParticipantId p) {
+    OrderRequest r{};
+    r.type = OrderRequest::Type::KillSwitch;
+    r.participantId = p;
+    return r;
+}
+
+bool cancelled(const Plain& s, OrderId id) {
+    for (const auto& r : s.reports)
+        if (r.type == kUpdate && r.orderId == id &&
+            r.orderUpdate.status == OrderStatus::Cancelled)
+            return true;
+    return false;
+}
+
+bool awaitCancelled(Plain& s, OrderId id) {
+    GatewayResponse r{};
+    while (!cancelled(s, id) && s.c.recvResponse(r)) s.reports.push_back(r);
+    return cancelled(s, id);
+}
+
+// With a store, reports go out in journal order, so the held worker's open step
+// holds the other's cancel too; the answers it does not.
+void aKillSwitchBehindAWedgedWorkerStopsNobodyElse(bool withStore) {
+    Venue v(withStore, Journal::SyncPolicy::GroupCommit);
+    Hold hold;
+    std::atomic<bool> armed{false};
+    const size_t held = v.engine.workerOf(0);
+    TcpGatewayTestAccess::setStepEndWindow(v.gateway, [&](size_t w) {
+        if (w == held && armed.exchange(false)) hold.arrive();
+    });
+    v.start();
+    Plain a(v.gateway.port()), b(v.gateway.port()), c(v.gateway.port());
+    GatewayResponse r{};
+    for (const SymbolId symbol : {0u, 1u})
+        CHECK(b.c.sendOrder(restingBuy(2, symbol, 10 + symbol)) && b.answer(r) && r.type == kAck, "b rests");
+    CHECK(b.awaitAccepted(10) && b.awaitAccepted(11), "and hears of it");
+    armed = true;
+    CHECK(a.c.sendOrder(restingBuy(1, 0, 1)), "send a");
+    hold.awaitArrival();
+    CHECK(b.c.sendOrder(killOf(2)), "send the kill switch");
+    awaitTrue([&] { return v.engine.requestsQueued(held) >= 3; }, "the kill's sweep is queued");
+    CHECK(c.c.sendOrder(restingBuy(3, 1, 1)), "send c");
+    const bool served = c.answer(r) && r.type == kAck;
+    bool told = withStore;
+    while (served && !told && b.c.recvResponse(r)) {
+        if (isAnswer(r)) break;
+        b.reports.push_back(r);
+        told = cancelled(b, 11);
+    }
+    const bool early = !b.quiet();
+    hold.release();
+    CHECK(served, "another session is answered while the kill switch waits");
+    CHECK(told, "the other worker's cancel is reported meanwhile");
+    CHECK(!early, "the kill switch is not answered before every book is swept");
+    CHECK(b.answer(r) && r.type == kAck, "then it is");
+    CHECK(b.c.sendOrder(killOf(2)) && b.answer(r) && r.type == kAck, "once: the next answer is the next kill's");
+    CHECK(awaitCancelled(b, 10), "and the held worker's cancel was reported");
+    CHECK(a.answer(r) && r.type == kAck, "the held request's Ack follows");
+    std::printf("PASS aKillSwitchBehindAWedgedWorkerStopsNobodyElse (%s)\n", withStore ? "store" : "no store");
+}
+
+void aKillSwitchThatOneWorkerHasNoRoomForIsRefused() {
+    Venue v(/*withStore=*/false);
+    Hold hold;
+    std::atomic<bool> armed{true};
+    const size_t held = v.engine.workerOf(0);
+    TcpGatewayTestAccess::setStepEndWindow(v.gateway, [&](size_t w) {
+        if (w == held && armed.exchange(false)) hold.arrive();
+    });
+    v.start();
+    Plain b(v.gateway.port());
+    GatewayResponse r{};
+    CHECK(b.c.sendOrder(restingBuy(2, 1, 11)) && b.answer(r) && r.type == kAck, "b rests");
+    // Sweeps of somebody with no orders fill the ring to its last slot, which
+    // orders, refused at the backpressure threshold, would not.
+    std::vector<uint64_t> ends;
+    (void)v.engine.submitKill(3, ends);
+    hold.awaitArrival();
+    do (void)v.engine.submitKill(3, ends); while (ends[held] != 0);
+    const size_t other = v.engine.workerOf(1);
+    awaitTrue([&] { return v.engine.requestsDone(other) >= v.engine.requestsQueued(other); },
+              "the other worker has room");
+    const bool answered = b.c.sendOrder(killOf(2)) && b.answer(r);
+    hold.release();
+    CHECK(answered && r.type == kError && r.rejectReason == RejectReason::QueueBackpressure,
+          "a kill switch that did not reach every worker is no Ack");
+    CHECK(awaitCancelled(b, 11), "the worker it did reach cancelled");
+    std::puts("PASS aKillSwitchThatOneWorkerHasNoRoomForIsRefused");
+}
+
 // The worker is held until stop() has returned, so a stop() that waits for it
-// without a bound hangs here. `killWaits`: the event thread is itself waiting
-// for that worker, in another participant's kill switch.
+// without a bound hangs here. `killWaits`: another participant's kill switch
+// waits for that worker too.
 void aStopGivesUpOnAWedgedWorker(bool killWaits) {
     Venue v(/*withStore=*/true, Journal::SyncPolicy::GroupCommit);
     Hold hold;
@@ -547,10 +643,7 @@ void aStopGivesUpOnAWedgedWorker(bool killWaits) {
           "the other worker's request is answered");
     if (killWaits) {
         const size_t w0 = v.engine.workerOf(0);
-        OrderRequest kill{};
-        kill.type = OrderRequest::Type::KillSwitch;
-        kill.participantId = 2;
-        CHECK(b.c.sendOrder(kill), "send the kill switch");
+        CHECK(b.c.sendOrder(killOf(2)), "send the kill switch");
         awaitTrue([&] { return v.engine.requestsQueued(w0) >= 2; }, "the kill's sweep is queued");
     }
     TcpGatewayTestAccess::setStopWait(v.gateway, std::chrono::milliseconds(50));
@@ -758,6 +851,11 @@ int main(int argc, char** argv) {
         {"wedged", [] {
              aStopGivesUpOnAWedgedWorker(/*killWaits=*/false);
              aStopGivesUpOnAWedgedWorker(/*killWaits=*/true);
+         }},
+        {"kill", [] {
+             aKillSwitchBehindAWedgedWorkerStopsNobodyElse(/*withStore=*/false);
+             aKillSwitchBehindAWedgedWorkerStopsNobodyElse(/*withStore=*/true);
+             aKillSwitchThatOneWorkerHasNoRoomForIsRefused();
          }},
         {"storewedged", aStopGivesUpOnAStoreSyncThatDoesNotReturn},
         {"checkpoint", aCheckpointBehindAWedgedWorkerStopsNobodyElse},

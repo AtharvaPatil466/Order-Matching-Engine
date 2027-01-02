@@ -538,7 +538,9 @@ private:
         // here, and every answer after it waits behind it, so answers keep
         // their requests' order. A report waits only behind a frame already
         // held (heldFrames()): its own request's answer was released before
-        // it, so if that answer is not out it is held. A report never waits
+        // it, so if that answer is not out it is held. (A kill switch's alone
+        // comes after: its cancels go out as each worker makes them, its Ack
+        // once all have.) A report never waits
         // behind a later request's answer alone: a session that pipelines
         // always has one waiting, and would buffer every report here.
         // Each frame keeps the framing of its moment.
@@ -653,6 +655,9 @@ private:
     // worker's books awaiting one.
     void queueResyncs(size_t worker);
     void pumpReports();
+    // The request ending at a.target in `worker`'s ring is owed its answer.
+    struct Awaited;
+    void await(size_t worker, Awaited a);
     // A synced step end of `worker` covers every request up to `taken`: their
     // answers go out, Ack if `durable`, else Error (JournalHalted).
     void releaseAnswers(size_t worker, uint64_t taken, bool durable);
@@ -819,12 +824,15 @@ private:
     // Acks at the durable point (D7); event thread only, the lost list aside.
     // A request accepted on an async engine is answered when a synced step end
     // of its worker covers it (Report::taken >= its target), in its session's
-    // order. Per worker, in submission order:
-    struct Awaited { int fd; uint64_t connId; uint64_t answerNo; uint64_t target; };
+    // order. Per worker, in submission order. A kill switch waits on every
+    // worker; they share one Sweep, and the last to end settles the answer.
+    struct Sweep { size_t left; RejectReason refused; };
+    struct Awaited {
+        int fd; uint64_t connId; uint64_t answerNo; uint64_t target;
+        std::shared_ptr<Sweep> sweep;
+    };
     std::vector<std::deque<Awaited>> awaited_;
-    // With a commit point: a kill switch's answer, whose `target` is the index of
-    // the last record it caused.
-    std::deque<Awaited> awaitedCommit_;
+    size_t sweepShares_{0};             // in awaited_ beyond one for each answer
     CommitPoint* commit_{nullptr};      // set before the workers start
     // Events and ended requests taken and not released, over every worker: what
     // a lost quorum makes this process hold. About 300 bytes each.

@@ -140,8 +140,10 @@ std::string AdminServer::handleControls(const std::string& query, const std::str
         change->aboutSymbols = aboutSymbols;
         change->action = action;
         change->target = name;
-        // Without a thread to spare, std::async makes it on this one, at get().
-        change->stored = std::async([this, &c = *change, id, from] { return runControl(c, id, from); });
+        // Without a thread to spare, std::async makes it on this one, at get(). By
+        // name, not moved in: AdminServer::readBook says why.
+        const auto make = [this, &c = *change, id, from] { return runControl(c, id, from); };
+        change->stored = std::async(make);
     }
     const bool finished = change->stored.wait_for(stuckWait_) != std::future_status::timeout;
     bool refused = false;

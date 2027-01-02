@@ -151,7 +151,7 @@ private:
     // AdminReplication.cpp. `from` is the caller's address, for the audit.
     std::string generateReplicationResponse() const;
     std::string handlePromote(const std::string& body, const std::string& from);
-    std::string readBook(SymbolId sym, std::function<std::string()> read);
+    std::string readBook(SymbolId sym, const std::function<std::string()>& read);
     // AdminControls.cpp. `query` names the one change, `from` the caller.
     std::string generateControlsResponse() const;
     std::string handleControls(const std::string& query, const std::string& from);

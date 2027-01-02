@@ -526,14 +526,15 @@ void AdminServer::handleRequest(int clientSocket, std::string& request) {
 // Empty when the book's worker does not let the read in. That read stays behind
 // until it does, so there is one of them a book at most, and the next read of the
 // book is refused at once meanwhile.
-std::string AdminServer::readBook(SymbolId sym, std::function<std::string()> read) {
+std::string AdminServer::readBook(SymbolId sym, const std::function<std::string()>& read) {
     const auto stuck = bookReads_.find(sym);
     if (stuck != bookReads_.end()) {
         if (stuck->second.wait_for(std::chrono::seconds(0)) == std::future_status::timeout) return {};
         bookReads_.erase(stuck);   // what it read is old
     }
-    // Without a thread to spare, std::async reads on this one, at get().
-    std::future<std::string> body = std::async(std::move(read));
+    // Without a thread to spare, std::async reads on this one, at get(). Never
+    // handed an rvalue: libstdc++ then reads with what its first try moved from.
+    std::future<std::string> body = std::async(read);
     if (body.wait_for(stuckWait_) != std::future_status::timeout) return body.get();
     bookReads_.emplace(sym, std::move(body));
     return {};

@@ -414,8 +414,8 @@ struct StuckFeed : EventListener {
 };
 
 template <typename Pred>
-void awaitTrue(Pred pred, const char* what) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+void awaitTrue(Pred pred, const char* what, std::chrono::seconds limit = std::chrono::seconds(5)) {
+    const auto deadline = std::chrono::steady_clock::now() + limit;
     while (!pred()) {
         CHECK(std::chrono::steady_clock::now() < deadline, what);   // a hang, as a failure
         std::this_thread::yield();
@@ -617,7 +617,7 @@ void aKillSwitchThatOneWorkerHasNoRoomForIsRefused() {
     do (void)v.engine.submitKill(3, ends); while (ends[held] != 0);
     const size_t other = v.engine.workerOf(1);
     awaitTrue([&] { return v.engine.requestsDone(other) >= v.engine.requestsQueued(other); },
-              "the other worker has room");
+              "the other worker has room", std::chrono::seconds(60));   // 8000 sweeps: 8 s under TSan
     const bool answered = b.c.sendOrder(killOf(2)) && b.answer(r);
     hold.release();
     CHECK(answered && r.type == kError && r.rejectReason == RejectReason::QueueBackpressure,

@@ -39,10 +39,9 @@ nothing after it, before doing anything else:
 `--help` prints every flag it accepts, generated from the same table the check
 uses. A flag always wins over its environment variable.
 
-`OrderEngine` writes progress lines to stdout without flushing (the order
-port's `listening` line is the exception) and FATAL lines to stderr. Under systemd or with stdout redirected to a file, stdout is block
-buffered, so progress lines can arrive late; the commands below run
-`OrderEngine` under `stdbuf -oL` (coreutils) to get them line by line.
+`OrderEngine` writes progress lines to stdout, flushed as they are written, and
+FATAL lines to stderr. The commands below still run it under `stdbuf -oL`
+(coreutils), which this build no longer needs.
 
 The commands below assume the binaries are on `PATH`. A CMake build puts
 `OrderEngine` and `MdSubscriber` in the build directory and
@@ -568,7 +567,8 @@ file. Keys `OrderEngine` reads:
 | `worker_cores` | startup | The CPU each async worker pins itself to, in worker order, numbered as `taskset -c` numbers them (`2,3,4,5`). Unset, worker i takes the i-th CPU the process may run on (its `taskset`, systemd `CPUAffinity=` or cpuset mask), which is CPU i when every CPU is allowed. The `engine_start` log line names each worker's CPU (`worker_cores`, `-` = unpinned). A non-number, a repeat, a CPU outside the process's mask, fewer entries than `--threads`, or any list on macOS (no affinity mask) is fatal |
 | `order_pool_capacity`, `trade_history_capacity` | book creation | Book sizing. Read from the file named by `OB_CONFIG_PATH` and from `OB_<KEY>`, **not** from `--config` |
 
-`config/engine.conf.example` holds these keys and no others.
+`config/engine.conf.example` also holds `session_schedule` and
+`volatility_auction_dwell_ms`, the replication keys (§10) and the `itch_*` keys (§8).
 
 `SIGHUP` re-reads the `--config` file and applies only the rate limit. A file
 that no longer loads, or a bad rate, is logged as `[Config] ERROR` and changes
@@ -2274,7 +2274,7 @@ the way §3, §5 and §8 do and keeps it under order flow for as long as asked:
   replays a copy of the journal into a book of its own and reads a copy of the
   report store. Each client resumes after the last report it holds, takes the
   reports stored before the crash, then sets its orders to the replayed book.
-  What the crash window lost (§8, "What it does not hold") is counted, not
+  What the crash window lost (§8, "What can still be lost") is counted, not
   hidden.
 - **Session schedule** (`--session-schedule auto`, the default): pre-open,
   open, closing auction and close at whole minutes inside the run, the close

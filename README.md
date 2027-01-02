@@ -3,7 +3,8 @@
 > [!WARNING]
 > **Not production-ready.** A node recovers from its journal. A second one can
 > follow it as a warm standby, asynchronously, and be promoted by an operator:
-> what was acknowledged and not yet shipped is lost, and nothing fails over by itself.
+> what was acknowledged and not yet shipped is lost. Three nodes with `--peers` lose no
+> acknowledged order to one lost disk. Nothing fails over by itself.
 > **One binary, one protocol.** `OrderEngine` is the only binary, and the native
 > binary protocol over TCP (`TcpGateway`) is its only order-entry protocol.
 > Started with `--journal`, it syncs each order to disk before acknowledging it. <!-- claim:gw-durable-ack -->
@@ -24,7 +25,7 @@
 [![TLA+](https://img.shields.io/badge/TLA%2B-10_specs_at_small_bounds-blueviolet.svg)](#formal-verification)
 [![Order entry](https://img.shields.io/badge/Order_entry-native_binary_over_TCP-blueviolet.svg)](#order-entry)
 
-A C++20 low-latency matching engine drawing on exchange design principles: O(1) price-level lookup via `FlatPriceMap`, lock-free MPSC queues, thread-per-symbol horizontal scaling, CRC-32 journaling with deterministic replay, one binary (`OrderEngine`) speaking one order-entry protocol (the native binary protocol over TCP), an ITCH 5.0 / MoldUDP64 market-data feed with SoupBinTCP and UDP gap recovery, an on-disk retransmission store and late-joiner snapshots (served with `--itch-dest`), TLA+ model checking (`MatchingEngine.tla`: price-time matching with STP and modify/replace, 2.7M distinct states at small bounds <!-- claim:tla-matching-engine -->), a token-authenticated order injection endpoint for tests, and an operational stack (config management, Prometheus metrics, `/version` build-metadata endpoint, Docker deployment; `AlertDispatcher` is implemented but has no TLS client, so it cannot deliver to any `https://` webhook — see Project_Overview §7). **10 TLA+ specifications** (5 of them model code `OrderEngine` runs; one, `ReplicatedJournal.tla`, models a high-availability design no code implements yet).
+A C++20 low-latency matching engine drawing on exchange design principles: O(1) price-level lookup via `FlatPriceMap`, lock-free MPSC queues, thread-per-symbol horizontal scaling, CRC-32 journaling with deterministic replay, one binary (`OrderEngine`) speaking one order-entry protocol (the native binary protocol over TCP), an ITCH 5.0 / MoldUDP64 market-data feed with SoupBinTCP and UDP gap recovery, an on-disk retransmission store and late-joiner snapshots (served with `--itch-dest`), TLA+ model checking (`MatchingEngine.tla`: price-time matching with STP and modify/replace, 2.7M distinct states at small bounds <!-- claim:tla-matching-engine -->), a token-authenticated order injection endpoint for tests, and an operational stack (config management, Prometheus metrics, `/version` build-metadata endpoint, Docker deployment; `AlertDispatcher` is implemented but has no TLS client, so it cannot deliver to any `https://` webhook — see Project_Overview §7). **10 TLA+ specifications** (5 of them model code every `OrderEngine` runs; `ReplicatedJournal.tla`, `ReplicatedJournalVote.tla` and `ReplicatedJournalReplace.tla` model the quorum it runs with `--peers`; `Oco.tla` and most of `Risk.tla` model library code).
 
 ## 🔬 Research
 
@@ -43,7 +44,7 @@ The experiment code lives in [`bcs_research/`](./bcs_research/). The matching co
 ### Concurrency & Networking
 - **Thread-Per-Symbol Partitioning**: N worker threads with independent lock-free `MpscQueue` ring buffers, routed by `hash(symbolId) % numThreads`
 - **TCP Gateway**: the native binary protocol (`TcpGateway.h`) with non-blocking I/O via `epoll`/`kqueue` — the only order-entry protocol, served by `OrderEngine` on `--gateway-port` (default 9001)
-- **Shared Memory IPC**: `MarketDataPublisher` using POSIX `shm_open` with versioned `ShmHeader` (magic/version/entrySize) for prefix-compatible rolling upgrades. One writer: `OrderEngine` publishes each book's updates from the order port's thread, once the journal entry behind them is synced, under a lock. It publishes no L2 snapshots, so a subscriber that gaps has no snapshot to resync from until one is added (roadmap 1.10). Each slot is a seqlock, so a lapped reader never takes a torn entry. <!-- claim:md-shm-no-torn-read --> `ShmHeader::epoch` names the publisher session, and `MarketDataSubscriber::poll()` returns `PollResult` — `Entry`, `Empty`, `Gap` (entries lost; resync from a snapshot) or `Reset` (publisher restarted or stopped; `connect()` again). <!-- claim:md-shm-gap-reset --> The segment is mode 0640 and owned by the publisher's user, so `MdSubscriber` runs as that user or in its group
+- **Shared Memory IPC**: `MarketDataPublisher` using POSIX `shm_open` with versioned `ShmHeader` (magic/version/entrySize) for prefix-compatible rolling upgrades. One writer: `OrderEngine` publishes each book's updates from the order port's thread, once the journal entry behind them is synced, under a lock. It publishes a book's snapshot only after the order port dropped an update for it, so a subscriber that falls behind has none on demand to resync from. Each slot is a seqlock, so a lapped reader never takes a torn entry. <!-- claim:md-shm-no-torn-read --> `ShmHeader::epoch` names the publisher session, and `MarketDataSubscriber::poll()` returns `PollResult` — `Entry`, `Empty`, `Gap` (entries lost; resync from a snapshot) or `Reset` (publisher restarted or stopped; `connect()` again). <!-- claim:md-shm-gap-reset --> The segment is mode 0640 and owned by the publisher's user, so `MdSubscriber` runs as that user or in its group
 - **Binary Protocol Versioning**: `TcpGateway.h` — a bare V1 `OrderRequest` frame or a V2 frame with a 24-byte header, answered in the same framing; a version the gateway does not know is refused <!-- claim:gw-proto-compat -->
 
 ### Order Entry
@@ -59,7 +60,7 @@ One protocol: the native binary protocol above, on `OrderEngine`'s order port. `
 - **Fan-out adapter** (`MultiplexListener.h`): `OrderBook` exposes a single `EventListener` slot; this composes N of them so ITCH + structured-log can coexist on the same book.
 
 ### Regulatory & Risk
-In `OrderEngine`, self-match prevention (cancel-incoming), the 5% circuit breaker, the per-participant kill, OTR tracking and per-participant position limits (`participant.<id>.position_limit`, required for every participant the order port serves unless `--no-risk-limits`) are active. The other pre-trade risk limits (fat-finger, OTR throttle, hierarchical), LMM/DMM roles and pro-rata are library code that nothing enables; the rate limiter is off by default. See [docs/Compliance.md](./docs/Compliance.md).
+In `OrderEngine`, self-match prevention (cancel-incoming), the 5% circuit breaker, the per-participant kill, an operator's halts and blocks (`POST /controls`), OTR tracking and per-participant position limits (`participant.<id>.position_limit`, required for every participant the order port serves unless `--no-risk-limits`) are active. The other pre-trade risk limits (fat-finger, OTR throttle, hierarchical), LMM/DMM roles and pro-rata are library code that nothing enables; the rate limiter is off by default. See [docs/Compliance.md](./docs/Compliance.md).
 - **Self-Match Prevention (SMP)**: Cancel-Taker strategy <!-- claim:stp-default-cancel-incoming -->
 - **Volatility Circuit Breakers**: a fixed 5% threshold on the price of every continuous print, elected stops and replaces included, against a reference set by the first print; a breach puts the symbol into a volatility auction that reopens with a cross after 5 minutes (`volatility_auction_dwell_ms`). A passive order far from the market trips nothing <!-- claim:circuit-breaker -->
 - **OTR Monitoring**: Order-to-Trade ratio tracking per participant <!-- claim:otr -->
@@ -68,7 +69,7 @@ In `OrderEngine`, self-match prevention (cancel-incoming), the 5% circuit breake
 - **Pre-Trade Risk Limits**: Max order size, notional, and position limits per participant <!-- claim:risk-limits -->
 - **Per-Participant Rate Limiting**: Token-bucket throttling at ingress (configurable rate + burst), off by default <!-- claim:rate-limit -->
 - **Queue-Depth Backpressure** (library only: `OrderEngine` sets no threshold): `setBackpressureThreshold` makes ingress refuse an order with `QueueBackpressure` once its worker's queue is past that fraction of capacity. No test drives a queue past the threshold, so nothing here bounds queuing delay
-- **Admin HTTP Server**: Real-time `GET /metrics`, `GET /otr`, `GET /book` JSON endpoints on port 8080; `/health` liveness probe; `/readyz` k8s readiness probe (the admin port opens only after journal replay completes, so during replay both probes get connection refused; `/readyz` is 200 once the engine is up) <!-- claim:admin-readyz -->
+- **Admin HTTP Server**: Real-time `GET /metrics`, `GET /otr`, `GET /book` JSON endpoints on port 8080; `/health` liveness probe; `/readyz` k8s readiness probe (the admin port opens only after journal replay completes, so during replay both probes get connection refused; `/readyz` is 200 once the engine is up, and 503 on a node that cannot trade: a standby or replica, a halted journal, a lost quorum) <!-- claim:admin-readyz -->
 
 ### Microstructure Research Infrastructure
 - **Simulation Engine**: Multi-agent market simulator with `NoiseTrader`, `MarketMaker`, and `InformedTrader` agents; fully event-driven against the live `OrderBook`
@@ -87,16 +88,16 @@ In `OrderEngine`, self-match prevention (cancel-incoming), the 5% circuit breake
 - **Structured Logging**: Pluggable `StructuredSink` API with `NullSink` (zero-cost default), `JsonStderrSink` (dev), and `CapturingSink` (tests)
 - **Prometheus Metrics**: `MetricsRegistry` with atomic Counters, Gauges, Histograms; `/prometheus` text-exposition endpoint exposes `journal_entries_committed_total` among others
 - **Webhook Alerting**: `AlertDispatcher` — background thread delivery to Slack, PagerDuty, or generic HTTP webhooks with configurable severity filtering
-- **Config Management**: `Config` key-value loader with env var override (`OB_` prefix), type-safe getters, registered-listener callbacks on set/loadFile/loadMap. Hot-reload via SIGHUP wired — `--config PATH` flag, async-signal-safe `g_reload_config` atomic flag, config reloaded on signal receipt; only `rate_limit.default_rate` / `rate_limit.default_burst` take effect (they also apply at startup), and many keys in `config/engine.conf.example` are read by nothing
+- **Config Management**: `Config` key-value loader with env var override (`OB_` prefix), type-safe getters, registered-listener callbacks on set/loadFile/loadMap. Hot-reload via SIGHUP wired — `--config PATH` flag, async-signal-safe `g_reload_config` atomic flag, config reloaded on signal receipt; only `rate_limit.default_rate` / `rate_limit.default_burst` take effect (they also apply at startup)
 - **End-to-End Latency Tracking**: Ingress timestamps on every order; per-thread `LatencyTracker` histograms for real P50/P99/P99.9 including queue delay
 - **Hardware Timing**: `DeterministicBenchmark` reads the cycle counter — `rdtsc` (x86) / `cntvct_el0` (ARM) — for sub-clock-quantum micro-measurement. The benchmarks time with `bench::nowNs()`, which is `std::chrono::steady_clock` (`NoWallClockTimingTest` enforces it)
-- **Docker Deployment**: Multi-stage `Dockerfile` + `docker-compose.yml` for a single node with health checks and a journal volume; `.dockerignore` excludes host build artifacts
+- **Docker Deployment**: Multi-stage `Dockerfile` + `docker-compose.yml` for one node behind a TLS sidecar, with health checks and a journal volume, and a second node under `--profile standby`; `.dockerignore` excludes host build artifacts
 
 ### Formal Verification & Fault Injection
-- **TLA+ Specifications**: 10 specs. `MatchingEngine.tla` — price-time matching with STP, modify and replace; 0 violations, 2,732,033 distinct states at `MatchingEngine.cfg` (MaxOrders=3) and 10,637,301 at `MatchingEngineDeep.cfg` (a fill reaches a level three deep), checked in CI with eight broken variants that must fail (see [docs/Verification.md](./docs/Verification.md)). <!-- claim:tla-matching-engine --> Plus `MpscQueue`, `EngineConsumer`, `SnapshotLocked`, `Auction`, `Oco` / `Risk` (library code `OrderEngine` never calls), and `ReplicatedJournal` (a design: [docs/HighAvailability.md](./docs/HighAvailability.md)).
+- **TLA+ Specifications**: 10 specs. `MatchingEngine.tla` — price-time matching with STP, modify and replace; 0 violations, 2,732,033 distinct states at `MatchingEngine.cfg` (MaxOrders=3) and 10,637,301 at `MatchingEngineDeep.cfg` (a fill reaches a level three deep), checked in CI with eight broken variants that must fail (see [docs/Verification.md](./docs/Verification.md)). <!-- claim:tla-matching-engine --> Plus `MpscQueue`, `EngineConsumer`, `SnapshotLocked`, `Auction`, `Oco` / `Risk` (library code, but for `Risk`'s position ledger), and `ReplicatedJournal`, `ReplicatedJournalVote` and `ReplicatedJournalReplace` (the quorum of `--peers`: [docs/HighAvailability.md](./docs/HighAvailability.md)).
 - **Shadow Mode**: Dual-book divergence detection — validated against deliberate FIFO violations with trade-level and snapshot-level comparison <!-- claim:shadow-mode -->
-- **Fault Injection**: `FaultInjector` singleton with 10+ injection points — journal short-writes, bit-flips, fsync failures, pool exhaustion, gateway fragmentation, spurious queue failures; compiled out unless built with `ENABLE_FAULT_INJECTION` (`OB_ENABLE_FAULT_INJECTION`)
-- **Coverage-Guided Fuzzing**: a libFuzzer target, `fuzz_gateway_engine`, which feeds a client's bytes through `TcpGateway`'s framer into `MatchingEngine::submitOrder` and requires `validateIntegrity` on every book; CI's `gateway-engine-fuzz` job runs it for 10 minutes on every push and PR. See [fuzz/README.md](./fuzz/README.md)
+- **Fault Injection**: `FaultInjector` singleton with 10 injection points — journal short-writes, bit-flips, fsync failures, pool exhaustion, gateway fragmentation, spurious queue failures; compiled out unless built with `ENABLE_FAULT_INJECTION` (`OB_ENABLE_FAULT_INJECTION`)
+- **Coverage-Guided Fuzzing**: two libFuzzer targets. `fuzz_gateway_engine` feeds a client's bytes through `TcpGateway`'s framer into `MatchingEngine::submitOrder` and requires `validateIntegrity` on every book; `fuzz_replication_frames` feeds the replication link's frame decoder. CI's `gateway-engine-fuzz` job runs the first for 10 minutes on every push and PR, and the second briefly. See [fuzz/README.md](./fuzz/README.md)
 
 ## 📊 Performance
 
@@ -117,10 +118,11 @@ The benchmarks: `HonestBenchmark` (Path A the book, L the book with a counting
 listener, B the engine, C with a group-commit journal, D with a durable ack),
 `RealisticFlowBenchmark` (venue-shaped flow with cancels), `CoordinatedOmissionBenchmark`
 (open-loop), `ColdCacheBenchmark` (working set evicted before each operation) and
-`SustainedLoadTest`. Every latency figure any of them has produced is for a
-book with no listener, or with one that only counts; `OrderEngine` attaches one
-to every book and syncs one journal entry per request, so its own latency and
-throughput have not been measured.
+`SustainedLoadTest`. Every latency figure published from them is for a
+book with no listener, or with one that only counts. `OrderPathBenchmark` times
+the real `OrderEngine` over its order port, and CI's `benchmark-gate.yml`
+compares a PR with its base by it; no figure for the shipped configuration is
+published.
 
 ## 🏗️ Architecture
 
@@ -181,17 +183,17 @@ OB_ADMIN_TOKEN=... ./bin/OrderEngine --threads 4 --port 8080 --symbols 4 \
 ./bin/MdFeedSchemaCompatTest  # Market data feed compatibility
 
 # Market data
-./bin/OrderEngineItchFeedTest # OrderEngine --itch-dest → subscriber book == /book, restart, recovery
-./bin/OrderEngineItchTier2Test # late joiner, store across restart, UDP re-request, batching, heartbeats
+./build/tests/OrderEngineItchFeedTest # (CMake build) OrderEngine --itch-dest → subscriber book == /book, restart, recovery
+./build/tests/OrderEngineItchTier2Test # (CMake build) late joiner, store across restart, UDP re-request, batching, heartbeats
 ./bin/SoupBinTcpTest          # SoupBinTCP envelope, framer, session
-./bin/ItchPublisherTest       # ITCH 5.0 codec + publisher (17 cases)
+./bin/ItchPublisherTest       # ITCH 5.0 codec + publisher (23 cases)
 ./bin/MoldUDP64Test           # MoldUDP64 multicast wrapper + gap detection
 ./bin/ItchUdpTransportTest    # ITCH over real UDP loopback
 ./bin/ItchRetransmissionTest  # Journal + SoupBinTCP-based gap recovery
 ./bin/ItchMarketDataFeedTest  # End-to-end engine → ITCH → UDP + retransmit
 
 # Benchmarks
-./bin/HonestBenchmark         # Per-order latency: book, engine, engine + journal
+./build/benchmarks/HonestBenchmark # (CMake build) Per-order latency: book, engine, engine + journal
 ./bin/E2EBenchmark            # End-to-end latency (includes queue delay)
 ./bin/BinaryCodecBenchmark    # ITCH AddOrder encode rate
 ```
@@ -230,7 +232,7 @@ AUTH="Authorization: Bearer $OB_ADMIN_TOKEN"
 
 # Probes — always credential-free (k8s liveness/readiness)
 curl localhost:8080/health                # k8s liveness probe
-curl localhost:8080/readyz                # refused while the journal replays, 503 until the engine is up, then 200
+curl localhost:8080/readyz                # refused while the journal replays, 503 until the engine is up or while it cannot trade, else 200
 
 # Liveness / build state
 curl -H "$AUTH" localhost:8080/version               # gitSha + buildTime + engineVersion
@@ -243,8 +245,8 @@ curl -H "$AUTH" "localhost:8080/book?symbolId=0"     # L2 order book snapshot
 curl -H "$AUTH" "localhost:8080/audit?symbolId=0"    # spread / depth / level counts
 curl -H "$AUTH" "localhost:8080/otr?participantId=1" # order-to-trade ratio
 
-# Test-only order injection (off unless OB_CHAOS_INJECT=1 and OB_CHAOS_TOKEN are set; needs a matching X-Chaos-Token)
-curl -H "X-Chaos-Token: $TOK" \
+# Test-only order injection (off unless OB_CHAOS_INJECT=1 and OB_CHAOS_TOKEN are set; needs the token and a matching X-Chaos-Token)
+curl -H "$AUTH" -H "X-Chaos-Token: $TOK" \
      "localhost:8080/chaos/order?orderId=1&participantId=1&price=100000&qty=1&side=0"
 ```
 
@@ -316,7 +318,7 @@ OrderEngine --participant-credentials /etc/orderbook/participants.conf
 # or: OB_PARTICIPANT_CREDENTIALS=/etc/orderbook/participants.conf OrderEngine
 
 # Deliberately unauthenticated and uncontrolled (dev only)
-OrderEngine --no-participant-auth --no-journal --no-price-band --no-risk-limits
+OrderEngine --admin-no-auth --no-participant-auth --no-journal --no-price-band --no-risk-limits
 ```
 
 The order port listens on `--gateway-port` (default 9001; `OB_GATEWAY_PORT`, or
@@ -384,9 +386,9 @@ The CTest suite[^1] (`ctest -N` lists every target), by category:
 | Category | Tests | Description |
 |----------|-------|-------------|
 | **Functional** | ManualTest, UnitTests (GTest) | All order types, matching, cancellation, edge cases |
-| **Stress** | StressTest | 5 multi-threaded scenarios, 4 concurrent producers (`SustainedLoadTest` is a benchmark, not a ctest) |
+| **Stress** | StressTest | 5 multi-threaded scenarios, up to 4 concurrent producers (`SustainedLoadTest` is a benchmark, not a ctest) |
 | **Property** | PropertyTest, JournalReplayPropertyTest, SnapshotConsistencyTest | Randomized invariant checks, replay determinism |
-| **Chaos** | FaultInjectorTest, PoolExhaustionTest, JournalChaosTest, JournalCorruptionTest, GatewayChaosTest, QueueChaosTest, CheckpointChaosTest, CombinedChaosTest | 10+ fault-injection points, short-writes, bit-flips, EAGAIN |
+| **Chaos** | FaultInjectorTest, PoolExhaustionTest, JournalChaosTest, JournalCorruptionTest, GatewayChaosTest, QueueChaosTest, CheckpointChaosTest, CombinedChaosTest | 10 fault-injection points, short-writes, bit-flips, EAGAIN |
 | **Integration** | OrderEngineGatewayTest, GatewayIntegrationTest, AdminServerEndpointsTest, ItchUdpTransportTest, ItchMarketDataFeedTest | The real binary over its order port, real-loopback TCP/UDP round-trip, HTTP endpoints |
 | **Protocol** | GatewayIntegrationTest, MarketDataSchemaTest, MdFeedSchemaCompatTest, RejectReasonContractTest, SubmitResultTest | V1/V2 gateway frames, ShmHeader compat, reject strings |
 | **Market data (library)** | ItchPublisherTest, ItchByteLayoutTest, SoupBinTcpTest, MoldUDP64Test | ITCH codec + publisher, SoupBinTCP login/heartbeat, MoldUDP64 gap detection |
@@ -395,7 +397,7 @@ The CTest suite[^1] (`ctest -N` lists every target), by category:
 | **Shadow** | ShadowModeTest | Dual-book divergence detection, FIFO violation catching |
 | **Benchmark** | BenchmarkRegression (GTest), BinaryCodecBenchmark | P99 latency regression gates, ITCH encode rate |
 
-[^1]: *A CTest target is a test executable or a single GTest case, and one executable can run many internal cases (`ItchPublisherTest` alone runs seventeen).*
+[^1]: *A CTest target is a test executable or a single GTest case, and one executable can run many internal cases (`ItchPublisherTest` alone runs 23).*
 
 ### Formal Verification (TLA+)
 
@@ -408,9 +410,10 @@ The CTest suite[^1] (`ctest -N` lists every target), by category:
 | `EngineConsumer.tla` | 323 distinct | Worker loop: no item invented or duplicated, every item eventually consumed, no lost wake-up (a broken cfg that samples the wake counter too late must deadlock) <!-- claim:tla-concurrency-specs --> |
 | `SnapshotLocked.tla` | 221,140 distinct | Holding `bookLock_` across the whole 2-step snapshot read prevents torn snapshots; a broken cfg without the lock must produce a torn one <!-- claim:tla-concurrency-specs --> |
 | `ReplicatedJournal.tla` | 301,500 and 579,685 distinct at two bounds | The quorum of `--peers` ([docs/HighAvailability.md](./docs/HighAvailability.md)): an acked record survives every failover, one acker per term, a deposed primary cannot ack; six broken cfgs and three witnesses must fail <!-- claim:tla-replicated-journal --> |
+| `ReplicatedJournalVote.tla`, `ReplicatedJournalReplace.tla` | See [docs/Verification.md](./docs/Verification.md) | The same quorum with the vote taken in steps and a witness that hands over, and with a node that lost its disk; broken cfgs must fail |
 | `Auction.tla` | **199,348 distinct, 0 violations** (`Auction.cfg`) | Every session transition goes through the table `OrderBook::transitionAllowed` enforces (Rule 7.7); no match outside Continuous except the uncross; no trade while halted or closed; volatility auction ends; once a session reaches its closing auction or close, nothing trades or auctions until the next PreOpen (a halt resumes only to the state it paused). Three broken cfgs with an illegal transition or a halt detour must fail, and one that never reopens a volatility auction; see [docs/Verification.md](./docs/Verification.md) <!-- claim:tla-auction --> |
 | `Oco.tla` | 198 distinct | OCO one-cancels-other atomicity. Library only: `OrderEngine` never registers an OCO pair <!-- claim:tla-small-specs --> |
-| `Risk.tla` | 800 distinct | Library only (`OrderEngine` sets no tier or position limit). Pre-trade risk cap enforcement + tier aggregation, modelled as a reduced two-tier (Firm/Trader) abstraction. The C++ `HierarchicalRiskManager` is four-tier (Trader/Strategy/Account/Firm); the extra tiers are additional instances of the same per-tier check. <!-- claim:tla-small-specs --> |
+| `Risk.tla` | 800 distinct | `OrderEngine` runs the position ledger (`participant.<id>.position_limit`); the tiers are library only. Pre-trade risk cap enforcement + tier aggregation, modelled as a reduced two-tier (Firm/Trader) abstraction. The C++ `HierarchicalRiskManager` is four-tier (Trader/Strategy/Account/Firm); the extra tiers are additional instances of the same per-tier check. <!-- claim:tla-small-specs --> |
 
 ### Shadow Mode Validation
 - Dual `OrderBook` instances fed identical order streams

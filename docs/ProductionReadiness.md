@@ -8,8 +8,8 @@ This project is a low-latency matching-engine implementation for research and po
   `SubmitResult::Accepted` means the request passed ingress validation and was queued, while order-level
   rejects that occur on the worker are delivered through order-update/event channels. On `OrderEngine`'s
   order port an Ack is sent once the worker has run the request and its journal entry is synced, so it
-  means durable; it still does not carry a worker-side reject (post-only, FOK, a cancel of an unknown id),
-  and no session hears about its fills yet (roadmap 1.9-I7).
+  means durable; it still does not carry a worker-side reject (post-only, FOK, a cancel of an unknown id).
+  The execution report that follows carries that, and every fill (`GatewayExecutionReportTest`).
 - Self-match prevention policy variants: cancel taker, cancel maker, decrement-and-cancel, and participant hierarchy rules.
 - Cancel/replace priority rules for every amendment type, including hidden and iceberg orders.
 - Market order protection, price collars, auction states, halt/resume transitions. What `OrderEngine` runs:
@@ -19,8 +19,8 @@ This project is a low-latency matching-engine implementation for research and po
   admission; `PriceRangeTest`, `EngineRequiresPriceBandTest`) <!-- claim:price-range -->, and, only in OrderEngine with
   `--session-schedule`, the scheduled auction states (`SessionSchedulerTest`) <!-- claim:session-schedule -->, and in every book a
   5% market-order collar on both algorithms (`MarketCollarTest`). <!-- claim:market-collar --> Library only, not
-  enabled: the percentage price band,
-  and any halt or resume (no binary or admin endpoint sets `TradingState::Halted`).
+  enabled: the percentage price band. An operator halts and resumes a symbol or every book with
+  `POST /controls` (`AdminControlsTest`).
   See [Compliance.md](Compliance.md).
 - Iceberg refresh priority and hidden-order allocation rules for the exact venue model.
 - End-to-end sequence guarantees for trades, order updates, market data, replay, and gap recovery.
@@ -52,7 +52,7 @@ This project is a low-latency matching-engine implementation for research and po
 
 - **Auth gating on `/chaos/order`**: off unless `OB_CHAOS_INJECT=1` and `OB_CHAOS_TOKEN` are set; refuses a missing or wrong `X-Chaos-Token` even with a valid bearer token (`AdminAuthTest`). <!-- claim:admin-auth -->
 - **Reading a busy book**: `/book`, `/audit`, `/auction` and `/otr` wait for the request the book's worker is running and for none queued behind it, a kill switch's cancels included; the first three refuse if the journal halted while they waited. <!-- claim:admin-read-handover -->
-- **`/readyz` k8s readiness probe**: HTTP 503 until `admin.setReady(true)` is called, which is after journal replay has finished, then 200. Auth-exempt (same as `/health`). `AdminAuthTest` covers both probes, including `/readyz` before and after ready. <!-- claim:admin-readyz -->
+- **`/readyz` k8s readiness probe**: HTTP 503 until `admin.setReady(true)` is called, which is after journal replay has finished, then 200, except 503 on a standby, replica or witness, on a quorum's replaced primary, while the journal is halted and while there is no quorum. Auth-exempt (same as `/health`). `AdminAuthTest` covers both probes, including `/readyz` before and after ready. <!-- claim:admin-readyz -->
 - **Build-metadata endpoint**: `/version` returns `gitSha` + `buildTime` for ops.
 
 ## Benchmark Artifact Workflow
@@ -67,15 +67,15 @@ README latency tables should be updated only from saved artifacts, preferably us
 
 ## Operational Work Required
 
-- ~~Structured logging with stable event schemas~~ — done. 7 call sites wired in `OrderBook.cpp` via typed helpers in `StructuredLog.h` (order accepted ×2 paths, cancelled, rejected/risk, trade fill, circuit breaker, trading state change). `StructuredSink` backends remain hot-swappable.
+- ~~Structured logging with stable event schemas~~ — done. 6 call sites wired in `OrderBook.cpp` via typed helpers in `StructuredLog.h` (order accepted, cancelled, rejected/risk, trade fill, circuit breaker, trading state change). `StructuredSink` backends remain hot-swappable.
 - Metrics contracts for order flow, rejects, queue depth, latency histograms, journal health, and gateway sessions.
-- Configuration files for symbols, risk limits, gateway ports, admin endpoints, rate limits, and persistence.
+- Configuration files: price bands, position limits, the order port, rate limits and the session schedule are config keys; the symbol count, admin port and journal path are still flags or environment only.
 - Deployment and recovery runbooks (started — see `docs/Runbook.md`).
-- Hot-reload via SIGHUP is now wired: `--config PATH` CLI flag in `src/main.cpp`; async-signal-safe `g_reload_config` atomic; SIGHUP sets flag; main event loop calls `cfg.loadFile(configPath)`. SIGHUP now also calls `RateLimiter::reconfigure()` — updates default rate/burst from config keys `rate_limit.default_rate` / `rate_limit.default_burst` and clears all participant token buckets (`RateLimiterReconfigureTest` covers this path). <!-- claim:rate-limit-reload --> Journal auto-rotation is wired in the main loop: `OB_JOURNAL_MAX_SIZE_MB` env var sets the threshold; main loop calls `engine.checkpoint()` when `Journal::needsCheckpoint()` fires. Remaining cold-restart-only settings: thread count, journal path, and ports.
+- Hot-reload via SIGHUP is now wired: `--config PATH` CLI flag in `src/main.cpp`; async-signal-safe `g_reload_config` atomic; SIGHUP sets flag; main event loop loads the file into a fresh `Config` and changes nothing if it is refused. SIGHUP now also calls `RateLimiter::reconfigure()` — updates default rate/burst from config keys `rate_limit.default_rate` / `rate_limit.default_burst` and clears all participant token buckets (`RateLimiterReconfigureTest` covers this path). <!-- claim:rate-limit-reload --> The engine checkpoints on a thread of its own when `Journal::needsCheckpoint()` says so; `--journal-max-mb` / `OB_JOURNAL_MAX_SIZE_MB` lowers the size. Every setting but the rate limit takes a restart.
 - Backward-compatible protocol versioning for gateway and market-data consumers.
-- **Admin auth: done; TLS in compose.** Every admin endpoint except the k8s probes (`/health`, `/readyz`) requires `Authorization: Bearer <OB_ADMIN_TOKEN>` (constant-time compare, JSON 401 otherwise). Wired via `--admin-token` / `OB_ADMIN_TOKEN` in `src/main.cpp`; `docker-compose.yml` fails closed if the token is unset, and `AdminAuthTest` pins the 401/200 contract in-process. <!-- claim:admin-auth --> The port binds `127.0.0.1` unless `--admin-bind` / `OB_ADMIN_BIND` widens it (the Docker image sets `0.0.0.0`; `AdminBindsLoopbackTest` probes it from a non-loopback address). <!-- claim:admin-loopback --> `docker-compose.yml` serves it only as TLS, on the host's 127.0.0.1:8443, through the sidecar below. The in-process server intentionally stays plain HTTP: any other deployment that widens it terminates TLS in front of it.
+- **Admin auth: done; TLS in compose.** Every admin endpoint except the k8s probes (`/health`, `/readyz`) requires `Authorization: Bearer <OB_ADMIN_TOKEN>` (constant-time compare, JSON 401 otherwise). Wired via `--admin-token` / `OB_ADMIN_TOKEN` in `src/main.cpp`; `docker-compose.yml` fails closed if the token is unset, and `AdminAuthTest` pins the 401/200 contract in-process. <!-- claim:admin-auth --> The port binds `127.0.0.1` unless `--admin-bind` / `OB_ADMIN_BIND` widens it (in the Docker image too; `AdminBindsLoopbackTest` probes it from a non-loopback address). <!-- claim:admin-loopback --> `docker-compose.yml` serves it only as TLS, on the host's 127.0.0.1:8443, through the sidecar below. The in-process server intentionally stays plain HTTP: any other deployment that widens it terminates TLS in front of it.
 - **Order-entry TLS: done, in a sidecar.** The order port binds `127.0.0.1` and refuses any other address unless `--gateway-allow-plaintext` (`GatewayRefusesPlaintextTest`). TLS terminates in stunnel with `deploy/tls/stunnel.conf` (TLS 1.2+, 1.3 preferred, forward-secret AEAD suites; optional mTLS with a revocation list and each certificate tied to one account); `docker-compose.yml` runs it as `tls-sidecar` and publishes only its 9443 for order entry; it runs as its own user there, not root, and so does the engine. `GatewayTlsSidecarTest` runs the config end to end in CI's io_uring lane and `scripts/compose_smoke.sh` the deployment in CI's compose job. Remaining: native TLS in the engine, which is a choice not made (Project_Overview §9, lane tls).
 
 ## Architectural Gaps Worth Documenting
 
-- **No high availability without loss.** A node recovers by replaying its journal. A warm standby can be promoted by an operator (Runbook §10), but it follows asynchronously, so a host loss can lose the last acknowledged orders, and only the operator keeps the old primary from trading on. The quorum protocol that closes both is designed in [HighAvailability.md](HighAvailability.md), with a model-checked protocol and a phased plan, and not implemented.
+- **No automatic failover.** A node recovers by replaying its journal. A warm standby can be promoted by an operator (Runbook §10), but it follows asynchronously, so a host loss can lose the last acknowledged orders, and only the operator keeps the old primary from trading on. Three nodes with `--peers` close both: an order is acknowledged once two disks have it, and a promotion takes the old primary's quorum away ([HighAvailability.md](HighAvailability.md)). An operator still starts each promotion.

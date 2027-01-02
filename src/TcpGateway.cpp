@@ -1570,8 +1570,7 @@ void TcpGateway::pumpReports() {
         }
         held.clear();
     }
-    // No reaping here: processMessage() calls this while feedBytes() still
-    // holds its session. The event loop reaps between passes. Nor, with a
+    // No reaping here: the event loop does that between passes. Nor, with a
     // report store, sending: the reports wait in released_ for the pass's one
     // releaseReports(), so the requests a pass runs share one sync.
 }

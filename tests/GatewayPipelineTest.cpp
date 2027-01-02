@@ -532,10 +532,12 @@ void aStopAnswersWhatItRead() {
     std::puts("PASS aStopAnswersWhatItRead");
 }
 
-OrderRequest killOf(ParticipantId p) {
+// The answer carries `id` back; the engine makes nothing of it.
+OrderRequest killOf(ParticipantId p, OrderId id = 0) {
     OrderRequest r{};
     r.type = OrderRequest::Type::KillSwitch;
     r.participantId = p;
+    r.orderId = id;
     return r;
 }
 
@@ -572,7 +574,7 @@ void aKillSwitchBehindAWedgedWorkerStopsNobodyElse(bool withStore) {
     armed = true;
     CHECK(a.c.sendOrder(restingBuy(1, 0, 1)), "send a");
     hold.awaitArrival();
-    CHECK(b.c.sendOrder(killOf(2)), "send the kill switch");
+    CHECK(b.c.sendOrder(killOf(2, 101)), "send the kill switch");
     awaitTrue([&] { return v.engine.requestsQueued(held) >= 3; }, "the kill's sweep is queued");
     CHECK(c.c.sendOrder(restingBuy(3, 1, 1)), "send c");
     const bool served = c.answer(r) && r.type == kAck;
@@ -587,8 +589,9 @@ void aKillSwitchBehindAWedgedWorkerStopsNobodyElse(bool withStore) {
     CHECK(served, "another session is answered while the kill switch waits");
     CHECK(told, "the other worker's cancel is reported meanwhile");
     CHECK(!early, "the kill switch is not answered before every book is swept");
-    CHECK(b.answer(r) && r.type == kAck, "then it is");
-    CHECK(b.c.sendOrder(killOf(2)) && b.answer(r) && r.type == kAck, "once: the next answer is the next kill's");
+    CHECK(b.answer(r) && r.type == kAck && r.orderId == 101, "then it is");
+    CHECK(b.c.sendOrder(killOf(2, 102)) && b.answer(r) && r.type == kAck && r.orderId == 102,
+          "once: the next answer is the next kill's");
     CHECK(awaitCancelled(b, 10), "and the held worker's cancel was reported");
     CHECK(a.answer(r) && r.type == kAck, "the held request's Ack follows");
     std::printf("PASS aKillSwitchBehindAWedgedWorkerStopsNobodyElse (%s)\n", withStore ? "store" : "no store");

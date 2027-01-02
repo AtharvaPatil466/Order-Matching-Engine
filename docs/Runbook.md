@@ -344,6 +344,9 @@ one sync; an expiry sweep there syncs once per order it expires before a read
 gets in. The admin port serves one request at a time and lets 16 more wait; past
 that it answers 503 `{"error":"busy"}`. `/health` and `/readyz` wait for none of
 them, so neither says that a worker is stuck: the `STALLED` alert does (below).
+A read of a book whose worker is stuck inside a request, or inside that sync,
+waits as long as the worker does and holds the port, `/controls` with it: while a
+worker is `STALLED`, do not poll these four.
 Each read costs a busy worker the time it takes to
 wake the admin thread: poll these views, do not loop on them. A read that was
 waiting when the journal halted answers 503 like any later one.
@@ -425,11 +428,21 @@ curl -sf -H "$H" http://127.0.0.1:8080/controls | grep '"blockedParticipants":\[
 curl -sf -X POST -H "$H" "http://127.0.0.1:8080/controls?unblock=7"
 ```
 
-- The answer, the state as `GET /controls` shows it, comes once the change is
-  journaled and synced on this node. A restart keeps it, and so does a standby
+- The answer 200, the state as `GET /controls` shows it, comes once the change is
+  made on every book, journaled and synced on this node. A restart keeps it, and so does a standby
   that has its records. Nothing but these requests releases it: alert on
   `controlsAllHalted`, `controlsHaltedSymbols` and `controlsBlockedParticipants`
   (`/metrics`, `/prometheus`).
+- **Only 200 means done.** A change that has not finished in 5 seconds, most
+  likely behind a stuck worker or disk (§5), is answered 202. `curl -f` takes that
+  for a success, so look at the body:
+  `{"pending":"block 7","unsweptWorkers":[0],"controls":{...}}`. What a
+  block or a halt refuses is refused by then, but the workers it names have not
+  cancelled, and a restart may not have the change. Every other worker has
+  cancelled. A halt or a release names
+  no workers. The change goes on by itself: send the same request again until it
+  answers 200. Until a block has, its `?unblock` answers 409. The `[Controls]`
+  line says `is NOT finished`, and a second one without that comes at the end.
 - **Check the number.** A participant id nobody uses is accepted, and blocks
   nobody.
 - A replica or a replaced primary answers 409: ask the primary. A port without a
@@ -491,7 +504,8 @@ holds them for 5 seconds: the checkpoint then gives up (`checkpoint_gave_up_on_w
 and is tried again. **A kill switch does not get past a stuck
 worker:** it cancels on every other worker's books at once, but its answer, and that
 of whatever its session sent after it, waits for all of them. Other sessions go on.
-`POST /controls?block=N` waits the same way, and holds the admin port. Look at the disk (`dmesg`, `iostat`).
+`POST /controls` waits 5 seconds, then answers 202 and which workers have not
+cancelled, and the admin port goes on (§4). Look at the disk (`dmesg`, `iostat`).
 If it does not come back, stop the engine: `SIGTERM`, exit code 1 after a minute or two as above, or `kill -9`, to the
 same effect. If it does, the engine goes on by itself; nothing says so but the
 answers.

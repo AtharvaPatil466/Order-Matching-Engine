@@ -11,6 +11,7 @@
 #include <functional>
 #include <future>
 #include <list>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -150,6 +151,7 @@ private:
     // AdminReplication.cpp. `from` is the caller's address, for the audit.
     std::string generateReplicationResponse() const;
     std::string handlePromote(const std::string& body, const std::string& from);
+    std::string readBook(SymbolId sym, std::function<std::string()> read);
     // AdminControls.cpp. `query` names the one change, `from` the caller.
     std::string generateControlsResponse() const;
     std::string handleControls(const std::string& query, const std::string& from);
@@ -190,9 +192,11 @@ private:
     // only, and stop()'s once that is joined.
     // ponytail: a thread for each; an operator has a handful at a time.
     std::list<ControlChange> controlChanges_;
-    // How long the port waits for a change before it answers 202: as long as a
-    // checkpoint gives a worker.
-    std::chrono::milliseconds controlWait_{5000};
+    // How long the port waits for a change before it answers 202, and for a read
+    // of a book before it answers 503: as long as a checkpoint gives a worker.
+    std::chrono::milliseconds stuckWait_{5000};
+    // The reads of a book that outlasted stuckWait_. Used as controlChanges_ is.
+    std::map<SymbolId, std::future<std::string>> bookReads_;
 
     // Captured at construction from OB_CHAOS_INJECT — guards the
     // /chaos/order endpoint at parse time. Compiled in unconditionally

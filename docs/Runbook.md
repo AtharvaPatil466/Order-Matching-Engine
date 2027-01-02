@@ -344,8 +344,8 @@ gets in. The admin port serves one request at a time and lets 16 more wait; past
 that it answers 503 `{"error":"busy"}`. `/health` and `/readyz` wait for none of
 them, so neither says that a worker is stuck: the `STALLED` alert does (below).
 A read of a book whose worker is stuck inside a request, or inside that sync,
-waits as long as the worker does and holds the port, `/controls` with it: while a
-worker is `STALLED`, do not poll these four.
+is given up after 5 seconds: 503 `{"error":"book_busy"}`. Until the worker is back,
+every later read of that book gets the same answer at once. `/otr` reads symbol 0.
 Each read costs a busy worker the time it takes to
 wake the admin thread: poll these views, do not loop on them. A read that was
 waiting when the journal halted answers 503 like any later one.

@@ -88,7 +88,7 @@ jobs:
     permissions:
       contents: read
     # Two Release builds of the benchmark target. The benchmark runs themselves
-    # are <1s each; the budget is almost entirely compilation.
+    # are seconds each; the budget is almost entirely compilation.
     timeout-minutes: 45
 
     env:
@@ -102,9 +102,14 @@ jobs:
       # builds, which is precisely how the previous gate ended up switched off.
       # Change this and the thresholds together, after re-measuring, or neither.
       BENCH_RUNS: 5
+      # The same for the order-port workloads, whose limits were measured at
+      # min-of-10: at min-of-5 identical builds differed by more than half.
+      ORDER_PATH_RUNS: 10
       # DeterministicBenchmark's workloads (its --help says what each is), each
       # compared with the same one of the merge base, never with another.
-      WORKLOADS: add-only cancel-heavy deep-level itch-listener journaled
+      # The order-port ones are OrderPathBenchmark's: a client of the OrderEngine
+      # binary over TCP (benchmarks/OrderPathBenchmark.cpp).
+      WORKLOADS: add-only cancel-heavy deep-level itch-listener journaled order-port order-port-async
 
     steps:
       - uses: actions/checkout@v4
@@ -204,11 +209,23 @@ jobs:
           }
 
           # $1 = source tree, $2 = label, $3 = run index, $4 = workload.
-          # Well under a second.
+          # Well under a second, or a few for an order-port one.
+          #
+          # Those have one client, the PR's, for both engines: the sides then
+          # differ in the engine alone, and a merge base that never heard of the
+          # workload is timed too. A PR whose engine no longer speaks to the client
+          # of its base, or the other way round, fails here: so would its clients.
           run_once() {
-            "$1/build/benchmarks/DeterministicBenchmark" \
-              --seed 42 --iterations 20 --orders 5000 --workload "$4" \
-              --output "results/$4/$2-$3.json"
+            case "$4" in
+              order-port*)
+                "${GITHUB_WORKSPACE}/build/benchmarks/OrderPathBenchmark" \
+                  --engine "$1/build/OrderEngine" --seed 42 --orders 20000 \
+                  --workload "$4" --output "results/$4/$2-$3.json" ;;
+              *)
+                "$1/build/benchmarks/DeterministicBenchmark" \
+                  --seed 42 --iterations 20 --orders 5000 --workload "$4" \
+                  --output "results/$4/$2-$3.json" ;;
+            esac
           }
 
           # Head builds EVERY benchmark target, not just the one this gate
@@ -224,12 +241,12 @@ jobs:
           configure "${GITHUB_WORKSPACE}"
           cmake --build "${GITHUB_WORKSPACE}/build" -j"$(nproc)"
 
-          # The base tree only needs the one binary this gate runs. Building its
+          # The base tree only needs the two binaries this gate runs. Building its
           # other targets would double the compile budget to re-warn about code
           # that is already merged and is not what this PR is being judged on.
           if ! { configure /tmp/base \
                  && cmake --build /tmp/base/build \
-                      --target DeterministicBenchmark -j"$(nproc)"; }; then
+                      --target DeterministicBenchmark OrderEngine -j"$(nproc)"; }; then
             echo "BASE_BUILD_FAILED: merge base SHA=${BASE_SHA} failed to configure or build"
             echo "The PR head built successfully. This is the historical tree at"
             echo "the merge base failing on its own — the PR is not the cause."
@@ -251,8 +268,12 @@ jobs:
             # only the PR that adds one, and branches cut before it, get here.
             # Head has no such way out, and a base that fails differently fails
             # the job. add-only is in every base, so something is always compared.
-            rc=0; /tmp/base/build/benchmarks/DeterministicBenchmark --iterations 1 --orders 10 \
-              --workload "${workload}" --output /tmp/probe.json >/dev/null 2>&1 || rc=$?
+            # An order-port one is asked of the PR's client, so every base has it.
+            rc=0
+            case "${workload}" in order-port*) ;; *)
+              /tmp/base/build/benchmarks/DeterministicBenchmark --iterations 1 --orders 10 \
+                --workload "${workload}" --output /tmp/probe.json >/dev/null 2>&1 || rc=$? ;;
+            esac
             if [ "${rc}" -eq 2 ] && [ "${workload}" != add-only ]; then
               echo "::notice::${workload} is new in this PR: run on head, compared with nothing"
               run_once "${GITHUB_WORKSPACE}" head 1 "${workload}"
@@ -261,20 +282,24 @@ jobs:
               echo "The merge base's benchmark failed on ${workload} (exit ${rc})."
               exit 1
             fi
-            for run in $(seq 1 "${BENCH_RUNS}"); do
+            case "${workload}" in
+              order-port*) runs=${ORDER_PATH_RUNS} ;;
+              *) runs=${BENCH_RUNS} ;;
+            esac
+            for run in $(seq 1 "${runs}"); do
               run_once "${GITHUB_WORKSPACE}" head "${run}" "${workload}"
               run_once /tmp/base base "${run}" "${workload}"
             done
 
-            # Both sides must have produced exactly BENCH_RUNS files. The binary
+            # Both sides must have produced exactly that many files. The binary
             # exits non-zero if it cannot write its JSON, but assert the count
             # anyway: a partial run that dropped two files on one side would
             # otherwise silently shrink the set that side's minimum is taken
             # over, biasing it slower with no warning anywhere in the log.
             for side in head base; do
               found=$(find "results/${workload}" -name "${side}-*.json" | wc -l)
-              if [ "${found}" -ne "${BENCH_RUNS}" ]; then
-                echo "${workload}: expected ${BENCH_RUNS} ${side} result files, found ${found}."
+              if [ "${found}" -ne "${runs}" ]; then
+                echo "${workload}: expected ${runs} ${side} result files, found ${found}."
                 exit 1
               fi
             done
@@ -291,7 +316,9 @@ jobs:
         #
         # Both comparators run against the same results. The PR's copy applies
         # any check this PR adds; the merge base's copy applies thresholds and
-        # guards the PR cannot edit. Either one failing fails the build.
+        # guards the PR cannot edit. Either one failing fails the build. The merge
+        # base's copy judges only the workloads its own gate runs: it has no limits
+        # for one this PR adds, and would hold it to another's.
         run: |
           set -euo pipefail
           # Every workload is judged before the job fails, so the log shows all.
@@ -300,6 +327,11 @@ jobs:
             for tree in . /tmp/base; do
               gate="${tree}/scripts/check_benchmark_regression.py"
               [ -f "${gate}" ] || continue
+              if ! grep -qxF -- "${workload}" <(grep -E '^ +WORKLOADS:' \
+                   "${tree}/.github/workflows/benchmark-gate.yml" | tr ' ' '\n'); then
+                echo "--- ${workload} is not a workload of ${tree}: not judged by it ---"
+                continue
+              fi
               echo "--- ${workload}, judged by ${tree} ---"
               python3 "${gate}" --base results/"${workload}"/base-*.json \
                 --head results/"${workload}"/head-*.json || failed=1

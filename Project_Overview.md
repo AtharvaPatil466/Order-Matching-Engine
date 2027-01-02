@@ -516,7 +516,9 @@ Open on this commit.
 
 **Performance and measurement**
 - One benchmark run, on a shared hosted VM (§5): no bare-metal run, and no before-and-after on one machine for this round's changes.
-- The A/B gate times five workloads (adds; adds and cancels; two 8,000-order queues; an ITCH publisher on the book; a journal under group commit, its file in memory) on one symbol and one thread. None times the async path, the order port or a disk, and the deep queues' P99 is held only to +100%, because it moves by up to 45% on unchanged code.
+- The A/B gate times seven workloads. Five run inside the engine on one symbol and one thread (adds; adds and cancels; two 8,000-order queues; an ITCH publisher on the book; a journal under group commit, its file in memory); the deep queues' P99 is held only to +100%, because it moves by up to 45% on unchanged code. Two are a client of the `OrderEngine` binary over loopback TCP, timed from sending an order to reading its answer: one session with one request at a time, and four sessions on four symbols and two workers with eight in flight each (they share a login, so each is also sent the others' reports).
+- The order-port limits are wide, because hosted machines are noisy: P50 +15% and P99 +30% for one session, P90 +10% and P99 +25% for four, whose P50 is only reported (identical builds differed by up to 33%). A spin of 20 µs added to every order moved a gated number past its limit on each of six machines; 5 µs or less can pass. These are comparisons of two builds on one shared machine, not speeds to quote.
+- No gate times a real disk: with the journal on a hosted runner's own disk, identical builds differed by up to 31% at P50. Nor does one time the TLS sidecar, a network between client and engine, the report store or replication.
 - The `perf` counters in that run are whole-process totals for one path each (`perf-prod-*.txt`), which include order generation and warm-up; no per-order figure is derived from them.
 - Running all HonestBenchmark paths in one process has an order effect; `--only` runs one path per process.
 

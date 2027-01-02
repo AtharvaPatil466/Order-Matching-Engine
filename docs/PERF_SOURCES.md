@@ -289,6 +289,8 @@ not reproduce the ARM figure, which needs a rerun on a quiet Mac.
 | Project_Overview.md:492 | 60 seconds · 5 seconds | CODE | `TcpGateway::kStopWait`; `MatchingEngine::kCutWait` |
 | Project_Overview.md:497 | 0.75 MB/s · 3 MB/s | CODE, ARITH | `MoldRequestLimits` × 1472 bytes a datagram |
 | Project_Overview.md:519 | 100% · 45% | CODE | `WORKLOAD_GATES` and its noise table, `scripts/check_benchmark_regression.py` |
+| Project_Overview.md:520 | 15% · 30% · 10% · 25% · 33% · 20 µs · 5 µs | CODE | `WORKLOAD_GATES` and the noise and slowdown figures above it, `scripts/check_benchmark_regression.py`; measured on hosted runners by runs 52920608583, 52921972705 (noise) and 52920844594 (slowdowns), whose artifacts expire |
+| Project_Overview.md:521 | 31% | CODE | the same comment; run 52920608583, its `order-port-disk` jobs |
 
 ### docs/CapacityPlanning.md
 
